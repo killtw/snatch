@@ -60,3 +60,13 @@ export async function ingest(value: string, browserOnly: boolean): Promise<Inges
     else activeJobs--;
   }
 }
+
+export { sanitizeContent } from './article.js';
+
+export function fetchResource(value: string, options: { limit: number; headers?: Record<string, string>; headersUrl?: URL }) {
+  const url = httpUrl(value);
+  const endpoint = process.env.BROWSER_URL || 'ws://browser:3001/';
+  return transport(AbortSignal.timeout(timeoutMs), endpoint, options.limit)(url, {
+    ...options, headersUrl: options.headersUrl ?? url,
+  });
+}

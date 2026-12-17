@@ -51,7 +51,7 @@ async function resolveAll(host: string) {
   return family ? [{ address: host, family }] : lookup(host, { all: true });
 }
 
-interface HttpResponse {
+export interface HttpResponse {
   url: URL;
   status: number;
   headers: IncomingHttpHeaders;
@@ -59,13 +59,14 @@ interface HttpResponse {
 }
 
 interface ReadOptions {
+  headersUrl?: URL;
   limit: number;
   sameOrigin?: boolean;
   method?: 'GET' | 'HEAD';
   headers?: Record<string, string>;
 }
 
-export function transport(signal: AbortSignal, browserEndpoint: string) {
+export function transport(signal: AbortSignal, browserEndpoint: string, budget = responseLimit) {
   const allowPrivate = process.env.ALLOW_PRIVATE_FETCH === 'true';
   const browser = new URL(browserEndpoint);
   const browserHost = hostname(browser);
@@ -74,7 +75,7 @@ export function transport(signal: AbortSignal, browserEndpoint: string) {
     (interfaces ?? []).filter(({ internal }) => !internal).map(({ address }) => ipaddr.process(address).toString()),
   ));
   let serviceAddresses: Promise<Set<string>> | undefined;
-  let remaining = responseLimit;
+  let remaining = budget;
 
   async function targets(url: URL): Promise<string[]> {
     const host = hostname(url);
@@ -117,7 +118,8 @@ export function transport(signal: AbortSignal, browserEndpoint: string) {
     for (let redirects = 0; redirects <= redirectLimit; redirects++) {
       signal.throwIfAborted();
       const addresses = await targets(url);
-      const response = await connect(url, addresses, signal, options);
+      const response = await connect(url, addresses, signal, options.headersUrl && options.headersUrl.href !== url.href
+        ? { ...options, headers: undefined } : options);
       try {
         const status = response.statusCode ?? 0;
         const location = response.headers.location;
