@@ -1,0 +1,15 @@
+{
+  "name": "snatch-cloudflare-email-worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test",
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "postal-mime": "4.2.1"
+  },
+  "devDependencies": {
+    "wrangler": "4.175.0"
+  }
+}
