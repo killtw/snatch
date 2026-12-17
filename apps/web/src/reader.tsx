@@ -52,7 +52,7 @@ export function Reader({ item, busy, back, patch, tags, refetch, paste, movedFoc
   function change(next: Partial<Preferences>) {
     const value = { ...prefs, ...next };
     setPrefs(value);
-    try { localStorage.setItem('snatch:reader', JSON.stringify(value)); } catch { /* Preferences still apply in memory. */ }
+    try { localStorage.setItem('snatch:reader', JSON.stringify(value)); } catch { return; }
   }
   return <main className={'reader theme-' + prefs.theme.toLowerCase()} aria-label="Reader">
     <header className="reader-toolbar">
@@ -82,8 +82,10 @@ export function Reader({ item, busy, back, patch, tags, refetch, paste, movedFoc
   </main>;
 }
 
+const pendingProgress = new Map<string, number>();
+
 function ReadingContent({ item, size, width, children }: { item: Item; size: number; width: Preferences['width']; children: React.ReactNode }) {
-  const initialProgress = useRef(Math.max(0, Math.min(1, item.progress || 0)));
+  const initialProgress = useRef(pendingProgress.get(item.id) ?? item.progress);
   const [progress, setProgress] = useState(initialProgress.current);
   const [error, setError] = useState('');
   const scroller = useRef<HTMLDivElement>(null);
@@ -120,6 +122,7 @@ function ReadingContent({ item, size, width, children }: { item: Item; size: num
     try {
       await write(itemPath(item.id), 'PATCH', { progress: value }, true);
       lastSaved.current = value;
+      if (pendingProgress.get(item.id) === value) pendingProgress.delete(item.id);
       if (mounted.current) setError('');
     } catch {
       if (mounted.current) setError('Reading progress could not be saved.');
@@ -135,6 +138,7 @@ function ReadingContent({ item, size, width, children }: { item: Item; size: num
     const height = element.scrollHeight - element.clientHeight;
     if (height < 1) return;
     const next = Math.round(Math.max(0, Math.min(1, element.scrollTop / height)) * 1000) / 1000;
+    pendingProgress.set(item.id, next);
     queued.current = next;
     setProgress(next);
     window.clearTimeout(timer.current);
