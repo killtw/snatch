@@ -1,6 +1,7 @@
 import DOMPurify from 'dompurify';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type UIEvent } from 'react';
-import { itemPath, source, webUrl, write, type Item, type Triage } from './api';
+import { isBook, itemLabel, itemPath, webUrl, write, type Item, type Triage } from './api';
+import { BookReader } from './book-reader';
 import { ErrorMessage, Icon } from './ui';
 
 const themes = ['Light', 'Dark', 'Sepia'] as const;
@@ -47,6 +48,8 @@ export function Reader({ item, busy, back, patch, tags, refetch, paste, movedFoc
   const [prefs, setPrefs] = useState(preferences);
   const [settings, setSettings] = useState(false);
   const articleUrl = webUrl(item.url);
+  const book = isBook(item.kind);
+  const webArticle = !book && item.kind !== 'email' && item.kind !== 'rss';
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => { if (movedFocus) heading.current?.focus({ preventScroll: true }); }, [movedFocus]);
   function change(next: Partial<Preferences>) {
@@ -66,19 +69,21 @@ export function Reader({ item, busy, back, patch, tags, refetch, paste, movedFoc
     </header>
     {settings && <div className="reading-settings" id="reading-settings">
       <label>Theme<select value={prefs.theme} onChange={(event) => change({ theme: event.target.value as Preferences['theme'] })}>{themes.map((theme) => <option key={theme}>{theme}</option>)}</select></label>
-      <label>Line width<select value={prefs.width} onChange={(event) => change({ width: event.target.value as Preferences['width'] })}>{widths.map((width) => <option key={width}>{width}</option>)}</select></label>
-      <label>Text size <output>{prefs.size}px</output><input type="range" min="15" max="27" value={prefs.size} onChange={(event) => change({ size: event.target.valueAsNumber })} /></label>
+      {item.kind !== 'pdf' && <>
+        <label>Line width<select value={prefs.width} onChange={(event) => change({ width: event.target.value as Preferences['width'] })}>{widths.map((width) => <option key={width}>{width}</option>)}</select></label>
+        <label>Text size <output>{prefs.size}px</output><input type="range" min="15" max="27" value={prefs.size} onChange={(event) => change({ size: event.target.valueAsNumber })} /></label>
+      </>}
     </div>}
-    <ReadingContent key={item.id + item.status} item={item} width={prefs.width} size={prefs.size}>
+    {book ? <BookReader id={item.id} heading={heading} movedFocus={movedFocus} tags={item.tags} {...prefs} /> : <ReadingContent key={item.id + item.status} item={item} width={prefs.width} size={prefs.size}>
       <div className="article-metadata">
-        {articleUrl && <a className="source-link" href={articleUrl.href} target="_blank" rel="noopener noreferrer">{source(item.url)} <Icon name="external" size={14} /></a>}
-        <h1 ref={heading} tabIndex={-1}>{item.title || source(item.url)}</h1>
+        {articleUrl && <a className="source-link" href={articleUrl.href} target="_blank" rel="noopener noreferrer">{itemLabel(item)} <Icon name="external" size={14} /></a>}
+        <h1 ref={heading} tabIndex={-1}>{item.title || itemLabel(item)}</h1>
         {item.tags.length > 0 && <ul className="chips" aria-label="Article tags">{item.tags.map((tag) => <li key={tag}>{tag}</li>)}</ul>}
       </div>
       {item.status === 'pending' && <p className="reader-state" role="status"><span className="spinner" /> Fetching this article...</p>}
-      {item.status === 'blocked' && <section className="reader-state"><h2>Article could not be fetched</h2><p>Try the browser fetch or paste the article text.</p><div className="actions"><button className="button primary" onClick={refetch} disabled={busy}>Re-fetch with browser</button><button className="button" onClick={paste} disabled={busy}>Paste article text</button></div></section>}
-      {item.status === 'ready' && <div className="article-actions"><button className="quiet-button" onClick={refetch} disabled={busy}>Re-fetch with browser</button></div>}
-    </ReadingContent>
+      {item.status === 'blocked' && <section className="reader-state"><h2>Article could not be fetched</h2>{webArticle && <><p>Try the browser fetch or paste the article text.</p><div className="actions"><button className="button primary" onClick={refetch} disabled={busy}>Re-fetch with browser</button><button className="button" onClick={paste} disabled={busy}>Paste article text</button></div></>}</section>}
+      {item.status === 'ready' && webArticle && <div className="article-actions"><button className="quiet-button" onClick={refetch} disabled={busy}>Re-fetch with browser</button></div>}
+    </ReadingContent>}
   </main>;
 }
 
@@ -151,7 +156,7 @@ function ReadingContent({ item, size, width, children }: { item: Item; size: num
     <div className="reading-scroll" ref={scroller} onScroll={scroll} tabIndex={0} aria-label="Article content">
       <article className={'article width-' + width.toLowerCase()}>
         {children}
-        {ready && (html ? <div className="article-body" style={{ fontSize: size }} dangerouslySetInnerHTML={{ __html: html }} /> : item.markdown ? <div className="article-body plain" style={{ fontSize: size }}>{item.markdown}</div> : <p className="reader-state">This article has no readable text.</p>)}
+        {ready && (html ? <div className={item.kind === 'email' ? 'article-body newsletter' : 'article-body'} style={{ fontSize: size }} dangerouslySetInnerHTML={{ __html: html }} /> : item.markdown ? <div className="article-body plain" style={{ fontSize: size }}>{item.markdown}</div> : <p className="reader-state">This article has no readable text.</p>)}
       </article>
     </div>
   </>;
