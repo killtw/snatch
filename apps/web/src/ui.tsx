@@ -18,6 +18,7 @@ const paths = {
   logout: 'M12 4H4v16h8 M14 8l4 4-4 4 M9 12h12',
   close: 'M6 6l12 12 M18 6 6 18',
   book: 'M12 6C9 3 5 3 2 4v15c4-1 7 0 10 2 3-2 6-3 10-2V4c-3-1-7-1-10 2z M12 6v15',
+  mail: 'M3 5h18v14H3z M3 6l9 7 9-7',
 };
 
 export function Icon({ name, size = 18 }: { name: keyof typeof paths; size?: number }) {
@@ -32,17 +33,17 @@ export function ErrorMessage({ message }: { message: string }) {
   return message && <p className="error" role="alert">{message}</p>;
 }
 
-export function FormDialog({ title, busy, close, submit, children, action }: {
-  title: string; busy: boolean; close: () => void; submit: (event: FormEvent<HTMLFormElement>) => void;
-  children: ReactNode; action: string;
+export function FormDialog({ title, busy, close, submit, children, action, className }: {
+  title: string; busy: boolean; close: () => void; submit?: (event: FormEvent<HTMLFormElement>) => void;
+  children: ReactNode; action?: string; className?: string;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => { dialog.current?.showModal(); }, []);
-  return <dialog ref={dialog} aria-labelledby="dialog-title" onCancel={(event) => { event.preventDefault(); if (!busy) close(); }}>
-    <form onSubmit={submit}>
-      <div className="dialog-heading"><h2 id="dialog-title">{title}</h2><button type="button" className="icon-button" aria-label="Close dialog" onClick={close} disabled={busy}><Icon name="close" /></button></div>
+  return <dialog ref={dialog} className={className} aria-labelledby="dialog-title" onCancel={(event) => { event.preventDefault(); if (!busy) close(); }}>
+    <div className="dialog-heading"><h2 id="dialog-title">{title}</h2><button type="button" className="icon-button" aria-label="Close dialog" onClick={close} disabled={busy}><Icon name="close" /></button></div>
+    {submit ? <form onSubmit={submit} className="dialog-form">
       {children}
       <div className="dialog-actions"><button type="button" className="button" onClick={close} disabled={busy}>Cancel</button><button className="button primary" disabled={busy}>{busy ? 'Saving...' : action}</button></div>
-    </form>
+    </form> : children}
   </dialog>;
 }

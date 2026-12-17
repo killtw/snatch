@@ -1,44 +1,63 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { api, ApiError, itemPath, source, webUrl, write, type Item, type Location, type Triage } from './api';
+import { useEffect, useRef, useState, type DragEvent, type FormEvent } from 'react';
+import { api, ApiError, isBook, itemLabel, itemPath, webUrl, write, type EmailAlias, type Item, type Location, type Source, type Triage } from './api';
 import { Reader } from './reader';
+import { SourceDialog } from './source-dialog';
 import { Brand, ErrorMessage, FormDialog, Icon } from './ui';
 
 const sections = [
-  { id: 'inbox', name: 'Inbox', empty: 'Articles you save will appear here.' },
-  { id: 'later', name: 'Later', empty: 'Move articles here to come back to them.' },
-  { id: 'archive', name: 'Archive', empty: 'Archived articles will appear here.' },
+  { id: 'inbox', name: 'Inbox', empty: 'Saved articles and books will appear here.' },
+  { id: 'later', name: 'Later', empty: 'Move items here to come back to them.' },
+  { id: 'archive', name: 'Archive', empty: 'Archived items will appear here.' },
   { id: 'feed', name: 'Feed', empty: 'New items from your feeds will appear here.' },
 ] as const;
 
-type Filter = { location?: Location; tag?: string };
+type Filter = { location?: Location; tag?: string; sourceId?: string };
 type Panel = 'nav' | 'list' | 'reader';
-type Dialog = 'save' | 'paste' | 'tags';
+type ItemDialog = 'save' | 'paste' | 'tags';
+type Dialog = ItemDialog | 'sources' | 'book';
 type Result<T> = { data: T } | { error: string };
 
-function useResource<T>(path: string | null, version: number, refresh: boolean, onUnauthorized: () => void) {
+function useResource<T>(path: string | null, version: number, interval: number, onUnauthorized: () => void) {
   const [result, setResult] = useState<{ path: string; value: Result<T> }>();
   const auth = useRef(onUnauthorized);
   auth.current = onUnauthorized;
   useEffect(() => {
     if (path === null) return;
     const controller = new AbortController();
-    let timer: number;
+    let timer: number | undefined;
+    let loading = false;
+    function schedule() {
+      window.clearTimeout(timer);
+      if (interval && document.visibilityState === 'visible' && !controller.signal.aborted) timer = window.setTimeout(load, interval);
+    }
     async function load() {
+      if (loading) return;
+      loading = true;
       try {
         const data = await api<T>(path!, { signal: controller.signal });
         if (!controller.signal.aborted) setResult({ path: path!, value: { data } });
       } catch (cause) {
         if (controller.signal.aborted) return;
         if (cause instanceof ApiError && cause.status === 401) auth.current();
-        else setResult((previous) => previous?.path === path && 'data' in previous.value && refresh
+        else setResult((previous) => previous?.path === path && 'data' in previous.value && interval
           ? previous : { path: path!, value: { error: (cause as Error).message } });
       } finally {
-        if (refresh && !controller.signal.aborted) timer = window.setTimeout(load, 2200);
+        loading = false;
+        schedule();
       }
     }
+    function onVisibility() {
+      if (document.visibilityState === 'visible') void load();
+      else window.clearTimeout(timer);
+    }
+    if (interval) document.addEventListener('visibilitychange', onVisibility);
     void load();
-    return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [path, version, refresh]);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [path, version, interval]);
   return result?.path === path ? result?.value : undefined;
 }
 
@@ -60,23 +79,43 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   const [notice, setNotice] = useState('');
   const [shortcuts, setShortcuts] = useState(true);
   const [pendingPoll, setPendingPoll] = useState(false);
+  const [mobile, setMobile] = useState(() => window.matchMedia('(max-width: 760px)').matches);
+  const [file, setFile] = useState<File>();
+  const [dragging, setDragging] = useState(false);
+  const dragDepth = useRef(0);
   const searchRef = useRef<HTMLInputElement>(null);
   const listHeading = useRef<HTMLHeadingElement>(null);
   const navHeading = useRef<HTMLDivElement>(null);
-  const itemsPath = '/items?' + new URLSearchParams(query ? { q: query } : filter.tag ? { tag: filter.tag } : filter.location ? { location: filter.location } : {});
-  const list = useResource<Item[]>(itemsPath, version, pendingPoll, ended);
-  const detail = useResource<Item>(id ? itemPath(id) : null, version, pendingPoll, ended);
-  const tagList = useResource<string[]>('/tags', version, false, ended);
+  const params = new URLSearchParams();
+  if (query) params.set('q', query);
+  else if (filter.tag) params.set('tag', filter.tag);
+  else if (filter.location) params.set('location', filter.location);
+  if (filter.sourceId) params.set('sourceId', filter.sourceId);
+  const itemsPath = '/items?' + params;
+  const list = useResource<Item[]>(itemsPath, version, !mobile || panel === 'list' ? pendingPoll ? 2200 : 5000 : 0, ended);
+  const detail = useResource<Item>(id ? itemPath(id) : null, version, pendingPoll ? 2200 : 0, ended);
+  const tagList = useResource<string[]>('/tags', version, 0, ended);
+  const sourceList = useResource<Source[]>('/feeds', version, 0, ended);
+  const alias = useResource<EmailAlias>(dialog === 'sources' ? '/email/alias' : null, version, 0, ended);
+  const sources = data(sourceList) ?? [];
   const items = data(list);
   const item = data(detail);
   const section = sections.find(({ id }) => id === filter.location);
-  const title = query ? 'Search results' : filter.tag || section?.name || 'Library';
+  const selectedSource = sources.find((entry) => entry.id === filter.sourceId);
+  const title = query ? 'Search results' : selectedSource?.title || selectedSource?.address || filter.tag || section?.name || 'Library';
 
   useEffect(() => {
     if (composition) return;
     const timer = window.setTimeout(() => setQuery(search.trim()), 240);
     return () => window.clearTimeout(timer);
   }, [composition, search]);
+
+  useEffect(() => {
+    const viewport = window.matchMedia('(max-width: 760px)');
+    function change() { setMobile(viewport.matches); }
+    viewport.addEventListener('change', change);
+    return () => viewport.removeEventListener('change', change);
+  }, []);
 
   useEffect(() => { setPendingPoll(item?.status === 'pending' || !!items?.some((entry) => entry.status === 'pending')); }, [item, items]);
 
@@ -185,18 +224,63 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
     });
   }
 
-  function showDialog(next: Dialog) { setError(''); setDialog(next); }
+  function submitBook(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const url = String(new FormData(event.currentTarget).get('url') ?? '').trim();
+    void run(async () => {
+      if (file && !/.(pdf|epub)$/i.test(file.name)) throw new Error('Choose a PDF or EPUB file.');
+      if (!file && !webUrl(url)) throw new Error('Choose a file or enter a PDF or EPUB URL.');
+      const saved = file ? await api<{ id: string }>('/books/upload', {
+        method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Filename': encodeURIComponent(file.name) }, body: file,
+      }) : await write<{ id: string }>('/books/import', 'POST', { url });
+      setFilter({ location: 'inbox' });
+      setSearch('');
+      setQuery('');
+      open(saved.id);
+      setNotice('Book added to Inbox.');
+      setDialog(undefined);
+      setFile(undefined);
+    });
+  }
+
+  function fileDrag(event: DragEvent<HTMLElement>) {
+    if (!event.dataTransfer.types.includes('Files')) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = busy ? 'none' : 'copy';
+    if (event.type === 'dragenter' && !dialog && !busy) {
+      dragDepth.current += 1;
+      setDragging(true);
+    } else if (event.type === 'dragleave') {
+      dragDepth.current = Math.max(0, dragDepth.current - 1);
+      if (!dragDepth.current) setDragging(false);
+    } else if (event.type === 'drop') {
+      dragDepth.current = 0;
+      setDragging(false);
+      const dropped = event.dataTransfer.files[0];
+      if (dropped && !busy && (!dialog || dialog === 'book')) {
+        showDialog('book');
+        setFile(dropped);
+        if (event.dataTransfer.files.length > 1) setError('Add one book at a time. The first file was selected.');
+      }
+    }
+  }
+
+  function showDialog(next: Dialog) { setError(''); setDialog(next); if (next === 'book') setFile(undefined); }
+  function closeDialog() { setDialog(undefined); setError(''); setFile(undefined); }
   const shown = { save: 'Save a link', paste: 'Paste article text', tags: 'Edit tags' };
 
-  return <div className="workspace" data-panel={panel}>
+  return <div className="workspace" data-panel={panel} onDragEnter={fileDrag} onDragOver={fileDrag} onDragLeave={fileDrag} onDrop={fileDrag}>
     <aside className="sidebar" aria-label="Library navigation">
       <div ref={navHeading} tabIndex={-1} className="sidebar-heading"><Brand /><button className="icon-button mobile-only" aria-label="Back to list" onClick={showList}><Icon name="close" /></button></div>
-      <button className="button primary save" onClick={() => showDialog('save')}><Icon name="plus" />Save a link</button>
+      <div className="save-actions"><button className="button primary save" onClick={() => showDialog('save')}><Icon name="plus" />Save a link</button><button className="button save" onClick={() => showDialog('book')}><Icon name="book" />Add a book</button></div>
       <nav>
         <h2 className="eyebrow">Library</h2>
         {sections.slice(0, 3).map(({ id, name }) => <button key={id} className="nav-item" aria-current={!query && filter.location === id ? 'page' : undefined} onClick={() => browse({ location: id })}><Icon name={id} />{name}</button>)}
         <h2 className="eyebrow">Sources</h2>
-        <button className="nav-item" aria-current={!query && filter.location === 'feed' ? 'page' : undefined} onClick={() => browse({ location: 'feed' })}><Icon name="feed" />Feed</button>
+        <button className="nav-item" aria-current={!query && filter.location === 'feed' && !filter.sourceId ? 'page' : undefined} onClick={() => browse({ location: 'feed' })}><Icon name="feed" />Feed</button>
+        {sources.map((entry) => <button key={entry.id} className="nav-item source-nav" aria-current={filter.sourceId === entry.id ? 'page' : undefined} onClick={() => browse({ sourceId: entry.id })}><Icon name={entry.kind === 'email' ? 'mail' : 'feed'} size={15} /><span>{entry.title || entry.address}</span></button>)}
+        <button className="nav-item manage-sources" onClick={() => showDialog('sources')}>Manage sources</button>
+        {sourceList && 'error' in sourceList && <button className="nav-item" onClick={refresh}>Retry loading sources</button>}
         <h2 className="eyebrow">Tags</h2>
         {data(tagList)?.map((tag) => <button key={tag} className="nav-item" aria-current={!query && filter.tag === tag ? 'page' : undefined} onClick={() => browse({ tag })}><Icon name="tag" /><span>{tag}</span></button>)}
         {data(tagList)?.length === 0 && <p className="no-tags">No tags yet</p>}
@@ -207,38 +291,46 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
         <div className="account"><span title={email}>{email}</span><button className="icon-button" title="Sign out" aria-label="Sign out" disabled={busy} onClick={() => void run(async () => { await write('/auth/logout', 'POST'); ended(); })}><Icon name="logout" /></button></div>
       </div>
     </aside>
-    <section className="item-list" aria-label="Article list">
+    <section className="item-list" aria-label="Reading list">
       <div className="list-heading">
         <div className="list-controls">
           <button className="icon-button mobile-only" aria-label="Open navigation" onClick={() => { setPanel('nav'); requestAnimationFrame(() => navHeading.current?.focus()); }}><Icon name="menu" /></button>
-          <label className="search"><Icon name="search" /><input ref={searchRef} type="search" value={search} maxLength={400} aria-label="Search all articles" placeholder="Search all articles" onChange={(event) => setSearch(event.target.value)} onCompositionStart={() => setComposition(true)} onCompositionEnd={() => setComposition(false)} /><kbd aria-hidden="true">/</kbd></label>
+          <label className="search"><Icon name="search" /><input ref={searchRef} type="search" value={search} maxLength={400} aria-label={filter.sourceId ? 'Search this source' : 'Search your library'} placeholder={filter.sourceId ? 'Search this source' : 'Search your library'} onChange={(event) => setSearch(event.target.value)} onCompositionStart={() => setComposition(true)} onCompositionEnd={() => setComposition(false)} /><kbd aria-hidden="true">/</kbd></label>
           <button className="icon-button mobile-only" aria-label="Save a link" onClick={() => showDialog('save')}><Icon name="plus" /></button>
         </div>
-        <div className="list-title"><h1 ref={listHeading} tabIndex={-1}>{title}</h1>{items && <span>{items.length} {items.length === 1 ? 'article' : 'articles'}</span>}</div>
+        <div className="list-title"><h1 ref={listHeading} tabIndex={-1}>{title}</h1>{items && <span>{items.length} {items.length === 1 ? 'item' : 'items'}</span>}</div>
       </div>
-      {!list && <p className="list-state" role="status">Loading articles...</p>}
+      {!list && <p className="list-state" role="status">Loading items...</p>}
       {list && 'error' in list && <div className="list-state"><ErrorMessage message={list.error} /><button className="button" onClick={refresh}>Try again</button></div>}
-      {items?.length === 0 && <div className="list-state empty-list"><Icon name={query ? 'search' : section?.id || 'tag'} size={23} /><h2>{query ? 'No matching articles' : 'No articles here'}</h2><p>{query ? 'Try a different search term.' : section?.empty || 'Articles with this tag will appear here.'}</p></div>}
+      {items?.length === 0 && <div className="list-state empty-list"><Icon name={query ? 'search' : selectedSource ? 'feed' : section?.id || 'tag'} size={23} /><h2>{query ? 'No matching items' : 'No items here'}</h2><p>{query ? 'Try a different search term.' : selectedSource ? 'Items from this source will appear here.' : section?.empty || 'Items with this tag will appear here.'}</p></div>}
       {!!items?.length && <ul className="rows">
         {items.map((entry) => <li key={entry.id}>
           <button className="item-row" aria-current={id === entry.id ? 'true' : undefined} onClick={() => open(entry.id)}>
-            <span className="row-meta"><span>{source(entry.url)}</span>{!entry.isRead && <span className="unread-dot"><span className="sr-only">Unread</span></span>}</span>
-            <strong>{entry.title || source(entry.url)}</strong>
-            {(entry.tags.length > 0 || entry.status !== 'ready') && <span className="row-footer">{entry.status !== 'ready' && <span className="status-label">{entry.status === 'pending' ? 'Fetching' : 'Fetch blocked'}</span>}{entry.tags.map((tag) => <span className="chip" key={tag}>{tag}</span>)}</span>}
+            <span className="row-meta"><span>{itemLabel(entry)}</span>{!entry.isRead && <span className="unread-dot"><span className="sr-only">Unread</span></span>}</span>
+            <strong>{entry.title || itemLabel(entry)}</strong>
+            {(entry.tags.length > 0 || (!isBook(entry.kind) && entry.status !== 'ready')) && <span className="row-footer">{!isBook(entry.kind) && entry.status !== 'ready' && <span className="status-label">{entry.status === 'pending' ? 'Fetching' : 'Fetch blocked'}</span>}{entry.tags.map((tag) => <span className="chip" key={tag}>{tag}</span>)}</span>}
           </button>
         </li>)}
       </ul>}
     </section>
     {item ? <Reader key={item.id} item={item} busy={busy} back={showList} patch={patch} tags={() => showDialog('tags')} paste={() => showDialog('paste')} movedFocus={panel === 'reader'} refetch={() => void run(async () => { await write(itemPath(item.id) + '/refetch', 'POST'); setNotice('Browser fetch requested.'); })} /> : <main className="reader placeholder" aria-label="Reader">
       {id && <button className="icon-button mobile-only reader-back" aria-label="Back to list" onClick={showList}><Icon name="left" /></button>}
-      {detail && 'error' in detail ? <div><ErrorMessage message={detail.error} /><button className="button" onClick={refresh}>Try again</button></div> : id ? <p role="status">Opening article...</p> : <div className="reader-empty"><div className="book-ornament"><Icon name="book" size={32} /></div><h2>Choose an article to read</h2><p>Open one from your list or save a link.</p><button className="button" onClick={() => showDialog('save')}><Icon name="plus" /> Save a link</button></div>}
+      {detail && 'error' in detail ? <div><ErrorMessage message={detail.error} /><button className="button" onClick={refresh}>Try again</button></div> : id ? <p role="status">Opening item...</p> : <div className="reader-empty"><div className="book-ornament"><Icon name="book" size={32} /></div><h2>Choose something to read</h2><p>Open an item from your list or add something new.</p><div className="actions"><button className="button" onClick={() => showDialog('save')}>Save a link</button><button className="button" onClick={() => showDialog('book')}>Add a book</button></div></div>}
     </main>}
     <div className={notice || (error && !dialog) ? 'notice' : 'sr-only'}>
       <span role="status">{notice}</span>
       {!dialog && <ErrorMessage message={error} />}
       {(notice || (error && !dialog)) && <button className="icon-button" aria-label="Dismiss message" onClick={() => { setNotice(''); setError(''); }}><Icon name="close" size={16} /></button>}
     </div>
-    {dialog && <FormDialog title={shown[dialog]} close={() => { setDialog(undefined); setError(''); }} busy={busy} submit={submit} action={dialog === 'save' ? 'Save link' : dialog === 'paste' ? 'Save text' : 'Save tags'}>
+    {dragging && <div className="drop-overlay" aria-hidden="true"><div><Icon name="book" size={35} /><strong>Drop a PDF or EPUB here</strong></div></div>}
+    {dialog === 'sources' && <SourceDialog sources={sources} alias={data(alias)} busy={busy} error={error || (alias && 'error' in alias ? alias.error : '') || (sourceList && 'error' in sourceList ? sourceList.error : '')} close={closeDialog} run={(task) => void run(task)} removed={(sourceId) => { if (filter.sourceId === sourceId) browse({ location: 'feed' }); }} />}
+    {dialog === 'book' && <FormDialog title="Add a book" close={closeDialog} busy={busy} submit={submitBook} action={file ? 'Upload book' : 'Import book'}>
+      <label className="book-upload"><span>Choose a PDF or EPUB, or drop it here</span><input type="file" name="file" accept=".pdf,.epub,application/pdf,application/epub+zip" disabled={busy} onChange={(event) => { setFile(event.target.files?.[0]); setError(''); }} />{file && <strong>{file.name}</strong>}</label>
+      {file && <button className="quiet-button" type="button" disabled={busy} onClick={(event) => { const input = event.currentTarget.form?.elements.namedItem('file'); if (input instanceof HTMLInputElement) input.value = ''; setFile(undefined); setError(''); }}>Clear file</button>}
+      <label>Or import by URL<input name="url" type="url" maxLength={8192} placeholder="https://example.org/book.epub" disabled={!!file || busy} /></label>
+      <ErrorMessage message={error} />
+    </FormDialog>}
+    {dialog && dialog !== 'sources' && dialog !== 'book' && <FormDialog title={shown[dialog]} close={closeDialog} busy={busy} submit={submit} action={dialog === 'save' ? 'Save link' : dialog === 'paste' ? 'Save text' : 'Save tags'}>
       {dialog === 'save' && <label>Article URL<input name="value" type="url" maxLength={8192} placeholder="https://example.org/article" required autoFocus /></label>}
       {dialog === 'paste' && <label>Article text<textarea name="value" rows={8} maxLength={200000} required autoFocus /></label>}
       {dialog === 'tags' && <label>Tags (comma separated)<input name="value" defaultValue={item?.tags.join(', ')} autoFocus /></label>}
