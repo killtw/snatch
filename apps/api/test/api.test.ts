@@ -1,0 +1,279 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import pg from 'pg';
+import { createApp } from '../src/app.js';
+import { seedAdmin } from '../src/auth.js';
+import { migrate } from '../src/db.js';
+import type { Item } from '../src/items.js';
+import { workOne } from '../src/worker.js';
+
+const connectionString = process.env.TEST_DATABASE_URL;
+const config = { singleUser: false, autoLogin: false, allowSignup: true };
+const password = 'fixture-password';
+const url = 'https://example.com/article';
+const ready = { status: 'ready', title: 'Retrieved title', html: '<p>Retrieved article</p>', markdown: 'Retrieved article' } as const;
+
+type App = ReturnType<typeof createApp>;
+
+function request(app: App, path: string, options: { method?: string; body?: object; cookie?: string; token?: string } = {}) {
+  const headers = new Headers();
+  if (options.body) headers.set('Content-Type', 'application/json');
+  if (options.cookie) headers.set('Cookie', options.cookie);
+  if (options.token) headers.set('Authorization', 'Bearer ' + options.token);
+  return app.request('/api' + path, {
+    method: options.method,
+    headers,
+    body: options.body ? JSON.stringify(options.body) : undefined,
+  });
+}
+
+function session(response: Response): string {
+  const header = response.headers.get('Set-Cookie');
+  assert.ok(header);
+  assert.match(header, /HttpOnly/i);
+  assert.match(header, /SameSite=Strict/i);
+  return header.split(';')[0]!;
+}
+
+async function register(app: App, email: string) {
+  const response = await request(app, '/auth/signup', { method: 'POST', body: { email, password } });
+  assert.equal(response.status, 201);
+  return session(response);
+}
+
+async function save(app: App, cookie: string) {
+  const response = await request(app, '/items', { method: 'POST', cookie, body: { url } });
+  assert.equal(response.status, 201);
+  return (await response.json() as { id: string }).id;
+}
+
+async function readItem(app: App, cookie: string, id: string) {
+  const response = await request(app, '/items/' + id, { cookie });
+  assert.equal(response.status, 200);
+  return await response.json() as Item;
+}
+
+async function ids(response: Response | Promise<Response>) {
+  const result = await response;
+  assert.equal(result.status, 200);
+  return (await result.json() as Item[]).map(({ id }) => id);
+}
+
+test('PostgreSQL API and ingestion worker', { timeout: 15_000, skip: connectionString ? false : 'set TEST_DATABASE_URL to a dedicated PostgreSQL database' }, async (t) => {
+  const control = new pg.Pool({ connectionString });
+  const schema = 'snatch_test_' + randomUUID().replaceAll('-', '');
+  const db = new pg.Pool({ connectionString, options: '-c search_path=' + schema + ',public' });
+  t.after(async () => {
+    await db.end();
+    try {
+      await control.query('DROP SCHEMA IF EXISTS ' + schema + ' CASCADE');
+    } finally {
+      await control.end();
+    }
+  });
+  await control.query('CREATE SCHEMA ' + schema);
+  await migrate(db);
+  await migrate(db);
+  const app = createApp(db, config);
+
+  await t.test('signup, login, logout and the disabled-signup policy', async () => {
+    assert.deepEqual(await (await request(app, '/auth/me')).json(), { user: null, allowSignup: true });
+    assert.equal((await request(app, '/items')).status, 401);
+    const email = 'reader@example.com';
+    const cookie = await register(app, ' Reader@Example.COM ');
+    assert.deepEqual(await (await request(app, '/auth/me', { cookie })).json(), { user: { email }, allowSignup: true });
+    assert.equal((await request(app, '/auth/signup', { method: 'POST', body: { email, password } })).status, 409);
+    assert.equal((await request(app, '/auth/login', { method: 'POST', body: { email, password: 'wrong' } })).status, 401);
+    const blocked = await app.request('/api/auth/login', {
+      method: 'POST', headers: { Origin: 'https://other.example.com', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, password }),
+    });
+    assert.equal(blocked.status, 403);
+    const proxied = await app.request('http://reader.example.com/api/auth/login', {
+      method: 'POST',
+      headers: { Origin: 'https://reader.example.com', 'X-Forwarded-Proto': 'https', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, password }),
+    });
+    assert.equal(proxied.status, 200);
+    assert.match(proxied.headers.get('Set-Cookie') ?? '', /;\s*Secure\b/i);
+    const login = await request(app, '/auth/login', { method: 'POST', body: { email, password } });
+    assert.equal(login.status, 200);
+    const newCookie = session(login);
+    assert.notEqual(newCookie, cookie);
+    assert.equal((await request(app, '/auth/logout', { method: 'POST', cookie: newCookie })).status, 204);
+    assert.deepEqual(await (await request(app, '/auth/me', { cookie: newCookie })).json(), { user: null, allowSignup: true });
+    const closed = createApp(db, { ...config, allowSignup: false });
+    assert.equal((await request(closed, '/auth/signup', { method: 'POST', body: { email, password } })).status, 403);
+  });
+
+  await t.test('operators can provision an account with signup disabled', async () => {
+    const closed = createApp(db, { ...config, allowSignup: false });
+    const email = 'provisioned@example.com';
+    const child = spawn(process.execPath, ['--import', 'tsx', 'src/create-user.ts', email], {
+      env: { DATABASE_URL: connectionString, PGOPTIONS: '-c search_path=' + schema + ',public', SINGLE_USER_MODE: 'false' },
+      stdio: ['pipe', 'ignore', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.setEncoding('utf8').on('data', (data: string) => { stderr += data; });
+    child.stdin.end(password + '\n');
+    const [code] = await once(child, 'close');
+    assert.equal(code, 0, stderr);
+    const login = await request(closed, '/auth/login', { method: 'POST', body: { email, password } });
+    assert.equal(login.status, 200);
+    assert.deepEqual(await login.json(), { user: { email } });
+  });
+
+  await t.test('single-user seed is stable and auto login only applies in single-user mode', async () => {
+    const email = 'admin@example.com';
+    await seedAdmin(db, { email, password });
+    await seedAdmin(db, { email: 'replacement@example.com', password: 'replacement' });
+    const single = createApp(db, { ...config, singleUser: true });
+    assert.deepEqual(await (await request(single, '/auth/me')).json(), { user: null, allowSignup: false });
+    assert.equal((await request(single, '/auth/signup', { method: 'POST', body: { email, password } })).status, 403);
+    assert.equal((await request(single, '/auth/login', { method: 'POST', body: { email: 'reader@example.com', password } })).status, 401);
+    assert.equal((await request(single, '/auth/login', { method: 'POST', body: { email, password } })).status, 200);
+    const auto = createApp(db, { ...config, singleUser: true, autoLogin: true });
+    assert.deepEqual(await (await request(auto, '/auth/me')).json(), { user: { email }, allowSignup: false });
+    const multi = createApp(db, { ...config, autoLogin: true });
+    assert.equal((await request(multi, '/items')).status, 401);
+  });
+
+  await t.test('reader changes, FTS and Chinese substring search stay within the tenant', async () => {
+    const a = await register(app, 'reader-a@example.com');
+    const b = await register(app, 'reader-b@example.com');
+    assert.equal((await request(app, '/items', { method: 'POST', cookie: a, body: { url: 'file:///fixture' } })).status, 400);
+    assert.equal((await request(app, '/items', { method: 'POST', cookie: a, body: { url: 'https://user@example.com/' } })).status, 400);
+    const first = await save(app, a);
+    const other = await save(app, b);
+    assert.deepEqual(await readItem(app, a, first), {
+      id: first, url, title: url, status: 'pending', location: 'inbox', isRead: false, progress: 0, tags: [], html: '', markdown: '',
+    });
+    const path = '/items/' + first;
+    assert.equal((await request(app, path, { cookie: b })).status, 404);
+    assert.equal((await request(app, path, { method: 'PATCH', cookie: b, body: { progress: 1 } })).status, 404);
+    assert.equal((await request(app, path + '/refetch', { method: 'POST', cookie: b })).status, 404);
+    assert.equal((await request(app, path + '/paste', { method: 'POST', cookie: b, body: { text: 'outsider' } })).status, 404);
+    assert.equal((await request(app, path, { method: 'PATCH', cookie: a, body: { progress: 1.01 } })).status, 400);
+    const update = { location: 'feed', tags: ['news', 'news'], isRead: true, progress: 0.5 };
+    assert.equal((await request(app, path, { method: 'PATCH', cookie: a, body: update })).status, 200);
+    assert.equal((await request(app, path, { method: 'PATCH', cookie: a, body: { location: 'later' } })).status, 200);
+    assert.deepEqual(await (await request(app, '/tags', { cookie: a })).json(), ['news']);
+    assert.deepEqual(await (await request(app, '/tags', { cookie: b })).json(), []);
+    const text = 'Expert guidance on PostgreSQL and Unicode\r\nA <b>literal</b> & \u81fa\u7063\u6b63\u9ad4\u4e2d\u6587';
+    assert.equal((await request(app, path + '/paste', { method: 'POST', cookie: a, body: { text } })).status, 200);
+    const item = await readItem(app, a, first);
+    assert.deepEqual([item.location, item.isRead, item.tags, item.progress, item.status], ['later', true, ['news'], 0.5, 'ready']);
+    assert.equal(item.html, '<p>Expert guidance on PostgreSQL and Unicode<br>A &lt;b&gt;literal&lt;/b&gt; &amp; \u81fa\u7063\u6b63\u9ad4\u4e2d\u6587</p>');
+    assert.ok(item.markdown.includes('\\<b\\>'));
+    assert.deepEqual(await ids(request(app, '/items?location=later&tag=news&q=unicode%20postgresql', { cookie: a })), [first]);
+    assert.deepEqual(await ids(request(app, '/items?q=' + encodeURIComponent('\u6b63\u9ad4'), { cookie: a })), [first]);
+    assert.deepEqual(await ids(request(app, '/items?q=postgreql', { cookie: a })), [first]);
+    assert.deepEqual(await ids(request(app, '/items?q=unicode', { cookie: b })), []);
+    assert.deepEqual(await ids(request(app, '/items?q=&tag=&location=', { cookie: b })), [other]);
+    assert.deepEqual(await ids(request(app, '/items?q=%25%25', { cookie: a })), []);
+    assert.equal((await request(app, '/items/' + other + '/paste', { method: 'POST', cookie: b, body: { text: 'done' } })).status, 200);
+  });
+
+  await t.test('PAT is shown once, authorizes its tenant and enforces scope and revocation', async () => {
+    const a = await register(app, 'token-a@example.com');
+    const b = await register(app, 'token-b@example.com');
+    const id = await save(app, a);
+    const other = await save(app, b);
+    async function create(scope: 'read_only' | 'read_write') {
+      const response = await request(app, '/tokens', { method: 'POST', cookie: a, body: { name: scope, scope } });
+      assert.equal(response.status, 201);
+      return await response.json() as { id: string; token: string };
+    }
+    const read = await create('read_only');
+    const write = await create('read_write');
+    assert.ok(read.token.startsWith('snatch_'));
+    const names = await (await request(app, '/tokens', { cookie: a })).json() as Array<Record<string, unknown>>;
+    assert.equal(names.length, 2);
+    assert.ok(names.every((summary) => !('token' in summary) && !('tokenHash' in summary)));
+    assert.deepEqual(await ids(request(app, '/items', { token: read.token })), [id]);
+    assert.equal((await request(app, '/items/' + other, { token: read.token })).status, 404);
+    assert.equal((await request(app, '/items/' + id, { method: 'PATCH', token: read.token, body: { isRead: true } })).status, 403);
+    assert.equal((await request(app, '/tokens', { token: write.token })).status, 403);
+    const change = await request(app, '/items/' + id, { method: 'PATCH', token: write.token, body: { isRead: true } });
+    assert.equal(change.status, 200);
+    assert.equal((await readItem(app, a, id)).isRead, true);
+    assert.equal((await request(app, '/tokens/' + read.id, { method: 'DELETE', cookie: b })).status, 404);
+    assert.equal((await request(app, '/tokens/' + read.id, { method: 'DELETE', cookie: a })).status, 204);
+    assert.equal((await request(app, '/items', { token: read.token })).status, 401);
+    for (const pair of [[id, a], [other, b]] as const) {
+      await request(app, '/items/' + pair[0] + '/paste', { method: 'POST', cookie: pair[1], body: { text: 'done' } });
+    }
+  });
+
+  await t.test('worker claims once, records blocked results and honors browser-only refetch', async () => {
+    const cookie = await register(app, 'worker@example.com');
+    const id = await save(app, cookie);
+    const signals = Promise.withResolvers<void>();
+    const completed = Promise.withResolvers<typeof ready>();
+    const initial = workOne(db, async (jobUrl, browserOnly) => {
+      signals.resolve();
+      assert.deepEqual([jobUrl, browserOnly], [url, false]);
+      return completed.promise;
+    });
+    await signals.promise;
+    try {
+      assert.equal(await workOne(db, async () => ready), false);
+    } finally {
+      completed.resolve(ready);
+    }
+    await initial;
+    const path = '/items/' + id;
+    assert.equal((await readItem(app, cookie, id)).markdown, ready.markdown);
+    assert.equal((await request(app, path + '/refetch', { method: 'POST', cookie })).status, 202);
+    assert.equal((await readItem(app, cookie, id)).status, 'pending');
+    await workOne(db, async (jobUrl, browserOnly) => {
+      assert.deepEqual([jobUrl, browserOnly], [url, true]);
+      return { status: 'blocked', title: '', html: '', markdown: '' };
+    });
+    const item = await readItem(app, cookie, id);
+    assert.deepEqual([item.status, item.title, item.markdown], ['blocked', ready.title, ready.markdown]);
+  });
+
+  await t.test('expired work is reclaimed and stale output cannot overwrite newer work or manual paste', async () => {
+    const cookie = await register(app, 'recovery@example.com');
+    const id = await save(app, cookie);
+    const signals = Promise.withResolvers<void>();
+    const completed = Promise.withResolvers<typeof ready>();
+    const stale = workOne(db, async () => {
+      signals.resolve();
+      return completed.promise;
+    }, 10);
+    await signals.promise;
+    try {
+      await delay(30);
+      assert.equal(await workOne(db, async () => ({ ...ready, markdown: 'Reclaimed content' })), true);
+    } finally {
+      completed.resolve(ready);
+    }
+    await stale;
+    assert.equal((await readItem(app, cookie, id)).markdown, 'Reclaimed content');
+
+    const path = '/items/' + id;
+    await request(app, path + '/refetch', { method: 'POST', cookie });
+    const started = Promise.withResolvers<void>();
+    const refetched = Promise.withResolvers<typeof ready>();
+    const inFlight = workOne(db, async () => {
+      started.resolve();
+      return refetched.promise;
+    });
+    await started.promise;
+    try {
+      assert.equal((await request(app, path + '/paste', { method: 'POST', cookie, body: { text: 'Manual article' } })).status, 200);
+    } finally {
+      refetched.resolve(ready);
+    }
+    await inFlight;
+    const item = await readItem(app, cookie, id);
+    assert.deepEqual([item.status, item.markdown, item.html], ['ready', 'Manual article', '<p>Manual article</p>']);
+    assert.equal(await workOne(db, async () => ready), false);
+  });
+});
