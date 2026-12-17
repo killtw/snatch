@@ -1,0 +1,8 @@
+name = "snatch-email"
+main = "index.js"
+compatibility_date = "2026-12-18"
+workers_dev = false
+preview_urls = false
+
+[vars]
+SNATCH_WEBHOOK_URL = "https://reader.example.com/api/webhooks/email/cloudflare"
