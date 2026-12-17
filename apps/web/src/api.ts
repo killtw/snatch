@@ -50,4 +50,4 @@ export function webUrl(value: string) {
   }
 }
 
-export const source = (url: string) => webUrl(url)?.hostname.replace(/^www./, '') || url;
+export const source = (url: string) => webUrl(url)?.hostname.replace(/^www[.]/, '') || url;

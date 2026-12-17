@@ -25,14 +25,9 @@ export async function workOne(db: Pool, ingest: Ingest, leaseMs = defaultLeaseMs
   );
   if (!job) return false;
 
-  let result: FetchResult | undefined;
-  if (job.attempts <= maxAttempts) {
-    try {
-      result = await ingest(job.url, job.browserOnly);
-    } catch {
-      // An unexpected ingestion failure can be retried. A returned blocked result is final.
-    }
-  }
+  const result = job.attempts <= maxAttempts
+    ? await ingest(job.url, job.browserOnly).catch(() => undefined)
+    : undefined;
 
   const claim = [job.tenantId, job.itemId, token];
   if (!result && job.attempts < maxAttempts) {
