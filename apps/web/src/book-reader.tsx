@@ -22,13 +22,15 @@ type Progress = {
 const pending = new Map<string, Progress>();
 
 async function persist(id: string, entry: Progress): Promise<void> {
-  window.clearTimeout(entry.timer);
   if (entry.writing) return entry.writing;
+  window.clearTimeout(entry.timer);
   const position = entry.position;
   entry.writing = (async () => {
     try {
       await write(bookPath(id) + '/progress', 'PATCH', position, true);
       if (position === entry.position) pending.delete(id);
+    } catch (cause) {
+      if (position === entry.position) throw cause;
     } finally {
       entry.writing = undefined;
     }
@@ -37,9 +39,9 @@ async function persist(id: string, entry: Progress): Promise<void> {
   return entry.writing;
 }
 
-export function BookReader({ id, heading, movedFocus, tags, theme, width, size }: {
+export function BookReader({ id, heading, movedFocus, status, tags, theme, width, size }: {
   id: string; heading: React.RefObject<HTMLHeadingElement | null>;
-  movedFocus: boolean; tags: string[];
+  movedFocus: boolean; status: string; tags: string[];
 } & Pick<BookViewProps, 'theme' | 'width' | 'size'>) {
   const [result, setResult] = useState<{ book: Book } | { error: string }>();
   const [attempt, setAttempt] = useState(0);
@@ -55,7 +57,7 @@ export function BookReader({ id, heading, movedFocus, tags, theme, width, size }
       if (!controller.signal.aborted) setResult({ error: (cause as Error).message });
     });
     return () => controller.abort();
-  }, [id, attempt]);
+  }, [id, attempt, status]);
 
   useEffect(() => { if (movedFocus) heading.current?.focus({ preventScroll: true }); }, [heading, movedFocus, result]);
 

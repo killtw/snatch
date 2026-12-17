@@ -74,7 +74,7 @@ export function Reader({ item, busy, back, patch, tags, refetch, paste, movedFoc
         <label>Text size <output>{prefs.size}px</output><input type="range" min="15" max="27" value={prefs.size} onChange={(event) => change({ size: event.target.valueAsNumber })} /></label>
       </>}
     </div>}
-    {book ? <BookReader id={item.id} heading={heading} movedFocus={movedFocus} tags={item.tags} {...prefs} /> : <ReadingContent key={item.id + item.status} item={item} width={prefs.width} size={prefs.size}>
+    {book ? <BookReader id={item.id} heading={heading} movedFocus={movedFocus} status={item.status} tags={item.tags} {...prefs} /> : <ReadingContent key={item.id + item.status} item={item} width={prefs.width} size={prefs.size}>
       <div className="article-metadata">
         {articleUrl && <a className="source-link" href={articleUrl.href} target="_blank" rel="noopener noreferrer">{itemLabel(item)} <Icon name="external" size={14} /></a>}
         <h1 ref={heading} tabIndex={-1}>{item.title || itemLabel(item)}</h1>
