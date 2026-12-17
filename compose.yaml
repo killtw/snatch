@@ -12,6 +12,13 @@ services:
       ALLOW_SIGNUP: ${ALLOW_SIGNUP:-false}
       BROWSER_URL: ws://browser:3001/
       ALLOW_PRIVATE_FETCH: ${ALLOW_PRIVATE_FETCH:-false}
+      INBOUND_EMAIL_DOMAIN: ${INBOUND_EMAIL_DOMAIN:-}
+      CLOUDFLARE_EMAIL_WEBHOOK_SECRET: ${CLOUDFLARE_EMAIL_WEBHOOK_SECRET:-}
+      MAILGUN_SIGNING_KEY: ${MAILGUN_SIGNING_KEY:-}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-100}
+      STORAGE_DIR: /data
+    volumes:
+      - book-data:/data
     networks: [public, database, rendering]
     depends_on:
       postgres:
@@ -47,3 +54,4 @@ networks:
     internal: true
 volumes:
   postgres-data: {}
+  book-data: {}

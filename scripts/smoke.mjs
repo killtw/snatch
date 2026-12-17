@@ -4,7 +4,12 @@ import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const paragraph = '這是一篇繁體中文文章，記錄了北海岸一整天的閱讀筆記。'.repeat(15);
-const fixture = createServer((_, res) => {
+const fixture = createServer((request, res) => {
+  if (request.url === '/feed.xml') {
+    res.writeHead(200, { 'content-type': 'application/rss+xml; charset=utf-8', etag: '"1"' });
+    res.end('<rss version="2.0"><channel><title>Coast</title><link>https://example.org/</link><description>Coast reports</description><item><guid isPermaLink="false">first</guid><title>海岸潮汐</title><link>https://example.org/tide</link><description>清晨觀測</description></item></channel></rss>');
+    return;
+  }
   res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
   res.end('<title>Reading fixture</title><article></article><script>document.querySelector("article").innerHTML = ' + JSON.stringify('<h1>Reading fixture</h1><p>' + paragraph + '</p>') + '</script>');
 });
@@ -41,7 +46,16 @@ try {
   const matches = await api('/items?' + new URLSearchParams({location:'later', q:'海岸', tag:'coast'}));
   assert.ok(matches.some(match => match.id === item.id));
   assert.equal((await api('/items/' + item.id)).progress, 0.5);
-  console.log('Passed browser fallback, CJK search, triage, tags and progress.');
+  await api('/feeds', 'POST', { url: 'http://127.0.0.1:' + fixture.address().port + '/feed.xml' });
+  let entries = [];
+  for (let i = 0; i < 60; i++) {
+    entries = await api('/items?' + new URLSearchParams({ location: 'feed', q: '潮汐' }));
+    if (entries.length) break;
+    await delay(500);
+  }
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].kind, 'rss');
+  console.log('Passed browser fallback, RSS polling, CJK search, triage, tags and progress.');
 } finally {
   fixture.close();
 }
