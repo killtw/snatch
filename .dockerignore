@@ -1,0 +1,16 @@
+**
+!package.json
+!pnpm-workspace.yaml
+!pnpm-lock.yaml
+!apps/
+!apps/**
+!packages/
+!packages/**
+!deploy/
+!deploy/**
+**/node_modules
+**/dist
+**/.env*
+**/*.pfx
+**/*.key
+**/*.pem
