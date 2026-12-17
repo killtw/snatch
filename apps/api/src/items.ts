@@ -14,6 +14,8 @@ export const itemPatch = z.strictObject({
 });
 
 export type Item = {
+  kind: 'web' | 'rss' | 'email' | 'pdf' | 'epub';
+  sourceId: string | null;
   id: string;
   url: string;
   title: string;
@@ -26,8 +28,8 @@ export type Item = {
   markdown: string;
 };
 
-type ItemFilters = { location?: Item['location']; tag?: string; q?: string };
-const fields = 'id, url, title, location, is_read AS "isRead", tags, progress, status, html, markdown';
+type ItemFilters = { location?: Item['location']; tag?: string; q?: string; sourceId?: string };
+const fields = 'id, kind, source_id AS "sourceId", url, title, location, is_read AS "isRead", tags, progress, status, html, markdown';
 
 export async function listItems(db: Pool, tenantId: string, filters: ItemFilters): Promise<Item[]> {
   const { q } = filters;
@@ -39,8 +41,9 @@ export async function listItems(db: Pool, tenantId: string, filters: ItemFilters
     'OR lower(title) LIKE lower($5) OR lower(markdown) LIKE lower($5) ' +
     'OR (length($4) >= 3 AND (lower($4) OPERATOR(public.<%) lower(title) ' +
     'OR lower($4) OPERATOR(public.<%) lower(markdown)))) ' +
+    'AND ($6::uuid IS NULL OR source_id = $6) ' +
     'ORDER BY created_at DESC, id DESC',
-    [tenantId, filters.location ?? null, filters.tag ?? null, q || null, pattern],
+    [tenantId, filters.location ?? null, filters.tag ?? null, q || null, pattern, filters.sourceId ?? null],
   );
   return rows;
 }
@@ -80,7 +83,7 @@ export async function listTags(db: Pool, tenantId: string): Promise<string[]> {
 export async function refetchItem(db: Pool, tenantId: string, id: string): Promise<Item | null> {
   return transaction(db, async (client) => {
     const { rows: [item] } = await client.query<Item>(
-      "UPDATE items SET status = 'pending' WHERE tenant_id = $1 AND id = $2 RETURNING " + fields,
+      "UPDATE items SET status = 'pending' WHERE tenant_id = $1 AND id = $2 AND kind = 'web' RETURNING " + fields,
       [tenantId, id],
     );
     if (!item) return null;
@@ -102,7 +105,7 @@ export async function pasteItem(db: Pool, tenantId: string, id: string, text: st
   const markdown = normalized.replace(/[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]/g, '\\$&');
   return transaction(db, async (client) => {
     const { rows: [item] } = await client.query<Item>(
-      "UPDATE items SET status = 'ready', html = $3, markdown = $4 WHERE tenant_id = $1 AND id = $2 RETURNING " + fields,
+      "UPDATE items SET status = 'ready', html = $3, markdown = $4 WHERE tenant_id = $1 AND id = $2 AND kind = 'web' RETURNING " + fields,
       [tenantId, id, html, markdown],
     );
     if (!item) return null;
