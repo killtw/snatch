@@ -15,12 +15,16 @@
     "@hono/node-server": "^1.19.0",
     "@snatch/ingest": "workspace:*",
     "hono": "^4.12.0",
+    "parse5": "^8.1.1",
     "pg": "^8.16.0",
+    "saxes": "6.0.0",
+    "yauzl": "^3.4.0",
     "zod": "^4.0.0"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
     "@types/pg": "^8.15.0",
+    "@types/yauzl": "2.10.3",
     "tsx": "^4.20.0",
     "typescript": "^5.9.0"
   }

@@ -150,7 +150,7 @@ test('PostgreSQL API and ingestion worker', { timeout: 15_000, skip: connectionS
     const first = await save(app, a);
     const other = await save(app, b);
     assert.deepEqual(await readItem(app, a, first), {
-      id: first, url, title: url, status: 'pending', location: 'inbox', isRead: false, progress: 0, tags: [], html: '', markdown: '',
+      id: first, kind: 'web', sourceId: null, url, title: url, status: 'pending', location: 'inbox', isRead: false, progress: 0, tags: [], html: '', markdown: '',
     });
     const path = '/items/' + first;
     assert.equal((await request(app, path, { cookie: b })).status, 404);

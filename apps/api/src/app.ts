@@ -14,10 +14,15 @@ import {
   createItem, getItem, itemPatch, listItems, listTags, location, nonNul, pasteItem, refetchItem, tag, updateItem,
 } from './items.js';
 
+import { feedRoutes } from './feeds.js';
+import { emailWebhooks, aliasRoutes } from './email.js';
+import { bookRoutes } from './books.js';
+
 const sessionCookie = 'snatch_session';
 const scopes = z.enum(['read_only', 'read_write']);
 const idSchema = z.uuid();
 const querySchema = z.object({
+  sourceId: z.uuid().optional(),
   location: z.preprocess((value) => value === '' ? undefined : value, location.optional()),
   tag: z.preprocess((value) => value === '' ? undefined : value, tag.optional()),
   q: z.string().trim().max(400).refine(nonNul).optional(),
@@ -28,7 +33,7 @@ const urlSchema = z.object({
 });
 const pasteSchema = z.object({ text: z.string().trim().min(1).max(200_000).refine(nonNul) });
 const tokenSchema = z.object({ name: tag, scope: scopes });
-type ApiEnv = { Variables: { actor: Actor } };
+export type ApiEnv = { Variables: { actor: Actor } };
 
 async function readJson<T>(c: Context, schema: z.ZodType<T>) {
   const contentType = c.req.header('Content-Type')?.split(';')[0]?.trim().toLowerCase();
@@ -70,7 +75,9 @@ export function createApp(db: Pool, config: AuthConfig) {
     }
     await next();
   });
-  api.use('*', bodyLimit({ maxSize: 1_250_000, onError: (c) => c.json({ error: 'Request too large' }, 413) }));
+  const limitBody = bodyLimit({ maxSize: 1_250_000, onError: (c) => c.json({ error: 'Request too large' }, 413) });
+  api.use('*', (c, next) => c.req.path === '/api/books/upload' && c.req.method === 'POST' ? next() : limitBody(c, next));
+  api.route('/webhooks/email', emailWebhooks(db));
 
   api.get('/health', (c) => c.json({ status: 'ok' }));
   api.get('/auth/me', async (c) => {
@@ -114,6 +121,12 @@ export function createApp(db: Pool, config: AuthConfig) {
   });
   api.use('/items/*', requireActor);
   api.use('/tags', requireActor);
+  api.use('/feeds/*', requireActor);
+  api.use('/email/*', requireActor);
+  api.use('/books/*', requireActor);
+  api.route('/feeds', feedRoutes(db));
+  api.route('/email', aliasRoutes(db));
+  api.route('/books', bookRoutes(db));
   api.use('/tokens/*', requireActor, async (c, next) => {
     if (c.var.actor.kind !== 'member') return c.json({ error: 'Insufficient permission' }, 403);
     await next();

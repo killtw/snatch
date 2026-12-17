@@ -8,6 +8,9 @@ import { seedAdmin } from './auth.js';
 import { migrate } from './db.js';
 import { startWorker } from './worker.js';
 
+import { pollOne } from './feeds.js';
+import { extractOne } from './books.js';
+
 async function main() {
   const connectionString = process.env.DATABASE_URL;
   if (!connectionString) throw new Error('Set DATABASE_URL before starting Snatch');
@@ -35,7 +38,7 @@ async function main() {
   });
 
   const server = serve({ fetch: app.fetch, port: 3000 });
-  const stopWorker = startWorker(db, ingest);
+  const stopWorker = startWorker(db, ingest, [() => pollOne(db), () => extractOne(db)]);
   let shutdownStarted = false;
   async function shutdown() {
     if (shutdownStarted) return;
