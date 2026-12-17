@@ -1,0 +1,62 @@
+import { extractArticle, isHtml } from './article.js';
+import { render } from './browser.js';
+import { BlockedDestination, documentLimit, httpUrl, timeoutMs, transport } from './transport.js';
+
+export interface IngestionResult {
+  status: 'ready' | 'blocked';
+  title: string;
+  html: string;
+  markdown: string;
+}
+
+const concurrentJobs = 2;
+const queueLimit = 32;
+let activeJobs = 0;
+const queue: Array<() => void> = [];
+
+export async function ingest(value: string, browserOnly: boolean): Promise<IngestionResult> {
+  const blocked: IngestionResult = { status: 'blocked', title: '', html: '', markdown: '' };
+  let url: URL;
+  try {
+    url = httpUrl(value);
+    blocked.title = url.hostname.slice(0, 512);
+  } catch {
+    return blocked;
+  }
+  if (activeJobs < concurrentJobs) activeJobs++;
+  else {
+    if (queue.length >= queueLimit) return blocked;
+    await new Promise<void>((resume) => queue.push(resume));
+  }
+
+  const endpoint = process.env.BROWSER_URL || 'ws://browser:3001/';
+  try {
+    if (!browserOnly) {
+      try {
+        const response = await transport(AbortSignal.timeout(timeoutMs), endpoint)(url, { limit: documentLimit });
+        if (response.status >= 200 && response.status < 300 && isHtml(response.headers['content-type'])) {
+          const { title, content } = extractArticle(response.body, response.url, response.headers['content-type']);
+          if (title) blocked.title = title;
+          if (content) return { status: 'ready', title: blocked.title, ...content };
+        }
+      } catch (error) {
+        if (error instanceof BlockedDestination) return blocked;
+      }
+    }
+
+    const signal = AbortSignal.timeout(timeoutMs);
+    const page = await render(url, endpoint, signal, transport(signal, endpoint));
+    if (page) {
+      const { title, content } = extractArticle(page.html, page.url);
+      if (title) blocked.title = title;
+      if (content) return { status: 'ready', title: blocked.title, ...content };
+    }
+    return blocked;
+  } catch {
+    return blocked;
+  } finally {
+    const resume = queue.shift();
+    if (resume) resume();
+    else activeJobs--;
+  }
+}
