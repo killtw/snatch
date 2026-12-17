@@ -8,7 +8,7 @@ const maxElements = 35_000;
 const minArticleCharacters = 200;
 const allowedSchemes = ['http', 'https'];
 
-function originalUrl(value: string | undefined, base: URL): string | undefined {
+function originalUrl(value: string | undefined, base?: URL): string | undefined {
   if (!value) return undefined;
   try {
     const url = new URL(value, base);
@@ -64,6 +64,35 @@ export function isHtml(contentType: string | undefined): boolean {
   return !contentType || /^\s*(?:text\/html|application\/xhtml\+xml)\s*(?:;|$)/i.test(contentType);
 }
 
+function cleanHtml(source: string, url?: URL): string {
+  return sanitizeHtml(source, {
+    allowedTags: [...sanitizeHtml.defaults.allowedTags, 'img'],
+    allowedAttributes: { a: ['href', 'rel'], img: ['src', 'alt', 'referrerpolicy'], ol: ['start'], td: ['colspan', 'rowspan'], th: ['colspan', 'rowspan'] },
+    allowedSchemes,
+    allowProtocolRelative: false,
+    nonTextTags: ['script', 'style', 'textarea', 'option', 'xmp', 'iframe', 'object', 'svg', 'math'],
+    transformTags: {
+      a: (tagName, { href }) => {
+        const target = originalUrl(href, url);
+        const attribs: Record<string, string> = target ? { href: target, rel: 'noopener noreferrer' } : {};
+        return { tagName, attribs };
+      },
+      img: (tagName, { src, alt }) => {
+        const target = originalUrl(src, url);
+        const attribs: Record<string, string> = target ? { src: target, alt: alt ?? '', referrerpolicy: 'no-referrer' } : {};
+        return { tagName, attribs };
+      },
+    },
+    exclusiveFilter: ({ tag, attribs }) => tag === 'img' && !attribs.src,
+    nestingLimit: 80,
+  });
+}
+
+export function sanitizeContent(source: string, base?: URL) {
+  const html = cleanHtml(source, base);
+  return { html, markdown: toMarkdown(html) };
+}
+
 export function extractArticle(source: string | Buffer, url: URL, contentType?: string) {
   // No resource loader or script execution is enabled in the extraction DOM.
   const dom = new JSDOM(source, { url: url.href, contentType: contentType?.replace(/application\/xhtml\+xml/i, 'text/html') });
@@ -74,27 +103,7 @@ export function extractArticle(source: string | Buffer, url: URL, contentType?: 
     const article = new Readability(document, { maxElemsToParse: maxElements }).parse();
     const title = article?.title?.trim().slice(0, 512) || pageTitle;
     if (!article?.content || Buffer.byteLength(article.content) > documentLimit) return { title };
-    const html = sanitizeHtml(article.content, {
-      allowedTags: [...sanitizeHtml.defaults.allowedTags, 'img'],
-      allowedAttributes: { a: ['href', 'rel'], img: ['src', 'alt', 'referrerpolicy'], ol: ['start'] },
-      allowedSchemes,
-      allowProtocolRelative: false,
-      nonTextTags: ['script', 'style', 'textarea', 'option', 'xmp', 'iframe', 'object', 'svg', 'math'],
-      transformTags: {
-        a: (tagName, { href }) => {
-          const target = originalUrl(href, url);
-          const attribs: Record<string, string> = target ? { href: target, rel: 'noopener noreferrer' } : {};
-          return { tagName, attribs };
-        },
-        img: (tagName, { src, alt }) => {
-          const target = originalUrl(src, url);
-          const attribs: Record<string, string> = target ? { src: target, alt: alt ?? '', referrerpolicy: 'no-referrer' } : {};
-          return { tagName, attribs };
-        },
-      },
-      exclusiveFilter: ({ tag, attribs }) => tag === 'img' && !attribs.src,
-      nestingLimit: 80,
-    });
+    const html = cleanHtml(article.content, url);
     if (Buffer.byteLength(html) > documentLimit) return { title };
     const cleaned = JSDOM.fragment(html);
     const text = (cleaned.textContent ?? '').replace(/\s+/g, ' ').trim();
