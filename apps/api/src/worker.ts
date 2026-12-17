@@ -1,0 +1,81 @@
+import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+import type { Pool } from 'pg';
+import { transaction } from './db.js';
+
+type FetchResult = { status: 'ready' | 'blocked'; title: string; html: string; markdown: string };
+export type Ingest = (url: string, browserOnly: boolean) => Promise<FetchResult>;
+type Job = { tenantId: string; itemId: string; url: string; browserOnly: boolean; attempts: number };
+const maxAttempts = 3;
+const defaultLeaseMs = 90_000;
+
+export async function workOne(db: Pool, ingest: Ingest, leaseMs = defaultLeaseMs): Promise<boolean> {
+  const token = randomUUID();
+  const { rows: [job] } = await db.query<Job>(
+    'WITH candidate AS (SELECT tenant_id, item_id FROM ingestion_jobs ' +
+    'WHERE available_at <= now() AND (lease_until IS NULL OR lease_until <= now()) ' +
+    'ORDER BY available_at, tenant_id, item_id LIMIT 1 FOR UPDATE SKIP LOCKED), ' +
+    'claimed AS (UPDATE ingestion_jobs j SET lease_token = $1, ' +
+    "lease_until = now() + $2 * interval '1 millisecond', attempts = j.attempts + 1 " +
+    'FROM candidate c WHERE j.tenant_id = c.tenant_id AND j.item_id = c.item_id ' +
+    'RETURNING j.tenant_id, j.item_id, j.browser_only, j.attempts) ' +
+    'SELECT c.tenant_id AS "tenantId", c.item_id AS "itemId", i.url, c.browser_only AS "browserOnly", c.attempts ' +
+    'FROM claimed c JOIN items i ON i.tenant_id = c.tenant_id AND i.id = c.item_id',
+    [token, leaseMs],
+  );
+  if (!job) return false;
+
+  let result: FetchResult | undefined;
+  if (job.attempts <= maxAttempts) {
+    try {
+      result = await ingest(job.url, job.browserOnly);
+    } catch {
+      // An unexpected ingestion failure can be retried. A returned blocked result is final.
+    }
+  }
+
+  const claim = [job.tenantId, job.itemId, token];
+  if (!result && job.attempts < maxAttempts) {
+    await db.query(
+      'UPDATE ingestion_jobs SET lease_token = NULL, lease_until = NULL, ' +
+      "available_at = now() + $4 * interval '1 second' WHERE tenant_id = $1 AND item_id = $2 AND lease_token = $3",
+      [...claim, 2 ** job.attempts],
+    );
+    return true;
+  }
+
+  await transaction(db, async (client) => {
+    await client.query('SELECT id FROM items WHERE tenant_id = $1 AND id = $2 FOR UPDATE', claim.slice(0, 2));
+    const { rowCount } = await client.query(
+      'DELETE FROM ingestion_jobs WHERE tenant_id = $1 AND item_id = $2 AND lease_token = $3',
+      claim,
+    );
+    if (!rowCount) return;
+    const article = result?.status === 'ready' ? result : undefined;
+    await client.query(
+      'UPDATE items SET status = $3, title = COALESCE($4, title), ' +
+      'html = COALESCE($5, html), markdown = COALESCE($6, markdown) WHERE tenant_id = $1 AND id = $2',
+      [job.tenantId, job.itemId, article ? 'ready' : 'blocked', result?.title || null,
+        article?.html ?? null, article?.markdown ?? null],
+    );
+  });
+  return true;
+}
+
+export function startWorker(db: Pool, ingest: Ingest) {
+  const stop = new AbortController();
+  const finished = (async () => {
+    while (!stop.signal.aborted) {
+      try {
+        if (await workOne(db, ingest)) continue;
+      } catch {
+        console.error('Ingestion worker could not process a PostgreSQL job');
+      }
+      await delay(500, undefined, { signal: stop.signal }).catch(() => undefined);
+    }
+  })();
+  return async () => {
+    stop.abort();
+    await finished;
+  };
+}
