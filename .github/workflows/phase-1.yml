@@ -1,0 +1,35 @@
+name: Core reader
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 3s --health-timeout 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install -g pnpm@10.32.1
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck && pnpm lint && pnpm test && pnpm build
+        env:
+          TEST_DATABASE_URL: postgresql://postgres@127.0.0.1/postgres
+      - name: Run the three-service reading loop
+        env:
+          SINGLE_USER_MODE: 'false'
+          ALLOW_SIGNUP: 'true'
+          ALLOW_PRIVATE_FETCH: 'true'
+        run: |
+          export POSTGRES_PASSWORD="$(openssl rand -hex 20)"
+          docker compose build
+          docker compose up -d --wait
+          curl --retry 30 --retry-all-errors --retry-delay 1 -fsS http://localhost:3000/api/auth/me > /dev/null
+          docker compose exec -T app node --input-type=module < scripts/smoke.mjs
