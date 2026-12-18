@@ -18,9 +18,13 @@ const fixture = createServer(async (request, res) => {
     res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'The coast at dawn.' } }] }));
     return;
   }
+  if (request.url === '/news') {
+    res.writeHead(200, { 'content-type': 'text/html' }).end('<link rel="alternate" type="application/rss+xml" href="feed.xml">');
+    return;
+  }
   if (request.url === '/feed.xml') {
     res.writeHead(200, { 'content-type': 'application/rss+xml; charset=utf-8', etag: '"1"' });
-    res.end('<rss version="2.0"><channel><title>Coast</title><link>https://example.org/</link><description>Coast reports</description><item><guid isPermaLink="false">first</guid><title>海岸潮汐</title><link>https://example.org/tide</link><description>清晨觀測</description></item></channel></rss>');
+    res.end('<rss version="2.0"><channel><title>Coast</title><link>https://example.org/</link><description>Coast reports</description><item><guid isPermaLink="false">first</guid><title>海岸潮汐</title><pubDate>Tue, 01 Apr 2025 12:00:00 GMT</pubDate><link>https://example.org/tide</link><description>清晨觀測</description></item></channel></rss>');
     return;
   }
   res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
@@ -59,7 +63,10 @@ try {
   const matches = await api('/items?' + new URLSearchParams({location:'later', q:'海岸', tag:'coast'}));
   assert.ok(matches.some(match => match.id === item.id));
   assert.equal((await api('/items/' + item.id)).progress, 0.5);
-  await api('/feeds', 'POST', { url: 'http://127.0.0.1:' + fixture.address().port + '/feed.xml' });
+  const origin = 'http://127.0.0.1:' + fixture.address().port;
+  const feed = await api('/feeds', 'POST', { url: origin + '/news' });
+  assert.equal(feed.address, origin + '/feed.xml');
+  assert.equal(feed.title, 'Coast');
   let entries = [];
   for (let i = 0; i < 60; i++) {
     entries = await api('/items?' + new URLSearchParams({ location: 'feed', q: '潮汐' }));
@@ -67,8 +74,15 @@ try {
     await delay(500);
   }
   assert.equal(entries.length, 1);
-  assert.equal(entries[0].kind, 'rss');
-  const origin = 'http://127.0.0.1:' + fixture.address().port;
+  const entry = entries[0];
+  assert.equal(entry.kind, 'rss');
+  assert.equal(entry.publishedAt, '2025-04-01T12:00:00.000Z');
+  const inbox = '/items?location=inbox&sort=oldest';
+  assert.ok((await api(inbox)).some(row => row.id === entry.id));
+  assert.equal((await api('/items/' + entry.id)).isRead, false);
+  await api('/items/' + entry.id, 'PATCH', { isRead: true });
+  assert.ok(!(await api(inbox)).some(row => row.id === entry.id));
+  assert.ok((await api('/items?location=feed')).some(row => row.id === entry.id));
   const syntheticKey = randomUUID();
   await api('/ai/config', 'PUT', { baseUrl: origin + '/v1', apiKey: syntheticKey, chatModel: 'fixture', embeddingModel: '', autoTag: false, autoSummarize: false });
   const config = await api('/ai/config');
