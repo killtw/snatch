@@ -34,10 +34,12 @@ This document is authoritative. Decisions below are locked; change them only by 
 - Two tracks:
   - **Library** with locations `inbox`, `later`, `archive`. Manually saved URLs and uploaded / imported PDF and EPUB land in `inbox`.
   - **Feed**: RSS and email newsletter items land in `feed` with read / unread state, and can be moved to Library `inbox` or `later` in one action. Each source has a setting to auto-route new items straight into Library `inbox`.
+- The Inbox view lists unread items from both `inbox` and `feed`. Opening an item preserves its read state. The Feed and individual source views also show read items.
+- Lists can sort by publication time (falling back to save time), newest or oldest first, or by title. The web app remembers the selection.
 - Tags on items; full-text search across items.
 - Desktop: three panes — left nav (locations, tags, feeds), middle item list, right reader with a collapsible AI panel. Keyboard shortcuts at minimum: `j`/`k` next / previous, `e` archive, `l` later, `/` search.
 - Mobile: responsive single-pane layout plus PWA manifest (works when added to the iPhone Safari home screen).
-- Reader controls: font size, line width, Light / Dark / Sepia themes; reading progress persisted per item.
+- Reader controls: font size, line width, and Kami / Light / Dark / Sepia themes; reading progress persisted per item. Kami is the default workspace theme and uses system serif fonts.
 
 ### Out of scope (do not build)
 
@@ -57,6 +59,7 @@ Highlights, notes, spaced repetition, MOBI / AZW3, YouTube transcripts, X thread
 ### RSS
 
 - Subscribe / unsubscribe, OPML import and export.
+- When subscribing without a custom title, resolve RSS or Atom alternate links from a website and use the feed title, site title, or hostname. Each fetch uses the application SSRF policy.
 - Poll every 30 minutes with `ETag` / `Last-Modified` conditional requests and exponential backoff on errors.
 
 ### Email newsletters
