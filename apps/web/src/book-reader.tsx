@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { api, bookPath, write, type Book, type BookPosition } from './api';
+import type { Preferences } from './reading-preferences';
 import { ErrorMessage, Icon } from './ui';
 
 const PdfReader = lazy(() => import('./pdf-reader'));
@@ -9,10 +10,7 @@ export type BookViewProps = {
   book: Book;
   position?: BookPosition;
   save: (position: BookPosition) => void;
-  theme: 'Light' | 'Dark' | 'Sepia';
-  width: 'Narrow' | 'Comfortable' | 'Wide';
-  size: number;
-};
+} & Preferences;
 
 type Progress = {
   position: BookPosition;

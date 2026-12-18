@@ -3,20 +3,8 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type UIEvent } f
 import { isBook, itemLabel, itemPath, webUrl, write, type Item, type Triage } from './api';
 import { BookReader } from './book-reader';
 import { AiPanel } from './ai-panel';
-import { ErrorMessage, Icon } from './ui';
-
-const themes = ['Light', 'Dark', 'Sepia'] as const;
-const widths = ['Narrow', 'Comfortable', 'Wide'] as const;
-type Preferences = { theme: typeof themes[number]; width: typeof widths[number]; size: number };
-const defaultPreferences: Preferences = { theme: 'Light', width: 'Comfortable', size: 19 };
-
-function preferences(): Preferences {
-  try {
-    const saved = JSON.parse(localStorage.getItem('snatch:reader') ?? 'null');
-    if (saved && themes.includes(saved.theme) && widths.includes(saved.width) && Number.isInteger(saved.size) && saved.size >= 15 && saved.size <= 27) return saved;
-  } catch { /* Storage can be unavailable in private contexts. */ }
-  return defaultPreferences;
-}
+import { widths, type Preferences } from './reading-preferences';
+import { ErrorMessage, Icon, ThemeSelect } from './ui';
 
 function cleanArticle(html: string) {
   const article = DOMPurify.sanitize(html, {
@@ -42,12 +30,12 @@ function cleanArticle(html: string) {
   return template.innerHTML;
 }
 
-export function Reader({ item, busy, back, patch, tags, refetch, paste, movedFocus, ended }: {
+export function Reader({ item, busy, back, patch, tags, refetch, paste, movedFocus, ended, prefs, changePreferences }: {
   item: Item; busy: boolean; back: () => void; patch: (value: Triage) => void;
   tags: () => void; refetch: () => void; paste: () => void; movedFocus: boolean;
   ended: () => void;
+  prefs: Preferences; changePreferences: (next: Partial<Preferences>) => void;
 }) {
-  const [prefs, setPrefs] = useState(preferences);
   const [settings, setSettings] = useState(false);
   const [showAi, setShowAi] = useState(false);
   const articleUrl = webUrl(item.url);
@@ -55,12 +43,7 @@ export function Reader({ item, busy, back, patch, tags, refetch, paste, movedFoc
   const webArticle = !book && item.kind !== 'email' && item.kind !== 'rss';
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => { if (movedFocus) heading.current?.focus({ preventScroll: true }); }, [movedFocus]);
-  function change(next: Partial<Preferences>) {
-    const value = { ...prefs, ...next };
-    setPrefs(value);
-    try { localStorage.setItem('snatch:reader', JSON.stringify(value)); } catch { return; }
-  }
-  return <main className={'reader theme-' + prefs.theme.toLowerCase()} aria-label="Reader">
+  return <main className="reader" aria-label="Reader">
     <header className="reader-toolbar">
       <button className="icon-button mobile-only" aria-label="Back to list" onClick={back}><Icon name="left" /></button>
       {item.location !== 'inbox' && <button className="tool" onClick={() => patch({ location: 'inbox' })} disabled={busy}><Icon name="inbox" /><span>Inbox</span></button>}
@@ -72,10 +55,10 @@ export function Reader({ item, busy, back, patch, tags, refetch, paste, movedFoc
       <button className="type-button" aria-label="Reading settings" aria-expanded={settings} aria-controls="reading-settings" onClick={() => setSettings(!settings)}>Aa</button>
     </header>
     {settings && <div className="reading-settings" id="reading-settings">
-      <label>Theme<select value={prefs.theme} onChange={(event) => change({ theme: event.target.value as Preferences['theme'] })}>{themes.map((theme) => <option key={theme}>{theme}</option>)}</select></label>
+      <ThemeSelect value={prefs.theme} change={(theme) => changePreferences({ theme })} />
       {item.kind !== 'pdf' && <>
-        <label>Line width<select value={prefs.width} onChange={(event) => change({ width: event.target.value as Preferences['width'] })}>{widths.map((width) => <option key={width}>{width}</option>)}</select></label>
-        <label>Text size <output>{prefs.size}px</output><input type="range" min="15" max="27" value={prefs.size} onChange={(event) => change({ size: event.target.valueAsNumber })} /></label>
+        <label>Line width<select value={prefs.width} onChange={(event) => changePreferences({ width: event.target.value as Preferences['width'] })}>{widths.map((width) => <option key={width}>{width}</option>)}</select></label>
+        <label>Text size <output>{prefs.size}px</output><input type="range" min="15" max="27" value={prefs.size} onChange={(event) => changePreferences({ size: event.target.valueAsNumber })} /></label>
       </>}
     </div>}
     {!book && item.status === 'ready' && showAi && <AiPanel item={item} busy={busy} applyTags={(tags) => patch({ tags })} ended={ended} />}

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type DragEvent, type FormEvent } from 'react';
 import { api, ApiError, isBook, itemLabel, itemPath, webUrl, write, type EmailAlias, type Item, type Location, type Source, type Triage } from './api';
 import { Reader } from './reader';
+import { readPreferences, savePreferences, type Preferences } from './reading-preferences';
 import { SourceDialog } from './source-dialog';
 import { SettingsDialog } from './settings-dialog';
 import { Brand, ErrorMessage, FormDialog, Icon } from './ui';
@@ -17,6 +18,17 @@ type Panel = 'nav' | 'list' | 'reader';
 type ItemDialog = 'save' | 'paste' | 'tags';
 type Dialog = ItemDialog | 'sources' | 'book' | 'settings';
 type Result<T> = { data: T } | { error: string };
+const sorts = { newest: 'Newest first', oldest: 'Oldest first', title: 'Title A-Z' } as const;
+type ItemSort = keyof typeof sorts;
+const sortKey = 'snatch:item-sort';
+
+function readSort(): ItemSort {
+  try {
+    const saved = localStorage.getItem(sortKey);
+    if (saved === 'newest' || saved === 'oldest' || saved === 'title') return saved;
+  } catch { /* Storage can be unavailable. */ }
+  return 'newest';
+}
 
 function useResource<T>(path: string | null, version: number, interval: number, onUnauthorized: () => void) {
   const [result, setResult] = useState<{ path: string; value: Result<T> }>();
@@ -68,6 +80,8 @@ function data<T>(result: Result<T> | undefined) {
 
 export function Workspace({ email, ended }: { email: string; ended: () => void }) {
   const [filter, setFilter] = useState<Filter>({ location: 'inbox' });
+  const [sort, setSort] = useState(readSort);
+  const [prefs, setPrefs] = useState(readPreferences);
   const [search, setSearch] = useState('');
   const [query, setQuery] = useState('');
   const [composition, setComposition] = useState(false);
@@ -92,6 +106,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   else if (filter.tag) params.set('tag', filter.tag);
   else if (filter.location) params.set('location', filter.location);
   if (filter.sourceId) params.set('sourceId', filter.sourceId);
+  if (!query) params.set('sort', sort);
   const itemsPath = '/items?' + params;
   const list = useResource<Item[]>(itemsPath, version, !mobile || panel === 'list' ? pendingPoll ? 2200 : 5000 : 0, ended);
   const detail = useResource<Item>(id ? itemPath(id) : null, version, pendingPoll ? 2200 : 0, ended);
@@ -121,6 +136,17 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   useEffect(() => { setPendingPoll(item?.status === 'pending' || !!items?.some((entry) => entry.status === 'pending')); }, [item, items]);
 
   function refresh() { setVersion((value) => value + 1); }
+
+  function changeSort(value: ItemSort) {
+    setSort(value);
+    try { localStorage.setItem(sortKey, value); } catch { /* Storage can be unavailable. */ }
+  }
+
+  function changePreferences(next: Partial<Preferences>) {
+    const value = { ...prefs, ...next };
+    setPrefs(value);
+    savePreferences(value);
+  }
 
   function showList() {
     setPanel('list');
@@ -164,14 +190,17 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
       if (value.location) {
         const destination = sections.find(({ id }) => id === value.location)?.name;
         setNotice('Moved to ' + destination + '.');
-        if (!query && filter.location && value.location !== filter.location) {
-          const index = items?.findIndex(({ id }) => id === item.id) ?? -1;
-          const next = index < 0 ? undefined : items?.[index + 1] ?? items?.[index - 1];
-          setId(next?.id);
-          if (!next) showList();
-        }
       } else {
         setNotice(value.tags ? 'Tags updated.' : value.isRead ? 'Marked as read.' : 'Marked as unread.');
+      }
+      const leavesList = filter.location === 'inbox'
+        ? value.isRead === true || value.location === 'archive' || value.location === 'later'
+        : value.location && value.location !== filter.location;
+      if (!query && filter.location && leavesList) {
+        const index = items?.findIndex(({ id }) => id === item.id) ?? -1;
+        const next = index < 0 ? undefined : items?.[index + 1] ?? items?.[index - 1];
+        setId(next?.id);
+        if (!next) showList();
       }
     });
   }
@@ -270,7 +299,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   function closeDialog() { setDialog(undefined); setError(''); setFile(undefined); }
   const shown = { save: 'Save a link', paste: 'Paste article text', tags: 'Edit tags' };
 
-  return <div className="workspace" data-panel={panel} onDragEnter={fileDrag} onDragOver={fileDrag} onDragLeave={fileDrag} onDrop={fileDrag}>
+  return <div className={'workspace theme-' + prefs.theme.toLowerCase()} data-panel={panel} onDragEnter={fileDrag} onDragOver={fileDrag} onDragLeave={fileDrag} onDrop={fileDrag}>
     <aside className="sidebar" aria-label="Library navigation">
       <div ref={navHeading} tabIndex={-1} className="sidebar-heading"><Brand /><button className="icon-button mobile-only" aria-label="Back to list" onClick={showList}><Icon name="close" /></button></div>
       <div className="save-actions"><button className="button primary save" onClick={() => showDialog('save')}><Icon name="plus" />Save a link</button><button className="button save" onClick={() => showDialog('book')}><Icon name="book" />Add a book</button></div>
@@ -300,7 +329,11 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
           <label className="search"><Icon name="search" /><input ref={searchRef} type="search" value={search} maxLength={400} aria-label={filter.sourceId ? 'Search this source' : 'Search your library'} placeholder={filter.sourceId ? 'Search this source' : 'Search your library'} onChange={(event) => setSearch(event.target.value)} onCompositionStart={() => setComposition(true)} onCompositionEnd={() => setComposition(false)} /><kbd aria-hidden="true">/</kbd></label>
           <button className="icon-button mobile-only" aria-label="Save a link" onClick={() => showDialog('save')}><Icon name="plus" /></button>
         </div>
-        <div className="list-title"><h1 ref={listHeading} tabIndex={-1}>{title}</h1>{items && <span>{items.length} {items.length === 1 ? 'item' : 'items'}</span>}</div>
+        <div className="list-title"><h1 ref={listHeading} tabIndex={-1}>{title}</h1>{items && <span>{items.length} {items.length === 1 ? 'item' : 'items'}</span>}
+          {!query && <label className="list-sort"><span className="sr-only">Sort items</span><select value={sort} onChange={(event) => changeSort(event.target.value as ItemSort)}>
+            {Object.entries(sorts).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select></label>}
+        </div>
       </div>
       {!list && <p className="list-state" role="status">Loading items...</p>}
       {list && 'error' in list && <div className="list-state"><ErrorMessage message={list.error} /><button className="button" onClick={refresh}>Try again</button></div>}
@@ -315,7 +348,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
         </li>)}
       </ul>}
     </section>
-    {item ? <Reader key={item.id} item={item} busy={busy} back={showList} patch={patch} tags={() => showDialog('tags')} paste={() => showDialog('paste')} movedFocus={panel === 'reader'} ended={ended} refetch={() => void run(async () => { await write(itemPath(item.id) + '/refetch', 'POST'); setNotice('Browser fetch requested.'); })} /> : <main className="reader placeholder" aria-label="Reader">
+    {item ? <Reader key={item.id} item={item} prefs={prefs} changePreferences={changePreferences} busy={busy} back={showList} patch={patch} tags={() => showDialog('tags')} paste={() => showDialog('paste')} movedFocus={panel === 'reader'} ended={ended} refetch={() => void run(async () => { await write(itemPath(item.id) + '/refetch', 'POST'); setNotice('Browser fetch requested.'); })} /> : <main className="reader placeholder" aria-label="Reader">
       {id && <button className="icon-button mobile-only reader-back" aria-label="Back to list" onClick={showList}><Icon name="left" /></button>}
       {detail && 'error' in detail ? <div><ErrorMessage message={detail.error} /><button className="button" onClick={refresh}>Try again</button></div> : id ? <p role="status">Opening item...</p> : <div className="reader-empty"><div className="book-ornament"><Icon name="book" size={32} /></div><h2>Choose something to read</h2><p>Open an item from your list or add something new.</p><div className="actions"><button className="button" onClick={() => showDialog('save')}>Save a link</button><button className="button" onClick={() => showDialog('book')}>Add a book</button></div></div>}
     </main>}
@@ -332,7 +365,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
       <label>Or import by URL<input name="url" type="url" maxLength={8192} placeholder="https://example.org/book.epub" disabled={!!file || busy} /></label>
       <ErrorMessage message={error} />
     </FormDialog>}
-    {dialog === 'settings' && <SettingsDialog close={closeDialog} ended={ended} />}
+    {dialog === 'settings' && <SettingsDialog close={closeDialog} ended={ended} theme={prefs.theme} changeTheme={(theme) => changePreferences({ theme })} />}
     {(dialog === 'save' || dialog === 'paste' || dialog === 'tags') && <FormDialog title={shown[dialog]} close={closeDialog} busy={busy} submit={submit} action={dialog === 'save' ? 'Save link' : dialog === 'paste' ? 'Save text' : 'Save tags'}>
       {dialog === 'save' && <label>Article URL<input name="value" type="url" maxLength={8192} placeholder="https://example.org/article" required autoFocus /></label>}
       {dialog === 'paste' && <label>Article text<textarea name="value" rows={8} maxLength={200000} required autoFocus /></label>}

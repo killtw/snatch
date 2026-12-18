@@ -17,7 +17,7 @@ async function fixture(t, viewport) {
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport });
   const base = server.resolvedUrls.local[0];
-  const items = [paper, novel, newsletter];
+  const items = [paper, novel, newsletter].map((item) => ({ ...item }));
   const progress = new Map();
   const sources = [{ id: 'email', kind: 'email', address: 'reader@example.invalid', title: 'Newsletter source', autoInbox: false }];
   let alias = 'reader@example.invalid';
@@ -25,7 +25,13 @@ async function fixture(t, viewport) {
   let imported;
   let opml;
   const requests = [];
-  page.on('request', (request) => requests.push(request.url()));
+  const fonts = [];
+  const patches = [];
+  const listQueries = [];
+  page.on('request', (request) => {
+    requests.push(request.url());
+    if (request.resourceType() === 'font') fonts.push(request.url());
+  });
   await page.route('https://example.invalid/**', (route) => route.fulfill({ status: 204 }));
   await page.route('**/api/**', (route) => {
     const req = route.request();
@@ -33,8 +39,25 @@ async function fixture(t, viewport) {
     const json = (value) => route.fulfill({ json: value });
     if (path === '/api/auth/me') return json({ user: { email: 'reader@example.invalid' } });
     if (path === '/api/tags') return json([]);
-    if (path === '/api/items') return json(items.filter((item) => (!query.has('location') || item.location === query.get('location')) && (!query.has('sourceId') || item.sourceId === query.get('sourceId'))));
-    if (path.startsWith('/api/items/')) return json(items.find((item) => item.id === path.split('/').at(-1)));
+    if (path === '/api/items') {
+      listQueries.push(query);
+      const location = query.get('location');
+      const entries = items.filter((item) => (!location || (location === 'inbox'
+        ? ['inbox', 'feed'].includes(item.location) && !item.isRead : location === item.location)) &&
+        (!query.has('sourceId') || item.sourceId === query.get('sourceId')));
+      if (query.get('sort') === 'title') entries.sort((a, b) => a.title.localeCompare(b.title));
+      else if (query.get('sort') !== 'oldest') entries.reverse();
+      return json(entries);
+    }
+    if (path.startsWith('/api/items/')) {
+      const item = items.find((item) => item.id === path.split('/').at(-1));
+      if (req.method() === 'PATCH') {
+        const patch = req.postDataJSON();
+        patches.push({ id: item.id, ...patch });
+        Object.assign(item, patch);
+      }
+      return json(item);
+    }
     if (path === '/api/feeds' && req.method() === 'GET') return json(sources);
     if (path === '/api/feeds' && req.method() === 'POST') {
       const { url, title } = req.postDataJSON();
@@ -67,7 +90,7 @@ async function fixture(t, viewport) {
     return route.fulfill({ status: 404 });
   });
   await page.goto(base);
-  return { page, items, sources, progress, requests, upload: () => upload, imported: () => imported, opml: () => opml };
+  return { page, items, sources, progress, requests, fonts, patches, listQueries, upload: () => upload, imported: () => imported, opml: () => opml };
 }
 
 test('PDF upload, page resume and EPUB import, rendering and in-paragraph resume', async (t) => {
@@ -154,4 +177,138 @@ test('mobile navigation opens a specific source and the reader', async (t) => {
   await page.getByRole('heading', { name: 'Newsletter example' }).waitFor();
   await page.getByRole('button', { name: 'Back to list' }).click();
   await page.getByRole('heading', { name: 'Newsletter source' }).waitFor();
+});
+
+test('Inbox opening preserves unread items, explicit triage removes them, and sorting persists', async (t) => {
+  const { page, patches, listQueries } = await fixture(t);
+  const list = page.getByRole('region', { name: 'Reading list' });
+  const reader = page.getByRole('main', { name: 'Reader' });
+  const nav = page.getByRole('complementary', { name: 'Library navigation' });
+  const sort = list.getByLabel('Sort items');
+  const rows = list.locator('li strong');
+
+  await rows.last().waitFor();
+  assert.equal(await sort.inputValue(), 'newest');
+  assert.deepEqual(await rows.allTextContents(), ['Newsletter example', 'EPUB Test Book', 'PDF Test Book']);
+  await sort.selectOption('oldest');
+  await rows.last().waitFor();
+  assert.deepEqual(await rows.allTextContents(), ['PDF Test Book', 'EPUB Test Book', 'Newsletter example']);
+  await sort.selectOption('title');
+  await rows.last().waitFor();
+  assert.deepEqual(await rows.allTextContents(), ['EPUB Test Book', 'Newsletter example', 'PDF Test Book']);
+  await page.reload();
+  await rows.last().waitFor();
+  assert.equal(await sort.inputValue(), 'title');
+  assert.equal(listQueries.at(-1).get('sort'), 'title');
+  assert.deepEqual(await rows.allTextContents(), ['EPUB Test Book', 'Newsletter example', 'PDF Test Book']);
+
+  await list.getByRole('button', { name: /PDF Test Book/ }).click();
+  await reader.getByRole('button', { name: 'Mark read', exact: true }).waitFor();
+  await list.getByRole('button', { name: /Newsletter example/ }).click();
+  await reader.getByRole('heading', { name: 'Newsletter example' }).waitFor();
+  await reader.getByRole('button', { name: 'Mark read', exact: true }).waitFor();
+  assert.deepEqual(patches, []);
+  assert.match(await list.getByRole('button', { name: /Newsletter example/ }).textContent(), /Unread/);
+  assert.match(await list.getByRole('button', { name: /PDF Test Book/ }).textContent(), /Unread/);
+
+  await reader.getByRole('button', { name: 'Mark read', exact: true }).click();
+  await list.getByRole('button', { name: /Newsletter example/ }).waitFor({ state: 'detached' });
+  await page.getByText('Marked as read.', { exact: true }).waitFor();
+  assert.deepEqual(patches, [{ id: 'email', isRead: true }]);
+  await nav.getByRole('button', { name: 'Feed', exact: true }).click();
+  await list.getByRole('button', { name: /Newsletter example/ }).click();
+  await reader.getByRole('button', { name: 'Mark unread', exact: true }).waitFor();
+  assert.equal(listQueries.at(-1).get('sort'), 'title');
+  await nav.getByRole('button', { name: 'Newsletter source' }).click();
+  await list.getByRole('button', { name: /Newsletter example/ }).waitFor();
+  assert.equal(listQueries.at(-1).get('sourceId'), 'email');
+  assert.equal(listQueries.at(-1).get('sort'), 'title');
+  await nav.getByRole('button', { name: 'Inbox' }).click();
+  await list.getByRole('button', { name: /PDF Test Book/ }).click();
+  await reader.getByRole('button', { name: 'Archive' }).click();
+  await list.getByRole('button', { name: /PDF Test Book/ }).waitFor({ state: 'detached' });
+  assert.deepEqual(patches.at(-1), { id: 'pdf', location: 'archive' });
+  await nav.getByRole('button', { name: 'Archive' }).click();
+  await list.getByRole('button', { name: /PDF Test Book/ }).waitFor();
+  assert.equal(listQueries.at(-1).get('sort'), 'title');
+  await nav.getByRole('button', { name: 'Later' }).click();
+  await list.getByText('No items here').waitFor();
+  assert.equal(listQueries.at(-1).get('sort'), 'title');
+});
+
+const background = (locator) => locator.evaluate((el) => getComputedStyle(el).backgroundColor);
+
+test('Kami is the whole workspace default and themes persist across desktop and mobile panes', async (t) => {
+  const { page, fonts } = await fixture(t);
+  const nav = page.getByRole('complementary', { name: 'Library navigation' });
+  const list = page.getByRole('region', { name: 'Reading list' });
+  const reader = page.getByRole('main', { name: 'Reader' });
+  const dialog = page.getByRole('dialog');
+  const toolbar = reader.locator('.reader-toolbar');
+  const chapterRoot = page.frameLocator('iframe[title="EPUB chapter"]').locator('html');
+
+  await reader.getByRole('heading', { name: 'Choose something to read' }).waitFor();
+  assert.equal(await background(nav), 'rgb(232, 230, 220)');
+  assert.equal(await background(list), 'rgb(239, 238, 229)');
+  assert.equal(await background(reader), 'rgb(245, 244, 237)');
+  assert.equal(await nav.evaluate((el) => getComputedStyle(el).backgroundImage), 'none');
+  assert.equal(await background(nav.getByRole('button', { name: 'Save a link' })), 'rgb(27, 54, 93)');
+  await nav.getByRole('button', { name: 'Save a link' }).click();
+  await dialog.waitFor();
+  assert.equal(await background(dialog), 'rgb(245, 244, 237)');
+  assert.equal(await dialog.evaluate((el) => getComputedStyle(el).boxShadow), 'none');
+  await dialog.getByRole('button', { name: 'Close dialog' }).click();
+
+  await list.getByRole('button', { name: /Newsletter example/ }).click();
+  const body = reader.locator('.article-body');
+  await body.waitFor();
+  assert.deepEqual(await body.evaluate((el) => {
+    const style = getComputedStyle(el);
+    return [style.fontFamily.replaceAll('"', '').split(', '), style.fontWeight, style.fontSynthesis, style.lineHeight, style.letterSpacing];
+  }), [['Source Han Serif TC', 'Noto Serif CJK TC', 'Songti TC', 'PMingLiU', 'Charter', 'Georgia', 'serif'], '500', 'none', '29.45px', '0.38px']);
+  assert.equal(await background(toolbar), 'rgb(239, 238, 229)');
+  await reader.getByRole('button', { name: 'Reading settings' }).click();
+  assert.equal(await reader.getByLabel('Theme').inputValue(), 'Kami');
+  await reader.getByLabel('Theme').selectOption('Dark');
+  assert.equal(await background(nav), 'rgb(53, 65, 55)');
+  assert.equal(await background(list), 'rgb(41, 51, 44)');
+  assert.equal(await background(toolbar), 'rgb(41, 51, 44)');
+  await reader.getByRole('button', { name: 'Mark read', exact: true }).click();
+  const notice = page.getByText('Marked as read.', { exact: true });
+  await notice.waitFor();
+  assert.equal(await background(notice.locator('..')), 'rgb(32, 39, 34)');
+  await page.getByRole('button', { name: 'Dismiss message' }).click();
+
+  await list.getByRole('button', { name: /EPUB Test Book/ }).click();
+  await chapterRoot.locator('head style').waitFor({ state: 'attached' });
+  assert.equal(await background(chapterRoot), 'rgb(32, 39, 34)');
+  await reader.getByRole('button', { name: 'Reading settings' }).click();
+  await reader.getByLabel('Theme').selectOption('Kami');
+  await page.frames().find((frame) => frame.url() === 'about:srcdoc').waitForFunction(() => getComputedStyle(document.documentElement).backgroundColor === 'rgb(245, 244, 237)');
+  assert.equal(await chapterRoot.evaluate((el) => getComputedStyle(el).fontWeight), '500');
+  await list.getByRole('button', { name: /PDF Test Book/ }).click();
+  await reader.locator('canvas[aria-label="PDF page 1"]:visible').waitFor();
+  assert.equal(await background(reader.locator('.pdf-scroll')), 'rgb(232, 230, 220)');
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await reader.getByRole('button', { name: 'Back to list' }).click();
+  await list.getByRole('button', { name: 'Open navigation' }).click();
+  await nav.getByRole('button', { name: 'Settings', exact: true }).click();
+  await dialog.getByLabel('Theme').selectOption('Sepia');
+  assert.equal(await background(dialog), 'rgb(245, 232, 211)');
+  await page.reload();
+  await list.getByRole('heading', { name: 'Inbox' }).waitFor();
+  assert.equal(await background(list), 'rgb(239, 225, 203)');
+  await list.getByRole('button', { name: 'Open navigation' }).click();
+  assert.equal(await background(nav), 'rgb(236, 220, 195)');
+  await nav.getByRole('button', { name: 'Settings', exact: true }).click();
+  assert.equal(await dialog.getByLabel('Theme').inputValue(), 'Sepia');
+  await dialog.getByLabel('Theme').selectOption('Light');
+  assert.equal(await background(dialog), 'rgb(248, 247, 242)');
+  await dialog.getByRole('button', { name: 'Close dialog' }).click();
+  await nav.getByRole('button', { name: 'Back to list' }).click();
+  await list.getByRole('button', { name: /EPUB Test Book/ }).click();
+  await chapterRoot.locator('head style').waitFor({ state: 'attached' });
+  assert.equal(await background(chapterRoot), 'rgb(248, 247, 242)');
+  assert.deepEqual(fonts, []);
 });

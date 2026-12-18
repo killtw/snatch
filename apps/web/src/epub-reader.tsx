@@ -6,7 +6,6 @@ import { openEpub } from './epub-content';
 import { ErrorMessage, Icon } from './ui';
 
 type Epub = Awaited<ReturnType<typeof openEpub>>;
-const palettes = { Light: ['#252e29', '#f8f7f2'], Dark: ['#e8eae1', '#202722'], Sepia: ['#3a2e22', '#f5e8d3'] } as const;
 const widths = { Narrow: '37rem', Comfortable: '47rem', Wide: '61rem' } as const;
 const readingInset = 12;
 
@@ -88,11 +87,14 @@ export default function EpubReader({ book, position, save, theme, width, size }:
   }, [epub, chapter]);
 
   useEffect(() => {
-    if (!loaded) return;
-    const [ink, paper] = palettes[theme];
+    if (!loaded || !iframe.current) return;
+    const computed = getComputedStyle(iframe.current);
+    const token = (name: string) => computed.getPropertyValue(name).trim();
     const style = loaded.createElement('style');
     style.textContent =
-      `html{background:${paper};color:${ink};font:${size}px/1.65 Baskerville,Georgia,serif}
+      `html{background:${token('--paper')};color:${token('--ink')};color-scheme:${computed.colorScheme};
+        font:${token('--reading-weight')} ${size}px/${token('--reading-leading')} ${token('--serif')};
+        font-synthesis:none;letter-spacing:${token('--reading-tracking')}}
 ` +
       `body{max-width:${widths[width]};margin:0 auto;padding:1.1rem clamp(.9rem, 4vw, 2.5rem) 3rem;overflow-wrap:anywhere}
 ` +
