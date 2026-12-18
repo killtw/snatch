@@ -64,9 +64,7 @@ export async function feedTitle(feed: ParsedFeed, feedUrl: URL, pageTitle = ''):
       const site = await download(feed.siteUrl);
       const siteTitle = pageMetadata(site.body, site.url).title;
       if (siteTitle) return siteTitle;
-    } catch {
-      // Site metadata is optional. The feed itself is already valid.
-    }
+    } catch { return feedUrl.hostname; }
   }
   return feedUrl.hostname;
 }

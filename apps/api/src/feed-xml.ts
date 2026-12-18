@@ -113,7 +113,13 @@ function publicationDate(element: Element, isAtom: boolean): string | null {
     ? [...elements(element, 'published'), ...elements(element, 'updated')]
     : [...elements(element, 'pubDate'), ...elements(element, 'date', dublinCore)];
   for (const date of dates) {
-    const timestamp = Date.parse(textOf(date).trim());
+    const value = textOf(date).trim();
+    const isoDay = /^(\d{4}-\d{2}-\d{2})(?:T|$)/i.exec(value)?.[1];
+    if (isoDay) {
+      const midnight = new Date(isoDay);
+      if (!Number.isFinite(midnight.getTime()) || !midnight.toISOString().startsWith(isoDay)) continue;
+    }
+    const timestamp = Date.parse(value);
     const parsed = new Date(timestamp);
     if (parsed.getUTCFullYear() >= 1 && parsed.getUTCFullYear() <= 9999) return parsed.toISOString();
   }
@@ -142,6 +148,7 @@ export function parseFeed(body: Buffer, base: URL): ParsedFeed {
   } else throw new Error('Expected an RSS or Atom feed');
 
   const entries: FeedEntry[] = [];
+  const seen = new Set<string>();
   for (const node of nodes.slice(0, maxEntries)) {
     const identifier = elements(node, isAtom ? 'id' : 'guid')[0];
     const guid = textOf(identifier).trim();
@@ -162,7 +169,8 @@ export function parseFeed(body: Buffer, base: URL): ParsedFeed {
       break;
     }
     const identity = guid ? 'id:' + guid : url ? 'url:' + url.href : title || content ? 'text:' + JSON.stringify([title, content]) : '';
-    if (!identity) continue;
+    if (!identity || seen.has(identity)) continue;
+    seen.add(identity);
     entries.push({
       identity, url: (url ?? base).href, title: title || (url ?? base).href, content, base: contentBase,
       publishedAt: publicationDate(node, isAtom),

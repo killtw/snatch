@@ -25,16 +25,16 @@ async function readJson<T>(c: Context, schema: z.ZodType<T>): Promise<T | undefi
   return parsed.success ? parsed.data : undefined;
 }
 
-async function addSubscriptions(db: Pool, tenantId: string, subscriptions: Subscription[]): Promise<Source[]> {
+async function addSubscriptions(db: Pool, tenantId: string, subscriptions: Subscription[], customTitle = false): Promise<Source[]> {
   const { rows } = await db.query<Source>(
     'WITH added AS (' +
-    "INSERT INTO sources (tenant_id, kind, address, title) SELECT $1, 'rss', address, title " +
+    "INSERT INTO sources (tenant_id, kind, address, title, title_is_custom) SELECT $1, 'rss', address, title, $3 " +
     'FROM jsonb_to_recordset($2::jsonb) AS input(address text, title text) ORDER BY address ' +
     'ON CONFLICT (tenant_id, kind, address) DO NOTHING RETURNING *' +
     '), scheduled AS (' +
     'INSERT INTO rss_polls (tenant_id, source_id) SELECT tenant_id, id FROM added' +
     ') SELECT ' + sourceFields + ' FROM added',
-    [tenantId, JSON.stringify(subscriptions)],
+    [tenantId, JSON.stringify(subscriptions), customTitle],
   );
   return rows;
 }
@@ -52,7 +52,7 @@ export async function subscribeFeed(db: Pool, tenantId: string, url: URL, label?
   const existing = await db.query("SELECT 1 FROM sources WHERE tenant_id = $1 AND kind = 'rss' AND address = $2", [tenantId, url.href]);
   if (existing.rowCount) return undefined;
   const subscription = label ? { address: url.href, title: label } : await discoverFeed(url);
-  const [source] = await addSubscriptions(db, tenantId, [subscription]);
+  const [source] = await addSubscriptions(db, tenantId, [subscription], !!label);
   return source;
 }
 
@@ -118,7 +118,7 @@ export function feedRoutes(db: Pool) {
     const patch = await readJson(c, sourcePatch);
     if (!patch) return c.json({ error: 'Invalid source update' }, 400);
     const { rows: [source] } = await db.query<Source>(
-      'UPDATE sources SET auto_inbox = COALESCE($3, auto_inbox), title = COALESCE($4, title) ' +
+      'UPDATE sources SET auto_inbox = COALESCE($3, auto_inbox), title = COALESCE($4, title), title_is_custom = title_is_custom OR $4 IS NOT NULL ' +
       'WHERE tenant_id = $1 AND id = $2 RETURNING ' + sourceFields,
       [c.var.actor.tenantId, id, patch.autoInbox ?? null, patch.title ?? null],
     );
@@ -134,7 +134,7 @@ export function feedRoutes(db: Pool) {
 }
 
 type Validators = { validatorUrl: string | null; etag: string | null; lastModified: string | null };
-type Poll = Validators & { tenantId: string; sourceId: string; address: string; title: string };
+type Poll = Validators & { tenantId: string; sourceId: string; address: string; needsTitle: boolean };
 type FetchedEntry = { external_id: string; url: string; title: string; html: string; markdown: string; published_at: string | null };
 type PollResult = Validators & { entries: FetchedEntry[]; title: string | null };
 
@@ -153,7 +153,7 @@ function prepareItem(entry: FeedEntry): FetchedEntry {
 
 async function fetchPoll(poll: Poll): Promise<PollResult> {
   const headers: Record<string, string> = {};
-  const needsTitle = poll.title === poll.address;
+  const { needsTitle } = poll;
   const headersUrl = !needsTitle && poll.validatorUrl ? new URL(poll.validatorUrl) : undefined;
   if (headersUrl && poll.etag) headers['If-None-Match'] = poll.etag;
   if (headersUrl && poll.lastModified) headers['If-Modified-Since'] = poll.lastModified;
@@ -178,7 +178,7 @@ export async function pollOne(db: Pool): Promise<boolean> {
     'ORDER BY available_at, tenant_id, source_id LIMIT 1 FOR UPDATE SKIP LOCKED), ' +
     "claimed AS (UPDATE rss_polls p SET lease_token = $1, lease_until = now() + interval '90 seconds' " +
     'FROM candidate c WHERE p.tenant_id = c.tenant_id AND p.source_id = c.source_id RETURNING p.*) ' +
-    'SELECT c.tenant_id AS "tenantId", c.source_id AS "sourceId", s.address, s.title, ' +
+    'SELECT c.tenant_id AS "tenantId", c.source_id AS "sourceId", s.address, (s.title = s.address AND NOT s.title_is_custom) AS "needsTitle", ' +
     'c.validator_url AS "validatorUrl", c.etag, c.last_modified AS "lastModified" ' +
     "FROM claimed c JOIN sources s ON s.tenant_id = c.tenant_id AND s.id = c.source_id AND s.kind = 'rss'",
     [token],
@@ -212,7 +212,7 @@ export async function pollOne(db: Pool): Promise<boolean> {
     );
     if (!rowCount) return;
     if (result.title) {
-      await client.query('UPDATE sources SET title = $3 WHERE tenant_id = $1 AND id = $2 AND title = address',
+      await client.query('UPDATE sources SET title = $3 WHERE tenant_id = $1 AND id = $2 AND title = address AND NOT title_is_custom',
         [poll.tenantId, poll.sourceId, result.title]);
     }
     if (!result.entries.length) return;
@@ -220,7 +220,8 @@ export async function pollOne(db: Pool): Promise<boolean> {
       'INSERT INTO items (tenant_id, id, kind, source_id, external_id, url, title, location, status, html, markdown, published_at) ' +
       "SELECT $1, gen_random_uuid(), 'rss', $2, external_id, url, title, $3, 'ready', html, markdown, published_at " +
       'FROM jsonb_to_recordset($4::jsonb) AS input(external_id text, url text, title text, html text, markdown text, published_at timestamptz) ' +
-      'ON CONFLICT (tenant_id, source_id, external_id) DO NOTHING',
+      'ON CONFLICT (tenant_id, source_id, external_id) DO UPDATE SET published_at = EXCLUDED.published_at ' +
+      'WHERE items.published_at IS NULL AND EXCLUDED.published_at IS NOT NULL',
       [poll.tenantId, poll.sourceId, source.autoInbox ? 'inbox' : 'feed', JSON.stringify(result.entries)],
     );
   });

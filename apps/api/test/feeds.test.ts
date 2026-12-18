@@ -230,11 +230,11 @@ test('RSS sources, OPML and polling use PostgreSQL', { timeout: 20_000, skip }, 
         case 'atom':
           res.writeHead(200, { ETag: '"atom-v1"' });
           res.end('<feed xmlns="http://www.w3.org/2005/Atom" xml:base="/articles/"><title>New Atom title</title>' +
-            '<entry><id>post-1</id><title>Duplicate</title><link href="one"/><content>Old body</content></entry>' +
+            '<entry><id>post-1</id><title>Duplicate</title><published>2015-10-21T07:28:00Z</published><link href="one"/><content>Old body</content></entry>' +
             '<entry><id>post-2</id><title>Second post</title><link rel="self" href="metadata"/><link href="two"/>' +
             '<published>2025-01-02T03:04:05+08:00</published><updated>2026-06-01T12:00:00Z</updated>' +
             '<content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><p>Atom body <a href="details">details</a></p></div>' +
-            '</content></entry><entry><id>post-3</id><title>Updated only</title><updated>2025-02-03T04:05:06Z</updated></entry></feed>');
+            '</content></entry><entry><id>post-3</id><title>Updated only</title><published>2026-02-30T12:00:00Z</published><updated>2025-02-03T04:05:06Z</updated></entry></feed>');
           break;
         case 'invalid':
           res.writeHead(200, { ETag: '"broken"' }).end('<rss><channel><item>');
@@ -300,7 +300,8 @@ test('RSS sources, OPML and polling use PostgreSQL', { timeout: 20_000, skip }, 
     assert.ok(await secondsUntilPoll() > 115 && await secondsUntilPoll() <= 120);
     requests.length = 0;
 
-    assert.equal((await request('/feeds/' + source.id, 'PATCH', { autoInbox: true, title: 'My custom title' })).status, 200);
+    assert.equal((await request('/feeds/' + source.id, 'PATCH', { autoInbox: true, title: source.address })).status, 200);
+    await db.query('UPDATE items SET published_at = NULL WHERE tenant_id = $1 AND id = $2', [tenantId, first.id]);
     mode = 'atom';
     await schedule(source.id);
     await db.query(
@@ -313,8 +314,9 @@ test('RSS sources, OPML and polling use PostgreSQL', { timeout: 20_000, skip }, 
     assert.deepEqual(documents.map(({ title, location }) => [title, location]).sort(), [
       ['Dublin Core', 'feed'], ['First post', 'feed'], ['Second post', 'inbox'], ['Undated', 'feed'], ['Updated only', 'inbox'],
     ]);
-    assert.equal((await sources()).find(({ id }) => id === source.id)?.title, 'My custom title');
+    assert.equal((await sources()).find(({ id }) => id === source.id)?.title, source.address);
     const dates = await publicationDates();
+    assert.equal(dates['First post'], '2015-10-21T07:28:00.000Z');
     assert.equal(dates['Second post'], '2025-01-01T19:04:05.000Z');
     assert.equal(dates['Updated only'], '2025-02-03T04:05:06.000Z');
     const second = documents.find(({ title }) => title === 'Second post');
