@@ -8,6 +8,7 @@ import type { Pool } from 'pg';
 import { z } from 'zod';
 import type { ApiEnv } from './app.js';
 import { transaction } from './db.js';
+import { discoverFeed, FeedSubscriptionError, feedTitle } from './feed-discovery.js';
 import { escapeXml, feedXmlLimit, httpUrl, opmlXmlLimit, parseFeed, parseOpml } from './feed-xml.js';
 import type { FeedEntry, Subscription } from './feed-xml.js';
 
@@ -48,9 +49,14 @@ export async function listSources(db: Pool, tenantId: string, options?: { kind: 
 }
 
 export async function subscribeFeed(db: Pool, tenantId: string, url: URL, label?: string) {
-  const [source] = await addSubscriptions(db, tenantId, [{ address: url.href, title: label ?? url.href }]);
+  const existing = await db.query("SELECT 1 FROM sources WHERE tenant_id = $1 AND kind = 'rss' AND address = $2", [tenantId, url.href]);
+  if (existing.rowCount) return undefined;
+  const subscription = label ? { address: url.href, title: label } : await discoverFeed(url);
+  const [source] = await addSubscriptions(db, tenantId, [subscription]);
   return source;
 }
+
+export { FeedSubscriptionError };
 
 export async function unsubscribeFeed(db: Pool, tenantId: string, id: string) {
   const { rowCount } = await db.query("DELETE FROM sources WHERE tenant_id = $1 AND id = $2 AND kind = 'rss'", [tenantId, id]);
@@ -65,8 +71,13 @@ export function feedRoutes(db: Pool) {
     const input = await readJson(c, subscribeInput);
     const url = input ? httpUrl(input.url) : undefined;
     if (!input || !url) return c.json({ error: 'Enter an HTTP or HTTPS feed URL without credentials' }, 400);
-    const source = await subscribeFeed(db, c.var.actor.tenantId, url, input.title);
-    return source ? c.json(source, 201) : c.json({ error: 'Feed is already subscribed' }, 409);
+    try {
+      const source = await subscribeFeed(db, c.var.actor.tenantId, url, input.title);
+      return source ? c.json(source, 201) : c.json({ error: 'Feed is already subscribed' }, 409);
+    } catch (error) {
+      if (error instanceof FeedSubscriptionError) return c.json({ error: error.message }, 422);
+      throw error;
+    }
   });
 
   routes.get('/opml', async (c) => {
@@ -123,36 +134,39 @@ export function feedRoutes(db: Pool) {
 }
 
 type Validators = { validatorUrl: string | null; etag: string | null; lastModified: string | null };
-type Poll = Validators & { tenantId: string; sourceId: string; address: string };
-type FetchedEntry = { external_id: string; url: string; title: string; html: string; markdown: string };
-type PollResult = Validators & { entries: FetchedEntry[] };
+type Poll = Validators & { tenantId: string; sourceId: string; address: string; title: string };
+type FetchedEntry = { external_id: string; url: string; title: string; html: string; markdown: string; published_at: string | null };
+type PollResult = Validators & { entries: FetchedEntry[]; title: string | null };
 
 function validator(value: IncomingHttpHeaders[string]): string | null {
   return typeof value === 'string' && value.length <= 1024 && value.trim() ? value : null;
 }
 
 function prepareItem(entry: FeedEntry): FetchedEntry {
-  const { identity, url, title, content, base } = entry;
+  const { identity, url, title, content, base, publishedAt } = entry;
   const { html, markdown } = sanitizeContent(content, base);
   return {
     external_id: createHash('sha256').update(identity).digest('hex'), url, title,
-    html: html.replaceAll('\0', ''), markdown: markdown.replaceAll('\0', ''),
+    html: html.replaceAll('\0', ''), markdown: markdown.replaceAll('\0', ''), published_at: publishedAt,
   };
 }
 
 async function fetchPoll(poll: Poll): Promise<PollResult> {
   const headers: Record<string, string> = {};
-  if (poll.etag) headers['If-None-Match'] = poll.etag;
-  if (poll.lastModified) headers['If-Modified-Since'] = poll.lastModified;
-  const headersUrl = poll.validatorUrl ? new URL(poll.validatorUrl) : undefined;
+  const needsTitle = poll.title === poll.address;
+  const headersUrl = !needsTitle && poll.validatorUrl ? new URL(poll.validatorUrl) : undefined;
+  if (headersUrl && poll.etag) headers['If-None-Match'] = poll.etag;
+  if (headersUrl && poll.lastModified) headers['If-Modified-Since'] = poll.lastModified;
   const response = await fetchResource(poll.address, { limit: feedXmlLimit, headers, headersUrl });
   const unchanged = response.status === 304 && headersUrl?.href === response.url.href;
   if (!unchanged && response.status !== 200) throw new Error('Feed returned a non-success status');
   const etag = validator(response.headers.etag) ?? (unchanged ? poll.etag : null);
   const lastModified = validator(response.headers['last-modified']) ?? (unchanged ? poll.lastModified : null);
+  const feed = unchanged ? undefined : parseFeed(response.body, response.url);
   return {
     validatorUrl: etag || lastModified ? response.url.href : null, etag, lastModified,
-    entries: unchanged ? [] : parseFeed(response.body, response.url).map(prepareItem),
+    entries: feed?.entries.map(prepareItem) ?? [],
+    title: feed && needsTitle ? await feedTitle(feed, response.url) : null,
   };
 }
 
@@ -164,7 +178,7 @@ export async function pollOne(db: Pool): Promise<boolean> {
     'ORDER BY available_at, tenant_id, source_id LIMIT 1 FOR UPDATE SKIP LOCKED), ' +
     "claimed AS (UPDATE rss_polls p SET lease_token = $1, lease_until = now() + interval '90 seconds' " +
     'FROM candidate c WHERE p.tenant_id = c.tenant_id AND p.source_id = c.source_id RETURNING p.*) ' +
-    'SELECT c.tenant_id AS "tenantId", c.source_id AS "sourceId", s.address, ' +
+    'SELECT c.tenant_id AS "tenantId", c.source_id AS "sourceId", s.address, s.title, ' +
     'c.validator_url AS "validatorUrl", c.etag, c.last_modified AS "lastModified" ' +
     "FROM claimed c JOIN sources s ON s.tenant_id = c.tenant_id AND s.id = c.source_id AND s.kind = 'rss'",
     [token],
@@ -196,11 +210,16 @@ export async function pollOne(db: Pool): Promise<boolean> {
       'WHERE tenant_id = $1 AND source_id = $2 AND lease_token = $3 AND lease_until > clock_timestamp()',
       [...claim, result.validatorUrl, result.etag, result.lastModified],
     );
-    if (!rowCount || !result.entries.length) return;
+    if (!rowCount) return;
+    if (result.title) {
+      await client.query('UPDATE sources SET title = $3 WHERE tenant_id = $1 AND id = $2 AND title = address',
+        [poll.tenantId, poll.sourceId, result.title]);
+    }
+    if (!result.entries.length) return;
     await client.query(
-      'INSERT INTO items (tenant_id, id, kind, source_id, external_id, url, title, location, status, html, markdown) ' +
-      "SELECT $1, gen_random_uuid(), 'rss', $2, external_id, url, title, $3, 'ready', html, markdown " +
-      'FROM jsonb_to_recordset($4::jsonb) AS input(external_id text, url text, title text, html text, markdown text) ' +
+      'INSERT INTO items (tenant_id, id, kind, source_id, external_id, url, title, location, status, html, markdown, published_at) ' +
+      "SELECT $1, gen_random_uuid(), 'rss', $2, external_id, url, title, $3, 'ready', html, markdown, published_at " +
+      'FROM jsonb_to_recordset($4::jsonb) AS input(external_id text, url text, title text, html text, markdown text, published_at timestamptz) ' +
       'ON CONFLICT (tenant_id, source_id, external_id) DO NOTHING',
       [poll.tenantId, poll.sourceId, source.autoInbox ? 'inbox' : 'feed', JSON.stringify(result.entries)],
     );
