@@ -11,7 +11,8 @@ import {
 } from './auth.js';
 import type { Actor, AuthConfig, Member } from './auth.js';
 import {
-  createItem, getItem, itemPatch, listItems, listTags, location, nonNul, pasteItem, refetchItem, tag, updateItem,
+  createItem, getItem, itemPageLimit, itemPageOffset, itemPatch, itemSort, listItems, listTags, location, nonNul,
+  pasteItem, refetchItem, tag, updateItem,
 } from './items.js';
 
 import { feedRoutes } from './feeds.js';
@@ -29,6 +30,9 @@ const querySchema = z.object({
   location: z.preprocess((value) => value === '' ? undefined : value, location.optional()),
   tag: z.preprocess((value) => value === '' ? undefined : value, tag.optional()),
   q: z.string().trim().max(400).refine(nonNul).optional(),
+  sort: itemSort.optional(),
+  limit: z.string().regex(/^[0-9]+$/).transform(Number).pipe(itemPageLimit).optional(),
+  offset: z.string().regex(/^[0-9]+$/).transform(Number).pipe(itemPageOffset).optional(),
 });
 const urlSchema = z.object({
   url: z.string().trim().max(8192).refine(nonNul).pipe(z.url({ protocol: /^https?$/ })).transform((value) => new URL(value))
@@ -143,9 +147,11 @@ export function createApp(db: Pool, config: AuthConfig) {
   });
 
   api.get('/items', async (c) => {
-    const filters = querySchema.safeParse(c.req.query());
-    if (!filters.success) return c.json({ error: 'Invalid item filters' }, 400);
-    return c.json(await listItems(db, c.var.actor.tenantId, filters.data));
+    const query = querySchema.safeParse(c.req.query());
+    if (!query.success) return c.json({ error: 'Invalid item filters' }, 400);
+    const { limit, offset, ...filters } = query.data;
+    const page = limit === undefined && offset === undefined ? undefined : { limit: limit ?? 25, offset: offset ?? 0 };
+    return c.json(await listItems(db, c.var.actor.tenantId, filters, page));
   });
 
   api.get('/items/:id', async (c) => {

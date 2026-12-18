@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import pg from 'pg';
 import { createApp } from '../src/app.js';
-import { seedAdmin } from '../src/auth.js';
+import { createToken, seedAdmin } from '../src/auth.js';
 import { migrate } from '../src/db.js';
 import type { Item } from '../src/items.js';
 import { workOne } from '../src/worker.js';
@@ -150,7 +150,7 @@ test('PostgreSQL API and ingestion worker', { timeout: 15_000, skip: connectionS
     const first = await save(app, a);
     const other = await save(app, b);
     assert.deepEqual(await readItem(app, a, first), {
-      id: first, kind: 'web', sourceId: null, url, title: url, status: 'pending', location: 'inbox', isRead: false, progress: 0, tags: [], html: '', markdown: '',
+      id: first, kind: 'web', sourceId: null, url, title: url, publishedAt: null, status: 'pending', location: 'inbox', isRead: false, progress: 0, tags: [], html: '', markdown: '',
     });
     const path = '/items/' + first;
     assert.equal((await request(app, path, { cookie: b })).status, 404);
@@ -176,6 +176,62 @@ test('PostgreSQL API and ingestion worker', { timeout: 15_000, skip: connectionS
     assert.deepEqual(await ids(request(app, '/items?q=&tag=&location=', { cookie: b })), [other]);
     assert.deepEqual(await ids(request(app, '/items?q=%25%25', { cookie: a })), []);
     assert.equal((await request(app, '/items/' + other + '/paste', { method: 'POST', cookie: b, body: { text: 'done' } })).status, 200);
+  });
+
+  await t.test('unread inbox merges locations with stable publication and title sorting', async () => {
+    const tenant = randomUUID();
+    const otherTenant = randomUUID();
+    await db.query('INSERT INTO tenants (tenant_id) VALUES ($1), ($2)', [tenant, otherTenant]);
+    const { token } = await createToken(db, tenant, 'inbox', 'read_write');
+    const publishedAt = '2025-04-01T12:00:00.000Z';
+    const sourceId = randomUUID();
+    await db.query("INSERT INTO sources (tenant_id, id, kind, address, title) VALUES ($1, $2, 'rss', $3, 'Orbit')", [tenant, sourceId, url]);
+    async function add(suffix: string, kind: string, title: string, location: string, isRead = false,
+      publication: string | null = null, createdAt = '2025-04-02T12:00:00Z', tenantId = tenant) {
+      const id = '00000000-0000-4000-8000-00000000000' + suffix;
+      await db.query('INSERT INTO items (tenant_id, id, kind, source_id, url, title, location, is_read, published_at, created_at, tags) ' +
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, ARRAY['space'])",
+      [tenantId, id, kind, kind === 'rss' ? sourceId : null, url, title, location, isRead, publication, createdAt]);
+      return id;
+    }
+    const rss = await add('1', 'rss', 'orbit', 'feed', false, publishedAt);
+    const web = await add('2', 'web', 'Orbit', 'inbox', false, null, publishedAt);
+    const email = await add('3', 'email', 'ALPHA', 'feed');
+    const readFeed = await add('4', 'rss', 'Read RSS', 'feed', true);
+    await add('5', 'web', 'Read web', 'inbox', true);
+    const later = await add('6', 'email', 'Later', 'later');
+    const archived = await add('7', 'web', 'Archived', 'archive');
+    const otherId = await add('8', 'web', 'Other tenant', 'inbox', false, null, undefined, otherTenant);
+    const list = (query: string) => request(app, '/items?' + query, { token });
+    assert.deepEqual(await ids(list('location=inbox')), [email, web, rss]);
+    assert.deepEqual(await ids(list('location=inbox&sort=oldest')), [rss, web, email]);
+    assert.deepEqual(await ids(list('location=inbox&sort=title&limit=1')), [email]);
+    assert.deepEqual(await ids(list('location=inbox&sort=title&limit=1&offset=1')), [rss]);
+    assert.deepEqual(await ids(list('location=inbox&sort=title&limit=1&offset=2')), [web]);
+    assert.deepEqual(await ids(list('location=inbox&sort=title&limit=1&offset=3')), []);
+    assert.deepEqual(await ids(list('location=inbox&tag=space&q=orbit&sourceId=' + sourceId)), [rss]);
+    assert.deepEqual(await ids(list('location=feed&sourceId=' + sourceId)), [readFeed, rss]);
+    assert.deepEqual(await ids(list('location=later')), [later]);
+    assert.deepEqual(await ids(list('location=archive')), [archived]);
+    assert.equal((await request(app, '/items/' + otherId, { token })).status, 404);
+    const [listing] = await (await list('location=inbox&sort=oldest')).json() as Item[];
+    assert.equal(listing?.publishedAt, publishedAt);
+    assert.equal(listing?.location, 'feed');
+    const opened = await request(app, '/items/' + rss, { token });
+    assert.equal(opened.status, 200);
+    assert.equal((await opened.json() as Item).publishedAt, publishedAt);
+    assert.deepEqual(await ids(list('location=inbox')), [email, web, rss]);
+    const triage = (id: string, body: object) => request(app, '/items/' + id, { method: 'PATCH', token, body });
+    assert.equal((await triage(rss, { isRead: true })).status, 200);
+    assert.equal((await triage(email, { location: 'later' })).status, 200);
+    assert.equal((await triage(web, { location: 'archive' })).status, 200);
+    assert.deepEqual(await ids(list('location=inbox')), []);
+    assert.deepEqual(await ids(list('location=feed')), [readFeed, rss]);
+    assert.deepEqual(await ids(list('location=later')), [later, email]);
+    assert.deepEqual(await ids(list('location=archive')), [archived, web]);
+    for (const query of ['sort=random', 'sort=', 'limit=0', 'limit=101', 'offset=-1', 'offset=1.5']) {
+      assert.equal((await list(query)).status, 400, query);
+    }
   });
 
   await t.test('PAT is shown once, authorizes its tenant and enforces scope and revocation', async () => {
