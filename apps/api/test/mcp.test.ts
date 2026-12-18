@@ -134,7 +134,7 @@ test('MCP Streamable HTTP against PostgreSQL', coverage, async (t) => {
   const { id: itemId } = await success<Identified>(writer, 'save_url', { url: articleUrl });
   const { id: otherItemId } = await success<Identified>(otherWriter, 'save_url', { url: articleUrl });
   const { id: feedId } = await success<Identified>(writer, 'subscribe_feed', { url: feedUrl, title: 'Birch feed' });
-  const { id: otherFeedId } = await success<Identified>(otherWriter, 'subscribe_feed', { url: feedUrl });
+  const { id: otherFeedId } = await success<Identified>(otherWriter, 'subscribe_feed', { url: feedUrl, title: 'Other birch feed' });
   await db.query("UPDATE items SET status = 'ready', html = '<p>private HTML</p>', markdown = $3 WHERE tenant_id = $1 AND id = $2",
     [primary.tenantId, itemId, 'A\u{1f332}B\u95b1\u8b80Z']);
   await success(otherWriter, 'update_item', { id: otherItemId, addTags: ['other-tag'] });
@@ -158,6 +158,7 @@ test('MCP Streamable HTTP against PostgreSQL', coverage, async (t) => {
     const original = await success(reader, 'get_item', { id: itemId, limit: 2 });
     assert.equal(original.markdown, 'A\u{1f332}');
     assert.equal(original.totalCharacters, 6);
+    assert.equal(original.publishedAt, null);
     assert.equal('html' in original, false);
     assert.equal(original.nextOffset, 2);
     const next = await success(reader, 'get_item', { id: itemId, offset: original.nextOffset });
@@ -180,11 +181,12 @@ test('MCP Streamable HTTP against PostgreSQL', coverage, async (t) => {
     assert.deepEqual(await success(reader, 'list_tags'), { tags: [], nextOffset: null });
     await failure(writer, 'save_url', { url: 'https://user@example.com/' }, /without credentials/);
     await failure(writer, 'subscribe_feed', { url: feedUrl }, /already subscribed/);
+    await failure(writer, 'subscribe_feed', { url: new URL('/api/health', endpoint).href }, /Unable to find an RSS or Atom feed/);
   });
 
   await t.test('serializes tag mutations and keeps tenant writes separate', async () => {
     const update = await success(writer, 'update_item', { id: itemId, addTags: ['base', 'removed'], location: 'later', isRead: true });
-    assert.deepEqual(update, { id: itemId, tags: ['base', 'removed'], location: 'later', isRead: true });
+    assert.deepEqual(update, { id: itemId, tags: ['base', 'removed'], location: 'later', isRead: true, publishedAt: null });
     await Promise.all([
       success(writer, 'update_item', { id: itemId, addTags: ['alpha'], removeTags: ['removed'] }),
       success(writer, 'update_item', { id: itemId, addTags: ['beta', 'base'] }),
@@ -205,6 +207,49 @@ test('MCP Streamable HTTP against PostgreSQL', coverage, async (t) => {
     assert.deepEqual(await success(reader, 'list_feeds'), { feeds: [], nextOffset: null });
     const otherFeeds = await success<{ feeds: Identified[] }>(otherWriter, 'list_feeds');
     assert.deepEqual(otherFeeds.feeds.map(({ id }) => id), [otherFeedId]);
+  });
+
+  await t.test('paginates and triages unified unread items across item kinds', async () => {
+    const publishedAt = '2025-04-01T12:00:00.000Z';
+    async function add(suffix: string, tenantId: string, kind: string, title: string, location: string, publication: string | null, isRead = false) {
+      const id = '00000000-0000-4000-8000-00000000000' + suffix;
+      await db.query('INSERT INTO items (tenant_id, id, kind, url, title, location, published_at, created_at, is_read, tags) ' +
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, '2025-04-02T12:00:00Z', $8, ARRAY['inbox-fixture'])",
+      [tenantId, id, kind, articleUrl, title, location, publication, isRead]);
+      return id;
+    }
+    const rss = await add('1', primary.tenantId, 'rss', 'birch', 'feed', publishedAt);
+    const email = await add('2', primary.tenantId, 'email', 'Birch', 'inbox', null);
+    const read = await add('3', primary.tenantId, 'rss', 'Birch read', 'feed', null, true);
+    const later = await add('4', primary.tenantId, 'rss', 'Birch later', 'later', null);
+    const archived = await add('5', primary.tenantId, 'email', 'Birch archived', 'archive', null);
+    await add('6', other.tenantId, 'email', 'Birch outsider', 'inbox', null);
+    type ItemPage = { items: Array<Identified & { publishedAt: string | null; location: string }>; nextOffset: number | null };
+    const scope = { location: 'inbox', tag: 'inbox-fixture' };
+    const list = (args: Args = {}) => success<ItemPage>(reader, 'list_items', { ...scope, ...args });
+    const ids = (page: ItemPage) => page.items.map(({ id }) => id);
+    assert.deepEqual(ids(await list()), [email, rss]);
+    assert.deepEqual(ids(await list({ sort: 'oldest' })), [rss, email]);
+    const first = await list({ sort: 'title', limit: 1 });
+    assert.deepEqual(ids(first), [rss]);
+    assert.equal(first.items[0]?.publishedAt, publishedAt);
+    assert.equal(first.items[0]?.location, 'feed');
+    assert.equal(first.nextOffset, 1);
+    const second = await list({ sort: 'title', limit: 1, offset: first.nextOffset });
+    assert.deepEqual(ids(second), [email]);
+    assert.equal(second.nextOffset, null);
+    assert.deepEqual(ids(await success<ItemPage>(reader, 'search_items', { ...scope, q: 'birch' })), [email, rss]);
+    assert.deepEqual(ids(await list({ location: 'feed' })), [read, rss]);
+    await failure(reader, 'list_items', { sort: 'random' }, /invalid/i);
+    await failure(reader, 'search_items', { q: 'birch', sort: 'oldest' }, /invalid/i);
+    assert.equal((await success(reader, 'get_item', { id: rss })).publishedAt, publishedAt);
+    assert.deepEqual(ids(await list()), [email, rss]);
+    await success(writer, 'update_item', { id: rss, isRead: true });
+    await success(writer, 'update_item', { id: email, location: 'later' });
+    assert.deepEqual(ids(await list()), []);
+    assert.deepEqual(ids(await list({ location: 'feed' })), [read, rss]);
+    assert.deepEqual(ids(await list({ location: 'later' })), [later, email]);
+    assert.deepEqual(ids(await list({ location: 'archive' })), [archived]);
   });
 
   await t.test('reads ebook chunks and removes original and cover only for the requesting tenant', async () => {

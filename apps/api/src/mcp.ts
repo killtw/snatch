@@ -8,15 +8,16 @@ import { z } from 'zod';
 import { authenticate } from './auth.js';
 import type { AuthConfig, Scope } from './auth.js';
 import { httpUrl } from './feed-xml.js';
-import { listSources, subscribeFeed, subscribeInput, unsubscribeFeed } from './feeds.js';
-import { createItem, listItemSummaries, location, nonNul, tag } from './items.js';
+import { FeedSubscriptionError, listSources, subscribeFeed, subscribeInput, unsubscribeFeed } from './feeds.js';
+import { createItem, itemPageLimit, itemPageOffset, itemSort, listItemSummaries, location, maxItemOffset, nonNul, tag } from './items.js';
 import { deleteItem, listItemTags, patchItem, readItemChunk } from './mcp-items.js';
 
 const id = z.uuid();
-const maxOffset = 1_000_000;
-const offset = z.number().int().min(0).max(maxOffset).default(0);
-const page = { offset, limit: z.number().int().min(1).max(100).default(25) };
-const filters = { location: location.optional(), tag: tag.optional(), sourceId: id.optional() };
+const page = { offset: itemPageOffset.default(0), limit: itemPageLimit.default(25) };
+const filters = {
+  location: location.optional().describe('Inbox contains unread items from inbox and feed. Feed contains all items in feed.'),
+  tag: tag.optional(), sourceId: id.optional(),
+};
 const chunk = z.strictObject({
   id, offset: z.number().int().min(0).max(2_147_483_646).default(0).describe('Zero-based Unicode character offset.'),
   limit: z.number().int().min(1).max(16_000).default(8_000).describe('Maximum Markdown characters to return.'),
@@ -39,7 +40,7 @@ function toolError(message: string): CallToolResult {
 
 function paginated<T>(rows: T[], limit: number, offset: number) {
   const end = offset + limit;
-  return { items: rows.slice(0, limit), nextOffset: rows.length > limit && end <= maxOffset ? end : null };
+  return { items: rows.slice(0, limit), nextOffset: rows.length > limit && end <= maxItemOffset ? end : null };
 }
 
 function toolServer(db: Pool, tenantId: string, scope: Scope) {
@@ -64,7 +65,9 @@ function toolServer(db: Pool, tenantId: string, scope: Scope) {
   }), undefined, async ({ limit, offset, ...filters }) => result(paginated(
     await listItemSummaries(db, tenantId, filters, { limit: limit + 1, offset }), limit, offset,
   )));
-  register('list_items', 'List recent saved items with optional location, tag and source filters.', z.strictObject({ ...filters, ...page }), undefined,
+  register('list_items', 'List saved items with optional filters and sort. Defaults to newest.', z.strictObject({
+    ...filters, ...page, sort: itemSort.optional(),
+  }), undefined,
     async ({ limit, offset, ...filters }) => result(paginated(
       await listItemSummaries(db, tenantId, filters, { limit: limit + 1, offset }), limit, offset,
     )));
@@ -99,8 +102,13 @@ function toolServer(db: Pool, tenantId: string, scope: Scope) {
   register('subscribe_feed', 'Subscribe to an RSS or Atom feed and schedule polling.', subscribeInput, false, async ({ url, title }) => {
     const address = httpUrl(url);
     if (!address) return toolError('Enter an HTTP or HTTPS feed URL without credentials');
-    const feed = await subscribeFeed(db, tenantId, address, title);
-    return feed ? result(feed) : toolError('Feed is already subscribed');
+    try {
+      const feed = await subscribeFeed(db, tenantId, address, title);
+      return feed ? result(feed) : toolError('Feed is already subscribed');
+    } catch (error) {
+      if (error instanceof FeedSubscriptionError) return toolError(error.message);
+      throw error;
+    }
   });
   register('unsubscribe_feed', 'Unsubscribe from an RSS or Atom feed.', z.strictObject({ id }), true,
     async ({ id }) => await unsubscribeFeed(db, tenantId, id) ? result({ id }) : toolError('Feed not found'));

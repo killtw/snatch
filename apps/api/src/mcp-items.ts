@@ -2,13 +2,14 @@ import type { Pool } from 'pg';
 import { bookStorage } from './book-storage.js';
 import { transaction } from './db.js';
 import type { Item } from './items.js';
+import { itemMetadataFields } from './items.js';
 
 type ItemMetadata = Omit<Item, 'html' | 'markdown'>;
 type ItemChunk = ItemMetadata & { markdown: string; totalCharacters: number };
 
 export async function readItemChunk(db: Pool, tenantId: string, id: string, offset: number, limit: number) {
   const { rows: [item] } = await db.query<ItemChunk>(
-    'SELECT id, kind, source_id AS "sourceId", url, title, location, is_read AS "isRead", tags, progress, status, ' +
+    'SELECT ' + itemMetadataFields + ', ' +
     'substring(markdown FROM $3::integer FOR $4::integer) AS markdown, char_length(markdown) AS "totalCharacters" ' +
     'FROM items WHERE tenant_id = $1 AND id = $2',
     [tenantId, id, offset + 1, limit],
@@ -40,9 +41,9 @@ export async function patchItem(db: Pool, tenantId: string, id: string, patch: P
     for (const tag of patch.removeTags ?? []) tags.delete(tag);
     if (tags.size > 100) return { status: 'too_many_tags' } as const;
 
-    const { rows: [item] } = await client.query<Pick<Item, 'id' | 'location' | 'isRead' | 'tags'>>(
+    const { rows: [item] } = await client.query<Pick<Item, 'id' | 'location' | 'isRead' | 'tags' | 'publishedAt'>>(
       'UPDATE items SET location = COALESCE($3, location), is_read = COALESCE($4, is_read), tags = $5 ' +
-      'WHERE tenant_id = $1 AND id = $2 RETURNING id, location, is_read AS "isRead", tags',
+      'WHERE tenant_id = $1 AND id = $2 RETURNING id, location, is_read AS "isRead", tags, published_at AS "publishedAt"',
       [tenantId, id, patch.location ?? null, patch.isRead ?? null, [...tags]],
     );
     return { status: 'updated', item: item! } as const;
