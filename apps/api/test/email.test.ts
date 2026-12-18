@@ -170,9 +170,10 @@ test('PostgreSQL inbound email API', { timeout: 15_000, skip: !connectionString 
     assert.equal((await items(a)).length, 1);
     assert.equal((await items(b)).length, 1);
     const inbox = await items(a, 'inbox');
-    assert.equal(inbox.length, 1);
-    assert.equal(inbox[0]?.title, 'Plain edition');
-    assert.match(inbox[0]?.html ?? '', /First line<br \/?>&lt;Second line&gt;/);
+    assert.deepEqual(inbox.map(item => item.location).sort(), ['feed', 'inbox']);
+    const routed = inbox.find(item => item.location === 'inbox');
+    assert.equal(routed?.title, 'Plain edition');
+    assert.match(routed?.html ?? '', /First line<br \/?>&lt;Second line&gt;/);
   });
 
   await t.test('rolls back the Mailgun receipt when the item write fails', async () => {
