@@ -13,7 +13,7 @@ Compose binds the app to loopback. Put an HTTPS reverse proxy in front of it for
 
 ## Run published images
 
-For an x86_64 production host, copy `compose.yaml` and replace each service's entire `build` entry with the corresponding `image` entry. Keep the other service settings, networks, and volumes from the original file.
+Both images support `linux/amd64` and `linux/arm64`. For production, copy `compose.yaml` and replace each service's entire `build` entry with the corresponding `image` entry. Keep the other service settings, networks, and volumes from the original file.
 
 ```yaml
 services:
