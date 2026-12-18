@@ -1,10 +1,23 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const paragraph = '這是一篇繁體中文文章，記錄了北海岸一整天的閱讀筆記。'.repeat(15);
-const fixture = createServer((request, res) => {
+let received;
+const fixture = createServer(async (request, res) => {
+  if (request.url === '/receiver') {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    received = { headers: request.headers, body: Buffer.concat(chunks).toString() };
+    res.writeHead(204).end();
+    return;
+  }
+  if (request.url === '/v1/chat/completions') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'The coast at dawn.' } }] }));
+    return;
+  }
   if (request.url === '/feed.xml') {
     res.writeHead(200, { 'content-type': 'application/rss+xml; charset=utf-8', etag: '"1"' });
     res.end('<rss version="2.0"><channel><title>Coast</title><link>https://example.org/</link><description>Coast reports</description><item><guid isPermaLink="false">first</guid><title>海岸潮汐</title><link>https://example.org/tide</link><description>清晨觀測</description></item></channel></rss>');
@@ -55,7 +68,32 @@ try {
   }
   assert.equal(entries.length, 1);
   assert.equal(entries[0].kind, 'rss');
-  console.log('Passed browser fallback, RSS polling, CJK search, triage, tags and progress.');
+  const origin = 'http://127.0.0.1:' + fixture.address().port;
+  const syntheticKey = randomUUID();
+  await api('/ai/config', 'PUT', { baseUrl: origin + '/v1', apiKey: syntheticKey, chatModel: 'fixture', embeddingModel: '', autoTag: false, autoSummarize: false });
+  const config = await api('/ai/config');
+  assert.equal(config.keyConfigured, true);
+  assert.ok(!JSON.stringify(config).includes(syntheticKey));
+  assert.equal((await api('/ai/items/' + item.id + '/summary', 'POST', {})).summary, 'The coast at dawn.');
+  const target = await api('/outbound/targets', 'POST', { url: origin + '/receiver', events: ['item.archived'], enabled: true });
+  await api('/items/' + item.id, 'PATCH', { location: 'archive' });
+  for (let i = 0; i < 60 && !received; i++) await delay(500);
+  assert.ok(received);
+  const headers = received.headers;
+  const signed = [headers['x-snatch-delivery'], headers['x-snatch-timestamp'], headers['x-snatch-event'], received.body].join('.');
+  assert.equal(headers['x-snatch-signature'], 'sha256=' + createHmac('sha256', target.secret).update(signed).digest('hex'));
+  assert.equal(JSON.parse(received.body).id, item.id);
+  const pat = await api('/tokens', 'POST', { name: 'smoke', scope: 'read_only' });
+  const response = await fetch('http://127.0.0.1:3000/mcp', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', Authorization: 'Bearer ' + pat.token },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+  });
+  assert.equal(response.status, 200);
+  const wire = await response.text();
+  const message = response.headers.get('Content-Type')?.includes('text/event-stream')
+    ? wire.split(String.fromCharCode(10)).find(line => line.startsWith('data:'))?.slice(5) : wire;
+  assert.equal(JSON.parse(message).result.tools.length, 10);
+  console.log('Passed reading, feed polling, BYOK, MCP and signed webhook delivery.');
 } finally {
   fixture.close();
 }

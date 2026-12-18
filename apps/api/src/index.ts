@@ -10,6 +10,9 @@ import { startWorker } from './worker.js';
 
 import { pollOne } from './feeds.js';
 import { extractOne } from './books.js';
+import { cleanDeletedBook } from './mcp-items.js';
+import { workAi } from './ai.js';
+import { deliverOne } from './outbound.js';
 
 async function main() {
   const connectionString = process.env.DATABASE_URL;
@@ -38,7 +41,7 @@ async function main() {
   });
 
   const server = serve({ fetch: app.fetch, port: 3000 });
-  const stopWorker = startWorker(db, ingest, [() => pollOne(db), () => extractOne(db)]);
+  const stopWorker = startWorker(db, ingest, [() => pollOne(db), () => extractOne(db), () => cleanDeletedBook(db), () => workAi(db), () => deliverOne(db)]);
   let shutdownStarted = false;
   async function shutdown() {
     if (shutdownStarted) return;

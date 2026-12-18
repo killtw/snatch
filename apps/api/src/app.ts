@@ -17,6 +17,9 @@ import {
 import { feedRoutes } from './feeds.js';
 import { emailWebhooks, aliasRoutes } from './email.js';
 import { bookRoutes } from './books.js';
+import { aiRoutes } from './ai.js';
+import { mcpRoutes } from './mcp.js';
+import { outboundRoutes } from './outbound.js';
 
 const sessionCookie = 'snatch_session';
 const scopes = z.enum(['read_only', 'read_write']);
@@ -124,6 +127,13 @@ export function createApp(db: Pool, config: AuthConfig) {
   api.use('/feeds/*', requireActor);
   api.use('/email/*', requireActor);
   api.use('/books/*', requireActor);
+  api.use('/ai/*', requireActor);
+  api.use('/outbound/*', requireActor, async (c, next) => {
+    if (c.var.actor.kind !== 'member') return c.json({ error: 'Insufficient permission' }, 403);
+    await next();
+  });
+  api.route('/ai', aiRoutes(db));
+  api.route('/outbound', outboundRoutes(db));
   api.route('/feeds', feedRoutes(db));
   api.route('/email', aliasRoutes(db));
   api.route('/books', bookRoutes(db));
@@ -192,6 +202,7 @@ export function createApp(db: Pool, config: AuthConfig) {
   });
 
   app.route('/api', api);
+  app.route('/mcp', mcpRoutes(db, config));
   app.all('/api/*', (c) => c.json({ error: 'API endpoint not found' }, 404));
   app.onError((_error, c) => c.json({ error: 'Internal server error' }, 500));
   return app;

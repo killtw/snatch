@@ -43,3 +43,19 @@ The CI workflow also builds the three Compose services and saves a JavaScript-re
 For an HTTPS reverse proxy, preserve the public Host header and overwrite X-Forwarded-Proto with the scheme used by the client. The API uses it for secure cookies and origin checks.
 
 With signup disabled in multi-tenant mode, run `docker compose exec -T app node dist/create-user.js reader@example.org` with the new password on standard input. Signed-in users can create a PAT with `POST /api/tokens` and a JSON body containing `name` and `scope`. The response includes the token once. Use `GET /api/tokens` to list tokens and `DELETE /api/tokens/:id` to revoke one.
+
+## AI and semantic search
+
+Set `APP_ENCRYPTION_KEY` to the base64 encoding of 32 random bytes before saving provider credentials or creating webhook targets. Keep this key with your deployment secrets and back it up separately from PostgreSQL. Changing it makes existing encrypted credentials unreadable.
+
+In Settings, enter the provider's OpenAI-compatible base URL, chat model and API key. Use HTTPS when supplying a key. HTTP with a key is supported only on literal loopback with private fetch enabled. Open an item and expand its AI panel to summarize it, ask a question or request tags. These actions send item content to your configured provider. Enable the inbox automation settings to run summary or tag jobs when an item enters Inbox. An optional embedding model enables indexing and hybrid search for your tenant. PostgreSQL must have the vector extension available, including when you run the API outside Compose.
+
+## Connect an MCP client
+
+Create a personal access token in Settings and configure a Streamable HTTP client with the app's `/mcp` URL and an `Authorization: Bearer <PAT>` header. Use HTTPS for remote access. Read-only tokens can search and list items, read a Markdown chunk, list tags, and list RSS subscriptions. Read-write tokens also save URLs, update and delete items, and subscribe or unsubscribe feeds. Use `get_item` offsets to read long texts a chunk at a time.
+
+## Deliver item events
+
+In Settings, add a webhook target, choose events and optional filters, then copy its signing secret into the receiver. For each delivery, compute HMAC-SHA256 over the delivery ID, timestamp, event name, and exact request body joined with periods. Read the first three values from `X-Snatch-Delivery`, `X-Snatch-Timestamp`, and `X-Snatch-Event`. Compare `sha256=` followed by the hex digest against `X-Snatch-Signature`. Deduplicate by delivery ID. Disabling, deleting or changing a target cancels queued work. A request already in flight may still arrive. A canceled delivery means no further attempts will run. Settings shows recent attempts. Return a successful HTTP status to acknowledge a delivery.
+
+Private destinations are blocked by default. `ALLOW_PRIVATE_FETCH=true` permits trusted tenants to use private content and AI endpoints. `ALLOW_PRIVATE_WEBHOOKS=true` separately permits private webhook receivers. Sensitive POST requests use the configured destination directly and reject redirects.
