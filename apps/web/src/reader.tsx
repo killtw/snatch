@@ -2,6 +2,7 @@ import DOMPurify from 'dompurify';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type UIEvent } from 'react';
 import { isBook, itemLabel, itemPath, webUrl, write, type Item, type Triage } from './api';
 import { BookReader } from './book-reader';
+import { AiPanel } from './ai-panel';
 import { ErrorMessage, Icon } from './ui';
 
 const themes = ['Light', 'Dark', 'Sepia'] as const;
@@ -41,12 +42,14 @@ function cleanArticle(html: string) {
   return template.innerHTML;
 }
 
-export function Reader({ item, busy, back, patch, tags, refetch, paste, movedFocus }: {
+export function Reader({ item, busy, back, patch, tags, refetch, paste, movedFocus, ended }: {
   item: Item; busy: boolean; back: () => void; patch: (value: Triage) => void;
   tags: () => void; refetch: () => void; paste: () => void; movedFocus: boolean;
+  ended: () => void;
 }) {
   const [prefs, setPrefs] = useState(preferences);
   const [settings, setSettings] = useState(false);
+  const [showAi, setShowAi] = useState(false);
   const articleUrl = webUrl(item.url);
   const book = isBook(item.kind);
   const webArticle = !book && item.kind !== 'email' && item.kind !== 'rss';
@@ -65,6 +68,7 @@ export function Reader({ item, busy, back, patch, tags, refetch, paste, movedFoc
       {item.location !== 'archive' && <button className="tool" onClick={() => patch({ location: 'archive' })} disabled={busy} title="Archive (E)"><Icon name="archive" /><span>Archive</span></button>}
       <button className="tool" onClick={() => patch({ isRead: !item.isRead })} disabled={busy} title={item.isRead ? 'Mark unread' : 'Mark read'}><Icon name={item.isRead ? 'unread' : 'read'} /><span>{item.isRead ? 'Mark unread' : 'Mark read'}</span></button>
       <button className="tool" onClick={tags} disabled={busy}><Icon name="tag" /><span>Tags</span></button>
+      {!book && item.status === 'ready' && <button className="tool ai-toggle" aria-expanded={showAi} aria-controls={showAi ? 'reader-ai' : undefined} onClick={() => setShowAi(!showAi)}>Article AI</button>}
       <button className="type-button" aria-label="Reading settings" aria-expanded={settings} aria-controls="reading-settings" onClick={() => setSettings(!settings)}>Aa</button>
     </header>
     {settings && <div className="reading-settings" id="reading-settings">
@@ -74,6 +78,7 @@ export function Reader({ item, busy, back, patch, tags, refetch, paste, movedFoc
         <label>Text size <output>{prefs.size}px</output><input type="range" min="15" max="27" value={prefs.size} onChange={(event) => change({ size: event.target.valueAsNumber })} /></label>
       </>}
     </div>}
+    {!book && item.status === 'ready' && showAi && <AiPanel item={item} busy={busy} applyTags={(tags) => patch({ tags })} ended={ended} />}
     {book ? <BookReader id={item.id} heading={heading} movedFocus={movedFocus} status={item.status} tags={item.tags} {...prefs} /> : <ReadingContent key={item.id + item.status} item={item} width={prefs.width} size={prefs.size}>
       <div className="article-metadata">
         {articleUrl && <a className="source-link" href={articleUrl.href} target="_blank" rel="noopener noreferrer">{itemLabel(item)} <Icon name="external" size={14} /></a>}

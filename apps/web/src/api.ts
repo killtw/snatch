@@ -62,7 +62,7 @@ export async function api<T>(path: string, options?: RequestInit): Promise<T> {
   return response.json() as Promise<T>;
 }
 
-export function write<T = void>(path: string, method: 'POST' | 'PATCH', body?: object, keepalive = false) {
+export function write<T = void>(path: string, method: 'POST' | 'PATCH' | 'PUT' | 'DELETE', body?: object, keepalive = false) {
   return api<T>(path, { method, body: body && JSON.stringify(body), keepalive, headers: body && { 'Content-Type': 'application/json' } });
 }
 

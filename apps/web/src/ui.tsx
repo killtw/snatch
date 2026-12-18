@@ -19,6 +19,7 @@ const paths = {
   close: 'M6 6l12 12 M18 6 6 18',
   book: 'M12 6C9 3 5 3 2 4v15c4-1 7 0 10 2 3-2 6-3 10-2V4c-3-1-7-1-10 2z M12 6v15',
   mail: 'M3 5h18v14H3z M3 6l9 7 9-7',
+  settings: 'M3 6h18 M3 12h18 M3 18h18 M8 3v6 M16 9v6 M10 15v6',
 };
 
 export function Icon({ name, size = 18 }: { name: keyof typeof paths; size?: number }) {

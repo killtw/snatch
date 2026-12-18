@@ -182,6 +182,27 @@ dialog form:not(.dialog-form) { margin: 0; }
 .source-settings .source-address, .source-settings .actions { margin: 0; }
 .source-settings label.source-toggle { display: flex; align-items: center; }
 .source-toggle input { width: auto; margin: 0; accent-color: var(--accent); }
+.phase-three-settings fieldset { display: grid; gap: .65rem; min-width: 0; border: 0; padding: 0; margin: 0; }
+.phase-three-settings select, .ai-question input { width: 100%; border: 1px solid var(--line); border-radius: .4rem; padding: .55rem; background: var(--paper); color: var(--ink); }
+.phase-three-settings .event-filters { display: flex; flex-wrap: wrap; gap: .65rem 1rem; }
+.event-filters legend { padding: 0 0 .4rem; }
+.settings-nav { margin-top: .75rem; }
+.phase-three-settings .settings-subheading { margin-top: 1rem; }
+.settings-list { list-style: none; margin: .5rem 0 0; padding: 0; }
+.settings-list li { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .45rem; padding: .65rem 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.settings-list p { margin: .2rem 0 0; }
+.settings-list.webhook-targets li { display: grid; justify-content: stretch; }
+.one-time-value, .settings-confirm { padding: .7rem; margin-block: .55rem; border: 1px solid var(--line); border-radius: .55rem; background: var(--soft); }
+.one-time-value .button { margin-top: .4rem; }
+.ai-toggle[aria-expanded=true] { background: var(--soft); border-color: var(--line); }
+.ai-panel { flex: none; display: grid; gap: .7rem; max-height: 45dvh; overflow: auto; padding: .75rem 1rem; border-bottom: 1px solid var(--line); background: var(--soft); font-size: .87rem; }
+.ai-results { display: grid; gap: .6rem; overflow-wrap: anywhere; }
+.ai-results:empty { display: none; }
+.ai-results h2 { margin-bottom: .25rem; font: 600 1.1rem var(--serif); }
+.ai-text { white-space: pre-wrap; }
+.ai-question { display: flex; align-items: end; gap: .5rem; }
+.ai-question label { flex: 1; min-width: 0; }
+.ai-question input { display: block; margin-top: .2rem; }
 .source-confirm { position: sticky; bottom: 0; border: 1px solid var(--line); border-radius: .55rem; margin-top: .8rem; padding: .8rem; background: var(--soft); }
 .book-upload { border: 1px dashed #b7c5b5; border-radius: .65rem; padding: .75rem; background: #eef2eb; overflow-wrap: anywhere; }
 .book-upload input { padding: .35rem; }
