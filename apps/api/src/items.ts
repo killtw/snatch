@@ -17,6 +17,10 @@ export const itemPatch = z.strictObject({
   tags: z.array(tag).max(100).transform((tags) => [...new Set(tags)]).optional(),
   progress: z.number().min(0).max(1).optional(),
 });
+export const markAllReadScope = z.union([
+  z.strictObject({ location: z.literal('feed') }),
+  z.strictObject({ sourceId: z.uuid() }),
+]);
 
 export type Item = {
   kind: 'web' | 'rss' | 'email' | 'pdf' | 'epub';
@@ -53,13 +57,16 @@ const keywordMatch = "search_document @@ plainto_tsquery('simple'::regconfig, $4
   'OR (length($4) >= 3 AND (lower($4) OPERATOR(public.<%) lower(title) ' +
   'OR lower($4) OPERATOR(public.<%) lower(markdown)))';
 
+const sourceItems = (parameter: number, includeArchived = false) =>
+  'source_id = $' + parameter + (includeArchived ? '' : " AND location <> 'archive'");
+
 async function findItems<T extends Item | ItemSummary>(db: Pool, tenantId: string, filters: ItemFilters, projection: string, page?: ItemPage) {
   const { q, sort } = filters;
   const pattern = q ? '%' + q.replace(/[\\%_]/g, '\\$&') + '%' : null;
   const semantic = q && filters.location !== 'feed' ? await queryEmbedding(db, tenantId, q) : null;
   const filtersSql = "WHERE tenant_id = $1 AND ($2::text IS NULL OR CASE WHEN $2 = 'inbox' " +
     "THEN location IN ('inbox', 'feed') AND NOT is_read ELSE location = $2 END) " +
-    'AND ($3::text IS NULL OR tags @> ARRAY[$3]) AND ($6::uuid IS NULL OR source_id = $6) ';
+    'AND ($3::text IS NULL OR tags @> ARRAY[$3]) AND ($6::uuid IS NULL OR (' + sourceItems(6, filters.location === 'archive') + ')) ';
   const values: Array<string | number | null> = [tenantId, filters.location ?? null, filters.tag ?? null, q || null, pattern, filters.sourceId ?? null];
   const ordering = orderBy[sort ?? 'newest'];
   let sql = 'SELECT ' + projection + ' FROM items ' + filtersSql +
@@ -113,6 +120,14 @@ export async function updateItem(db: Pool, tenantId: string, id: string, patch: 
     [tenantId, id, patch.location ?? null, patch.isRead ?? null, patch.tags ?? null, patch.progress ?? null],
   );
   return item ?? null;
+}
+
+export async function markAllRead(db: Pool, tenantId: string, scope: z.infer<typeof markAllReadScope>): Promise<number> {
+  const prefix = 'UPDATE items SET is_read = true WHERE tenant_id = $1 AND NOT is_read AND ';
+  const result = 'sourceId' in scope
+    ? await db.query(prefix + sourceItems(2), [tenantId, scope.sourceId])
+    : await db.query(prefix + "location = 'feed'", [tenantId]);
+  return result.rowCount ?? 0;
 }
 
 export async function listTags(db: Pool, tenantId: string): Promise<string[]> {
