@@ -6,6 +6,7 @@ const atom = 'http://www.w3.org/2005/Atom';
 const rss1 = 'http://purl.org/rss/1.0/';
 const rdf = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#';
 const rssContent = 'http://purl.org/rss/1.0/modules/content/';
+const dublinCore = 'http://purl.org/dc/elements/1.1/';
 const maxNodes = 40_000;
 const maxDepth = 48;
 const maxEntries = 250;
@@ -20,7 +21,8 @@ type Element = {
 };
 
 export type Subscription = { address: string; title: string };
-export type FeedEntry = { identity: string; url: string; title: string; content: string; base: URL };
+export type FeedEntry = { identity: string; url: string; title: string; content: string; base: URL; publishedAt: string | null };
+type ParsedFeed = { titleHtml: string; siteUrl: URL | undefined; entries: FeedEntry[] };
 
 export function httpUrl(value: string, base?: URL): URL | undefined {
   if (!value.trim() || value.length > 8192 || value.includes('\0')) return undefined;
@@ -98,17 +100,44 @@ function decodeXml(body: Buffer): string {
   return new TextDecoder('utf-8', { fatal: true }).decode(body);
 }
 
-export function parseFeed(body: Buffer, base: URL): FeedEntry[] {
+function alternateLink(element: Element, isAtom: boolean): URL | undefined {
+  for (const link of elements(element, 'link')) {
+    if (isAtom && link.attrs.rel && link.attrs.rel !== 'alternate') continue;
+    const url = httpUrl(isAtom ? link.attrs.href ?? '' : textOf(link), link.base);
+    if (url) return url;
+  }
+}
+
+function publicationDate(element: Element, isAtom: boolean): string | null {
+  const dates = isAtom
+    ? [...elements(element, 'published'), ...elements(element, 'updated')]
+    : [...elements(element, 'pubDate'), ...elements(element, 'date', dublinCore)];
+  for (const date of dates) {
+    const timestamp = Date.parse(textOf(date).trim());
+    const parsed = new Date(timestamp);
+    if (parsed.getUTCFullYear() >= 1 && parsed.getUTCFullYear() <= 9999) return parsed.toISOString();
+  }
+  return null;
+}
+
+export function parseFeed(body: Buffer, base: URL): ParsedFeed {
   if (body.length > feedXmlLimit) throw new Error('Feed exceeds size limit');
   const root = xmlDocument(decodeXml(body), base);
   const isAtom = root.name === 'feed' && (root.ns === atom || root.ns === '');
+  let feed: Element;
   let nodes: Element[];
-  if (isAtom) nodes = elements(root, 'entry');
-  else if (root.name === 'rss' && !root.ns) {
+  if (isAtom) {
+    feed = root;
+    nodes = elements(feed, 'entry');
+  } else if (root.name === 'rss' && !root.ns) {
     const channel = elements(root, 'channel')[0];
     if (!channel) throw new Error('RSS channel is missing');
-    nodes = elements(channel, 'item');
-  } else if (root.name === 'RDF' && root.ns === rdf && elements(root, 'channel', rss1).length) {
+    feed = channel;
+    nodes = elements(feed, 'item');
+  } else if (root.name === 'RDF' && root.ns === rdf) {
+    const channel = elements(root, 'channel', rss1)[0];
+    if (!channel) throw new Error('RSS channel is missing');
+    feed = channel;
     nodes = elements(root, 'item', rss1);
   } else throw new Error('Expected an RSS or Atom feed');
 
@@ -116,9 +145,7 @@ export function parseFeed(body: Buffer, base: URL): FeedEntry[] {
   for (const node of nodes.slice(0, maxEntries)) {
     const identifier = elements(node, isAtom ? 'id' : 'guid')[0];
     const guid = textOf(identifier).trim();
-    const links = elements(node, 'link');
-    const link = isAtom ? links.find(({ attrs }) => attrs.href && (!attrs.rel || attrs.rel === 'alternate')) : links[0];
-    const url = httpUrl(link ? (isAtom ? link.attrs.href ?? '' : textOf(link).trim()) : '', link?.base)
+    const url = alternateLink(node, isAtom)
       ?? (!isAtom && identifier?.attrs.isPermaLink?.toLowerCase() !== 'false' ? httpUrl(guid) : undefined);
     const title = textOf(elements(node, 'title')[0]).trim().slice(0, 512);
     const bodyNodes = isAtom
@@ -136,9 +163,13 @@ export function parseFeed(body: Buffer, base: URL): FeedEntry[] {
     }
     const identity = guid ? 'id:' + guid : url ? 'url:' + url.href : title || content ? 'text:' + JSON.stringify([title, content]) : '';
     if (!identity) continue;
-    entries.push({ identity, url: (url ?? base).href, title: title || (url ?? base).href, content, base: contentBase });
+    entries.push({
+      identity, url: (url ?? base).href, title: title || (url ?? base).href, content, base: contentBase,
+      publishedAt: publicationDate(node, isAtom),
+    });
   }
-  return entries;
+  const title = elements(feed, 'title')[0];
+  return { titleHtml: title ? bodyOf(title, isAtom) : '', siteUrl: alternateLink(feed, isAtom), entries };
 }
 
 export function parseOpml(body: Buffer): Subscription[] {
