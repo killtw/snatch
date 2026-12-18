@@ -8,8 +8,10 @@ const baseItem = { url: '', location: 'inbox', isRead: false, tags: [], progress
 const paper = { ...baseItem, id: 'pdf', kind: 'pdf', title: 'PDF Test Book', sourceId: null };
 const novel = { ...baseItem, id: 'epub', kind: 'epub', title: 'EPUB Test Book', sourceId: null };
 const newsletter = { ...baseItem, id: 'email', kind: 'email', title: 'Newsletter example', sourceId: 'email', location: 'feed', html: '<table><tbody><tr><td>Newsletter layout</td></tr></tbody></table><img src="https://example.invalid/newsletter.png"><a href="https://example.invalid/confirm">Confirm subscription</a>' };
+const rssArticle = { ...baseItem, id: 'rss-article', kind: 'rss', title: 'RSS article', sourceId: 'rss', location: 'feed' };
+const rssSource = { id: 'rss', kind: 'rss', address: 'https://example.invalid/feed.xml', title: 'RSS source', autoInbox: false };
 
-async function fixture(t, viewport) {
+async function fixture(t, viewport, { extraItems = [], extraSources = [], beforeMarkAll } = {}) {
   const server = await createServer({ server: { host: '127.0.0.1', port: 0, proxy: {} } });
   await server.listen();
   t.after(() => server.close());
@@ -17,9 +19,9 @@ async function fixture(t, viewport) {
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport });
   const base = server.resolvedUrls.local[0];
-  const items = [paper, novel, newsletter].map((item) => ({ ...item }));
+  const items = [paper, novel, newsletter, ...extraItems].map((item) => ({ ...item }));
   const progress = new Map();
-  const sources = [{ id: 'email', kind: 'email', address: 'reader@example.invalid', title: 'Newsletter source', autoInbox: false }];
+  const sources = [{ id: 'email', kind: 'email', address: 'reader@example.invalid', title: 'Newsletter source', autoInbox: false }, ...extraSources];
   let alias = 'reader@example.invalid';
   let upload;
   let imported;
@@ -27,6 +29,7 @@ async function fixture(t, viewport) {
   const requests = [];
   const fonts = [];
   const patches = [];
+  const markAll = [];
   const listQueries = [];
   page.on('request', (request) => {
     requests.push(request.url());
@@ -44,10 +47,21 @@ async function fixture(t, viewport) {
       const location = query.get('location');
       const entries = items.filter((item) => (!location || (location === 'inbox'
         ? ['inbox', 'feed'].includes(item.location) && !item.isRead : location === item.location)) &&
-        (!query.has('sourceId') || item.sourceId === query.get('sourceId')));
+        (!query.has('sourceId') || item.sourceId === query.get('sourceId') && item.location !== 'archive') &&
+        (!query.has('q') || item.title.toLowerCase().includes(query.get('q').toLowerCase())));
       if (query.get('sort') === 'title') entries.sort((a, b) => a.title.localeCompare(b.title));
       else if (query.get('sort') !== 'oldest') entries.reverse();
       return json(entries);
+    }
+    if (path === '/api/items/mark-all-read' && req.method() === 'POST') {
+      const scope = req.postDataJSON();
+      markAll.push(scope);
+      return Promise.resolve(beforeMarkAll?.()).then(() => {
+        const unread = items.filter((item) => !item.isRead && (scope.sourceId
+          ? item.sourceId === scope.sourceId && item.location !== 'archive' : item.location === scope.location));
+        for (const item of unread) item.isRead = true;
+        return json({ updatedCount: unread.length });
+      });
     }
     if (path.startsWith('/api/items/')) {
       const item = items.find((item) => item.id === path.split('/').at(-1));
@@ -90,7 +104,7 @@ async function fixture(t, viewport) {
     return route.fulfill({ status: 404 });
   });
   await page.goto(base);
-  return { page, items, sources, progress, requests, fonts, patches, listQueries, upload: () => upload, imported: () => imported, opml: () => opml };
+  return { page, items, sources, progress, requests, fonts, patches, markAll, listQueries, upload: () => upload, imported: () => imported, opml: () => opml };
 }
 
 test('PDF upload, page resume and EPUB import, rendering and in-paragraph resume', async (t) => {
@@ -234,6 +248,87 @@ test('Inbox opening preserves unread items, explicit triage removes them, and so
   await nav.getByRole('button', { name: 'Later' }).click();
   await list.getByText('No items here').waitFor();
   assert.equal(listQueries.at(-1).get('sort'), 'title');
+});
+
+test('opening RSS marks it read once and keeps the Inbox reader open', async (t) => {
+  const webArticle = { ...baseItem, id: 'web-article', kind: 'web', title: 'Saved web article', sourceId: null };
+  const { page, patches } = await fixture(t, undefined, { extraItems: [webArticle, rssArticle], extraSources: [rssSource] });
+  const list = page.getByRole('region', { name: 'Reading list' });
+  const reader = page.getByRole('main', { name: 'Reader' });
+  const rss = list.getByRole('button', { name: /RSS article/ });
+  const markUnread = reader.getByRole('button', { name: 'Mark unread', exact: true });
+  const markRead = reader.getByRole('button', { name: 'Mark read', exact: true });
+
+  await rss.click();
+  await rss.waitFor({ state: 'detached' });
+  await reader.getByRole('heading', { name: 'RSS article' }).waitFor();
+  await markUnread.click();
+  await markRead.waitFor();
+  await rss.getByText('Unread', { exact: true }).waitFor();
+  await rss.click();
+  await markRead.waitFor();
+
+  await list.getByRole('button', { name: /Saved web article/ }).click();
+  await reader.getByRole('heading', { name: 'Saved web article' }).waitFor();
+  await markRead.waitFor();
+  assert.deepEqual(patches, [{ id: 'rss-article', isRead: true }, { id: 'rss-article', isRead: false }]);
+
+  const nav = page.getByRole('complementary', { name: 'Library navigation' });
+  await nav.getByRole('button', { name: 'RSS source', exact: true }).click();
+  await rss.waitFor();
+  await page.keyboard.press('j');
+  await reader.getByRole('heading', { name: 'RSS article' }).waitFor();
+  await markUnread.waitFor();
+  await rss.getByText('Unread', { exact: true }).waitFor({ state: 'detached' });
+  assert.deepEqual(patches, [{ id: 'rss-article', isRead: true }, { id: 'rss-article', isRead: false }, { id: 'rss-article', isRead: true }]);
+});
+
+test('Feed and RSS source bulk read honor their scopes, refresh unread badges, and hide during search', async (t) => {
+  const { promise, resolve } = Promise.withResolvers();
+  t.after(resolve);
+  const { page, markAll } = await fixture(t, undefined, {
+    extraItems: [rssArticle, { ...rssArticle, id: 'kept', title: 'RSS saved for later', location: 'later' },
+      { ...rssArticle, id: 'archived', title: 'RSS archived', location: 'archive' }],
+    extraSources: [rssSource], beforeMarkAll: () => promise,
+  });
+  const list = page.getByRole('region', { name: 'Reading list' });
+  const nav = page.getByRole('complementary', { name: 'Library navigation' });
+  const bulk = list.getByRole('button', { name: 'Mark all read', exact: true });
+  const unread = list.getByText('Unread', { exact: true });
+
+  await nav.getByRole('button', { name: 'Feed', exact: true }).click();
+  await unread.first().waitFor({ state: 'attached' });
+  await bulk.click();
+  await bulk.and(list.locator(':disabled')).waitFor();
+  resolve();
+  await page.getByRole('status').filter({ hasText: '2 items marked as read.' }).waitFor();
+  await unread.first().waitFor({ state: 'detached' });
+  assert.equal(await bulk.isDisabled(), true);
+  assert.deepEqual(markAll, [{ location: 'feed' }]);
+
+  await nav.getByRole('button', { name: 'RSS source', exact: true }).click();
+  const later = list.getByRole('button', { name: /RSS saved for later/ });
+  await later.getByText('Unread', { exact: true }).waitFor();
+  assert.equal(await list.getByRole('button', { name: /RSS archived/ }).count(), 0);
+  const search = list.getByRole('searchbox', { name: 'Search this source' });
+  await search.fill('RSS');
+  await list.getByRole('heading', { name: 'Search results' }).waitFor();
+  await later.waitFor();
+  assert.equal(await bulk.count(), 0);
+  assert.equal(await list.getByRole('button', { name: /RSS archived/ }).count(), 0);
+  await search.clear();
+  await bulk.click();
+  await page.getByRole('status').filter({ hasText: '1 item marked as read.' }).waitFor();
+  await unread.first().waitFor({ state: 'detached' });
+  assert.equal(await bulk.isDisabled(), true);
+  assert.deepEqual(markAll, [{ location: 'feed' }, { sourceId: 'rss' }]);
+
+  await nav.getByRole('button', { name: 'Newsletter source' }).click();
+  await list.getByRole('button', { name: /Newsletter example/ }).waitFor();
+  assert.equal(await bulk.count(), 0);
+  await nav.getByRole('button', { name: 'Archive', exact: true }).click();
+  await list.getByRole('button', { name: /RSS archived/ }).getByText('Unread', { exact: true }).waitFor();
+  assert.equal(await bulk.count(), 0);
 });
 
 const background = (locator) => locator.evaluate((el) => getComputedStyle(el).backgroundColor);

@@ -83,6 +83,7 @@ kbd { border: 1px solid var(--line); border-radius: .25rem; padding: .05em .35em
 .list-title h1 { font: var(--reading-weight) clamp(1.8rem, 3vw, 2.35rem)/1.08 var(--serif); overflow-wrap: anywhere; max-width: 100%; }
 .list-title span { color: var(--muted); font-size: .75rem; }
 .list-sort { margin-inline-start: auto; font-size: .8rem; }
+.mark-all-read { margin-top: .5rem; font-size: .8rem; }
 :where(.list-sort, .appearance, .reading-settings) select { min-height: 2.25rem; padding: .35rem .45rem; border: 1px solid var(--line); border-radius: .35rem; background: var(--paper); }
 .appearance { margin-block: .75rem; }
 .appearance label { display: flex; align-items: center; justify-content: space-between; gap: .5rem; font-size: .9rem; }
@@ -175,7 +176,7 @@ dialog form:not(.dialog-form) { margin: 0; }
   .list-title { margin-top: .7rem; }
   .search kbd { display: none; }
   .reader-toolbar { padding: .3rem; }
-  .tool, .icon-button, .type-button { min-height: 2.75rem; }
+  .tool, .icon-button, .type-button, .mark-all-read { min-height: 2.75rem; }
   .tool { flex-direction: column; gap: .2rem; padding: .25rem .33rem; font-size: .67rem; }
   .reading-settings { padding: .6rem; }
 }

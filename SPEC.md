@@ -34,7 +34,8 @@ This document is authoritative. Decisions below are locked; change them only by 
 - Two tracks:
   - **Library** with locations `inbox`, `later`, `archive`. Manually saved URLs and uploaded / imported PDF and EPUB land in `inbox`.
   - **Feed**: RSS and email newsletter items land in `feed` with read / unread state, and can be moved to Library `inbox` or `later` in one action. Each source has a setting to auto-route new items straight into Library `inbox`.
-- The Inbox view lists unread items from both `inbox` and `feed`. Opening an item preserves its read state. The Feed and individual source views also show read items.
+- The Inbox view lists unread items from both `inbox` and `feed`. Opening an RSS article marks it read and keeps it in the reader. Other item types are marked read manually.
+- Feed and RSS source views offer **Mark all read**. Feed covers all items in `feed`. A source view covers that source's items in Feed, Inbox, and Later.
 - Lists can sort by publication time (falling back to save time), newest or oldest first, or by title. The web app remembers the selection.
 - Tags on items; full-text search across items.
 - Desktop: three panes — left nav (locations, tags, feeds), middle item list, right reader with a collapsible AI panel. Keyboard shortcuts at minimum: `j`/`k` next / previous, `e` archive, `l` later, `/` search.

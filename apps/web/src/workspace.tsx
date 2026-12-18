@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type DragEvent, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type DragEvent, type FormEvent } from 'react';
 import { api, ApiError, isBook, itemLabel, itemPath, webUrl, write, type EmailAlias, type Item, type Location, type Source, type Triage } from './api';
 import { Reader } from './reader';
 import { readPreferences, savePreferences, type Preferences } from './reading-preferences';
@@ -14,6 +14,7 @@ const sections = [
 ] as const;
 
 type Filter = { location?: Location; tag?: string; sourceId?: string };
+type MarkAllReadScope = { location: 'feed' } | { sourceId: string };
 type Panel = 'nav' | 'list' | 'reader';
 type ItemDialog = 'save' | 'paste' | 'tags';
 type Dialog = ItemDialog | 'sources' | 'book' | 'settings';
@@ -97,6 +98,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   const [mobile, setMobile] = useState(() => window.matchMedia('(max-width: 760px)').matches);
   const [file, setFile] = useState<File>();
   const [dragging, setDragging] = useState(false);
+  const readOnOpen = useRef({ id: undefined as string | undefined, handled: false });
   const dragDepth = useRef(0);
   const searchRef = useRef<HTMLInputElement>(null);
   const listHeading = useRef<HTMLHeadingElement>(null);
@@ -119,6 +121,9 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   const section = sections.find(({ id }) => id === filter.location);
   const selectedSource = sources.find((entry) => entry.id === filter.sourceId);
   const title = query ? 'Search results' : selectedSource?.title || selectedSource?.address || filter.tag || section?.name || 'Library';
+  const markAllScope: MarkAllReadScope | undefined = query || search.trim() ? undefined
+    : selectedSource?.kind === 'rss' ? { sourceId: selectedSource.id }
+      : filter.location === 'feed' ? { location: 'feed' } : undefined;
 
   useEffect(() => {
     if (composition) return;
@@ -135,7 +140,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
 
   useEffect(() => { setPendingPoll(item?.status === 'pending' || !!items?.some((entry) => entry.status === 'pending')); }, [item, items]);
 
-  function refresh() { setVersion((value) => value + 1); }
+  const refresh = useCallback(() => setVersion((value) => value + 1), []);
 
   function changeSort(value: ItemSort) {
     setSort(value);
@@ -167,7 +172,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
     setError('');
   }
 
-  async function run(action: () => Promise<void>) {
+  const run = useCallback(async (action: () => Promise<void>) => {
     if (busy) return;
     setBusy(true);
     setError('');
@@ -181,6 +186,23 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
     } finally {
       setBusy(false);
     }
+  }, [busy, ended, refresh]);
+
+  useEffect(() => {
+    if (readOnOpen.current.id !== id) readOnOpen.current = { id, handled: false };
+    if (busy || !item || readOnOpen.current.handled) return;
+    readOnOpen.current.handled = true;
+    if (item.kind === 'rss' && !item.isRead) {
+      void run(async () => { await write(itemPath(item.id), 'PATCH', { isRead: true }); });
+    }
+  }, [busy, id, item, run]);
+
+  function markAllRead(scope: MarkAllReadScope) {
+    void run(async () => {
+      const { updatedCount } = await write<{ updatedCount: number }>('/items/mark-all-read', 'POST', scope);
+      const count = updatedCount === 1 ? '1 item' : updatedCount + ' items';
+      setNotice(updatedCount === 0 ? 'No unread items.' : count + ' marked as read.');
+    });
   }
 
   function patch(value: Triage) {
@@ -334,6 +356,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
             {Object.entries(sorts).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
           </select></label>}
         </div>
+        {markAllScope && <button className="button mark-all-read" disabled={busy || !items?.some((entry) => !entry.isRead)} onClick={() => markAllRead(markAllScope)}>Mark all read</button>}
       </div>
       {!list && <p className="list-state" role="status">Loading items...</p>}
       {list && 'error' in list && <div className="list-state"><ErrorMessage message={list.error} /><button className="button" onClick={refresh}>Try again</button></div>}
