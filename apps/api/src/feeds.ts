@@ -14,7 +14,7 @@ import type { FeedEntry, Subscription } from './feed-xml.js';
 export type Source = Subscription & { id: string; kind: 'rss' | 'email'; autoInbox: boolean };
 const sourceFields = 'id, kind, address, title, auto_inbox AS "autoInbox"';
 const title = z.string().trim().min(1).max(512).refine((value) => !value.includes('\0'));
-const subscribeInput = z.strictObject({ url: z.string().max(8192), title: title.optional() });
+export const subscribeInput = z.strictObject({ url: z.string().max(8192), title: title.optional() });
 const sourcePatch = z.strictObject({ autoInbox: z.boolean().optional(), title: title.optional() });
 const idSchema = z.uuid();
 
@@ -38,21 +38,34 @@ async function addSubscriptions(db: Pool, tenantId: string, subscriptions: Subsc
   return rows;
 }
 
+export async function listSources(db: Pool, tenantId: string, options?: { kind: Source['kind']; limit: number; offset: number }) {
+  const { rows } = await db.query<Source>(
+    'SELECT ' + sourceFields + ' FROM sources WHERE tenant_id = $1 AND ($2::text IS NULL OR kind = $2) ' +
+    'ORDER BY lower(title), id LIMIT $3 OFFSET $4',
+    [tenantId, options?.kind ?? null, options?.limit ?? null, options?.offset ?? 0],
+  );
+  return rows;
+}
+
+export async function subscribeFeed(db: Pool, tenantId: string, url: URL, label?: string) {
+  const [source] = await addSubscriptions(db, tenantId, [{ address: url.href, title: label ?? url.href }]);
+  return source;
+}
+
+export async function unsubscribeFeed(db: Pool, tenantId: string, id: string) {
+  const { rowCount } = await db.query("DELETE FROM sources WHERE tenant_id = $1 AND id = $2 AND kind = 'rss'", [tenantId, id]);
+  return rowCount === 1;
+}
+
 export function feedRoutes(db: Pool) {
   const routes = new Hono<ApiEnv>();
-  routes.get('/', async (c) => {
-    const { rows } = await db.query<Source>(
-      'SELECT ' + sourceFields + ' FROM sources WHERE tenant_id = $1 ORDER BY lower(title), id',
-      [c.var.actor.tenantId],
-    );
-    return c.json(rows);
-  });
+  routes.get('/', async (c) => c.json(await listSources(db, c.var.actor.tenantId)));
 
   routes.post('/', async (c) => {
     const input = await readJson(c, subscribeInput);
     const url = input ? httpUrl(input.url) : undefined;
     if (!input || !url) return c.json({ error: 'Enter an HTTP or HTTPS feed URL without credentials' }, 400);
-    const [source] = await addSubscriptions(db, c.var.actor.tenantId, [{ address: url.href, title: input.title ?? url.href }]);
+    const source = await subscribeFeed(db, c.var.actor.tenantId, url, input.title);
     return source ? c.json(source, 201) : c.json({ error: 'Feed is already subscribed' }, 409);
   });
 
@@ -104,8 +117,7 @@ export function feedRoutes(db: Pool) {
   routes.delete('/:id', async (c) => {
     const { success, data: id } = idSchema.safeParse(c.req.param('id'));
     if (!success) return c.json({ error: 'Source not found' }, 404);
-    const { rowCount } = await db.query("DELETE FROM sources WHERE tenant_id = $1 AND id = $2 AND kind = 'rss'", [c.var.actor.tenantId, id]);
-    return rowCount ? c.body(null, 204) : c.json({ error: 'Source not found' }, 404);
+    return await unsubscribeFeed(db, c.var.actor.tenantId, id) ? c.body(null, 204) : c.json({ error: 'Source not found' }, 404);
   });
   return routes;
 }
