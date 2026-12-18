@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
 import { z } from 'zod';
+import { queryEmbedding } from './ai-provider.js';
 import { transaction } from './db.js';
 
 export const location = z.enum(['inbox', 'later', 'archive', 'feed']);
@@ -29,23 +30,51 @@ export type Item = {
 };
 
 type ItemFilters = { location?: Item['location']; tag?: string; q?: string; sourceId?: string };
-const fields = 'id, kind, source_id AS "sourceId", url, title, location, is_read AS "isRead", tags, progress, status, html, markdown';
+type ItemPage = { limit: number; offset: number };
+type ItemSummary = Omit<Item, 'html' | 'markdown'> & { excerpt: string };
+const metadataFields = 'id, kind, source_id AS "sourceId", url, title, location, is_read AS "isRead", tags, progress, status';
+const fields = metadataFields + ', html, markdown';
 
-export async function listItems(db: Pool, tenantId: string, filters: ItemFilters): Promise<Item[]> {
+const keywordMatch = "search_document @@ plainto_tsquery('simple'::regconfig, $4) " +
+  'OR lower(title) LIKE lower($5) OR lower(markdown) LIKE lower($5) ' +
+  'OR (length($4) >= 3 AND (lower($4) OPERATOR(public.<%) lower(title) ' +
+  'OR lower($4) OPERATOR(public.<%) lower(markdown)))';
+
+async function findItems<T extends Item | ItemSummary>(db: Pool, tenantId: string, filters: ItemFilters, projection: string, page?: ItemPage) {
   const { q } = filters;
   const pattern = q ? '%' + q.replace(/[\\%_]/g, '\\$&') + '%' : null;
-  const { rows } = await db.query<Item>(
-    'SELECT ' + fields + ' FROM items WHERE tenant_id = $1 ' +
-    'AND ($2::text IS NULL OR location = $2) AND ($3::text IS NULL OR tags @> ARRAY[$3]) ' +
-    "AND ($4::text IS NULL OR search_document @@ plainto_tsquery('simple'::regconfig, $4) " +
-    'OR lower(title) LIKE lower($5) OR lower(markdown) LIKE lower($5) ' +
-    'OR (length($4) >= 3 AND (lower($4) OPERATOR(public.<%) lower(title) ' +
-    'OR lower($4) OPERATOR(public.<%) lower(markdown)))) ' +
-    'AND ($6::uuid IS NULL OR source_id = $6) ' +
-    'ORDER BY created_at DESC, id DESC',
-    [tenantId, filters.location ?? null, filters.tag ?? null, q || null, pattern, filters.sourceId ?? null],
-  );
+  const semantic = q && filters.location !== 'feed' ? await queryEmbedding(db, tenantId, q) : null;
+  const filtersSql = 'WHERE tenant_id = $1 AND ($2::text IS NULL OR location = $2) ' +
+    'AND ($3::text IS NULL OR tags @> ARRAY[$3]) AND ($6::uuid IS NULL OR source_id = $6) ';
+  const values: Array<string | number | null> = [tenantId, filters.location ?? null, filters.tag ?? null, q || null, pattern, filters.sourceId ?? null];
+  let sql = 'SELECT ' + projection + ' FROM items ' + filtersSql +
+    'AND ($4::text IS NULL OR ' + keywordMatch + ') ORDER BY created_at DESC, id DESC';
+  if (semantic) {
+    values.push(semantic.revision, semantic.vector);
+    sql = 'WITH matched AS (SELECT i.id AS item_id, (' + keywordMatch + ') AS lexical, ' +
+      "CASE WHEN i.status = 'ready' AND i.location <> 'feed' AND public.vector_dims(r.embedding) = public.vector_dims($8::public.vector) " +
+      'THEN 1 - (r.embedding OPERATOR(public.<=>) $8::public.vector) END AS similarity ' +
+      'FROM (SELECT id, search_document, title, markdown, status, location FROM items ' + filtersSql + ') i ' +
+      'LEFT JOIN ai_item_results r ON r.tenant_id = $1 AND r.item_id = i.id AND r.embedding_revision = $7 ' +
+      'AND EXISTS (SELECT FROM ai_configs c WHERE c.tenant_id = $1 AND c.embedding_revision = $7)) ' +
+      'SELECT ' + projection + ' FROM items JOIN matched ON items.id = matched.item_id ' +
+      'WHERE tenant_id = $1 AND (lexical OR similarity >= 0.35) ' +
+      'ORDER BY lexical::int + GREATEST(similarity, 0) DESC, created_at DESC, id DESC';
+  }
+  if (page) {
+    sql += ' LIMIT $' + (values.length + 1) + ' OFFSET $' + (values.length + 2);
+    values.push(page.limit, page.offset);
+  }
+  const { rows } = await db.query<T>(sql, values);
   return rows;
+}
+
+export function listItems(db: Pool, tenantId: string, filters: ItemFilters): Promise<Item[]> {
+  return findItems<Item>(db, tenantId, filters, fields);
+}
+
+export function listItemSummaries(db: Pool, tenantId: string, filters: ItemFilters, page: ItemPage): Promise<ItemSummary[]> {
+  return findItems<ItemSummary>(db, tenantId, filters, metadataFields + ', left(markdown, 400) AS excerpt', page);
 }
 
 export async function getItem(db: Pool, tenantId: string, id: string): Promise<Item | null> {
