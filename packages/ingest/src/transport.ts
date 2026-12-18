@@ -62,12 +62,15 @@ interface ReadOptions {
   headersUrl?: URL;
   limit: number;
   sameOrigin?: boolean;
-  method?: 'GET' | 'HEAD';
+  method?: 'GET' | 'HEAD' | 'POST';
+  body?: string;
   headers?: Record<string, string>;
 }
 
-export function transport(signal: AbortSignal, browserEndpoint: string, budget = responseLimit) {
-  const allowPrivate = process.env.ALLOW_PRIVATE_FETCH === 'true';
+type Policy = 'fetch' | 'webhook';
+
+function destinationGuard(signal: AbortSignal, browserEndpoint: string, policy: Policy) {
+  const allowPrivate = (policy === 'fetch' ? process.env.ALLOW_PRIVATE_FETCH : process.env.ALLOW_PRIVATE_WEBHOOKS) === 'true';
   const browser = new URL(browserEndpoint);
   const browserHost = hostname(browser);
   const browserPort = Number(browser.port || (browser.protocol === 'wss:' ? 443 : 80));
@@ -75,9 +78,8 @@ export function transport(signal: AbortSignal, browserEndpoint: string, budget =
     (interfaces ?? []).filter(({ internal }) => !internal).map(({ address }) => ipaddr.process(address).toString()),
   ));
   let serviceAddresses: Promise<Set<string>> | undefined;
-  let remaining = budget;
 
-  async function targets(url: URL): Promise<string[]> {
+  return async function targets(url: URL): Promise<string[]> {
     const host = hostname(url);
     const port = Number(url.port || (url.protocol === 'https:' ? 443 : 80));
     const serviceName = host.endsWith('.') ? host.slice(0, -1) : host;
@@ -108,6 +110,30 @@ export function transport(signal: AbortSignal, browserEndpoint: string, budget =
     return addresses.slice(0, 4).map(({ address }) => address);
   }
 
+}
+
+export async function validateDestination(value: string, policy: Policy) {
+  const guard = destinationGuard(AbortSignal.timeout(timeoutMs), process.env.BROWSER_URL || 'ws://browser:3001/', policy);
+  await guard(httpUrl(value));
+}
+
+export async function postResource(value: string, options: { policy: Policy; headers: Record<string, string>; body: string; limit: number }) {
+  const signal = AbortSignal.timeout(timeoutMs);
+  const url = httpUrl(value);
+  const addresses = await destinationGuard(signal, process.env.BROWSER_URL || 'ws://browser:3001/', options.policy)(url);
+  const response = await connect(url, addresses, signal, { ...options, method: 'POST' });
+  try {
+    const status = response.statusCode ?? 0;
+    const body = status >= 200 && status < 300 && options.limit > 0 ? await readBody(response, options.limit) : Buffer.alloc(0);
+    return { status, body };
+  } finally {
+    response.destroy();
+  }
+}
+
+export function transport(signal: AbortSignal, browserEndpoint: string, budget = responseLimit) {
+  const targets = destinationGuard(signal, browserEndpoint, 'fetch');
+  let remaining = budget;
   function consume(size: number) {
     remaining -= size;
     if (remaining < 0) throw new Error('Ingestion transfer limit exceeded');
@@ -174,11 +200,11 @@ function connectTo(url: URL, address: string, signal: AbortSignal, options: Read
         'user-agent': userAgent,
         host: url.host,
       },
-    }, resolve).once('error', reject).end();
+    }, resolve).once('error', reject).end(options.body);
   });
 }
 
-async function readBody(response: IncomingMessage, limit: number, consume: (size: number) => void): Promise<Buffer> {
+async function readBody(response: IncomingMessage, limit: number, consume?: (size: number) => void): Promise<Buffer> {
   if (Number(response.headers['content-length']) > limit) throw new Error('Response too large');
   const encoding = response.headers['content-encoding']?.trim().toLowerCase();
   let stream: Readable = response;
@@ -203,7 +229,7 @@ async function readBody(response: IncomingMessage, limit: number, consume: (size
   let bytes = 0;
   for await (const chunk of stream) {
     bytes += chunk.length;
-    consume(chunk.length);
+    consume?.(chunk.length);
     if (bytes > limit) throw new Error('Response too large');
     chunks.push(chunk);
   }
