@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type DragEvent, type FormEvent } from 'rea
 import { api, ApiError, isBook, itemLabel, itemPath, webUrl, write, type EmailAlias, type Item, type Location, type Source, type Triage } from './api';
 import { Reader } from './reader';
 import { SourceDialog } from './source-dialog';
+import { SettingsDialog } from './settings-dialog';
 import { Brand, ErrorMessage, FormDialog, Icon } from './ui';
 
 const sections = [
@@ -14,7 +15,7 @@ const sections = [
 type Filter = { location?: Location; tag?: string; sourceId?: string };
 type Panel = 'nav' | 'list' | 'reader';
 type ItemDialog = 'save' | 'paste' | 'tags';
-type Dialog = ItemDialog | 'sources' | 'book';
+type Dialog = ItemDialog | 'sources' | 'book' | 'settings';
 type Result<T> = { data: T } | { error: string };
 
 function useResource<T>(path: string | null, version: number, interval: number, onUnauthorized: () => void) {
@@ -170,7 +171,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
           if (!next) showList();
         }
       } else {
-        setNotice(value.isRead ? 'Marked as read.' : 'Marked as unread.');
+        setNotice(value.tags ? 'Tags updated.' : value.isRead ? 'Marked as read.' : 'Marked as unread.');
       }
     });
   }
@@ -287,6 +288,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
         {tagList && 'error' in tagList && <button className="nav-item" onClick={refresh}>Retry loading tags</button>}
       </nav>
       <div className="sidebar-footer">
+        <button className="nav-item" onClick={() => showDialog('settings')}><Icon name="settings" /><span>Settings</span></button>
         <details><summary>Keyboard shortcuts</summary><p><kbd>J</kbd> Next <kbd>K</kbd> Previous<br /><kbd>E</kbd> Archive <kbd>L</kbd> Later<br /><kbd>/</kbd> Search</p><label className="checkbox"><input type="checkbox" checked={shortcuts} onChange={(event) => setShortcuts(event.target.checked)} /> Enable shortcuts</label></details>
         <div className="account"><span title={email}>{email}</span><button className="icon-button" title="Sign out" aria-label="Sign out" disabled={busy} onClick={() => void run(async () => { await write('/auth/logout', 'POST'); ended(); })}><Icon name="logout" /></button></div>
       </div>
@@ -313,7 +315,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
         </li>)}
       </ul>}
     </section>
-    {item ? <Reader key={item.id} item={item} busy={busy} back={showList} patch={patch} tags={() => showDialog('tags')} paste={() => showDialog('paste')} movedFocus={panel === 'reader'} refetch={() => void run(async () => { await write(itemPath(item.id) + '/refetch', 'POST'); setNotice('Browser fetch requested.'); })} /> : <main className="reader placeholder" aria-label="Reader">
+    {item ? <Reader key={item.id} item={item} busy={busy} back={showList} patch={patch} tags={() => showDialog('tags')} paste={() => showDialog('paste')} movedFocus={panel === 'reader'} ended={ended} refetch={() => void run(async () => { await write(itemPath(item.id) + '/refetch', 'POST'); setNotice('Browser fetch requested.'); })} /> : <main className="reader placeholder" aria-label="Reader">
       {id && <button className="icon-button mobile-only reader-back" aria-label="Back to list" onClick={showList}><Icon name="left" /></button>}
       {detail && 'error' in detail ? <div><ErrorMessage message={detail.error} /><button className="button" onClick={refresh}>Try again</button></div> : id ? <p role="status">Opening item...</p> : <div className="reader-empty"><div className="book-ornament"><Icon name="book" size={32} /></div><h2>Choose something to read</h2><p>Open an item from your list or add something new.</p><div className="actions"><button className="button" onClick={() => showDialog('save')}>Save a link</button><button className="button" onClick={() => showDialog('book')}>Add a book</button></div></div>}
     </main>}
@@ -330,7 +332,8 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
       <label>Or import by URL<input name="url" type="url" maxLength={8192} placeholder="https://example.org/book.epub" disabled={!!file || busy} /></label>
       <ErrorMessage message={error} />
     </FormDialog>}
-    {dialog && dialog !== 'sources' && dialog !== 'book' && <FormDialog title={shown[dialog]} close={closeDialog} busy={busy} submit={submit} action={dialog === 'save' ? 'Save link' : dialog === 'paste' ? 'Save text' : 'Save tags'}>
+    {dialog === 'settings' && <SettingsDialog close={closeDialog} ended={ended} />}
+    {(dialog === 'save' || dialog === 'paste' || dialog === 'tags') && <FormDialog title={shown[dialog]} close={closeDialog} busy={busy} submit={submit} action={dialog === 'save' ? 'Save link' : dialog === 'paste' ? 'Save text' : 'Save tags'}>
       {dialog === 'save' && <label>Article URL<input name="value" type="url" maxLength={8192} placeholder="https://example.org/article" required autoFocus /></label>}
       {dialog === 'paste' && <label>Article text<textarea name="value" rows={8} maxLength={200000} required autoFocus /></label>}
       {dialog === 'tags' && <label>Tags (comma separated)<input name="value" defaultValue={item?.tags.join(', ')} autoFocus /></label>}
