@@ -11,6 +11,20 @@ Save a URL to your inbox, read the article, and move it to Later or Archive. Sea
 
 Compose binds the app to loopback. Put an HTTPS reverse proxy in front of it for remote access. The database and browser have separate internal networks. PostgreSQL stores articles, progress, sessions, tokens, and queued jobs in the `postgres-data` volume.
 
+## Run published images
+
+For an x86_64 production host, copy `compose.yaml` and replace each service's entire `build` entry with the corresponding `image` entry. Keep the other service settings, networks, and volumes from the original file.
+
+```yaml
+services:
+  app:
+    image: ghcr.io/killtw/snatch:latest
+  browser:
+    image: ghcr.io/killtw/snatch-browser:latest
+```
+
+Run `docker compose pull` and `docker compose up -d` from the production directory. Both images use `latest` for the default branch. To pin a release, use the same version tag on both images (for example, `1.2.3` for Git tag `v1.2.3`).
+
 ## Configure access
 
 Single-user mode disables signup. Set `AUTO_LOGIN_SINGLE_USER=true` only when everyone with network access should have the admin's access. For separate libraries, set `SINGLE_USER_MODE=false`. Set `ALLOW_SIGNUP=true` to accept new accounts.
