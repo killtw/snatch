@@ -12,7 +12,7 @@ import {
 import type { Actor, AuthConfig, Member } from './auth.js';
 import {
   createItem, getItem, itemPageLimit, itemPageOffset, itemPatch, itemSort, listItems, listTags, location, nonNul,
-  pasteItem, refetchItem, tag, updateItem,
+  markAllRead, markAllReadScope, pasteItem, refetchItem, tag, updateItem,
 } from './items.js';
 
 import { feedRoutes } from './feeds.js';
@@ -166,6 +166,12 @@ export function createApp(db: Pool, config: AuthConfig) {
     if (!input) return c.json({ error: 'Enter an HTTP or HTTPS URL without credentials' }, 400);
     const id = await createItem(db, c.var.actor.tenantId, input.url.href);
     return c.json({ id }, 201);
+  });
+
+  api.post('/items/mark-all-read', async (c) => {
+    const scope = await readJson(c, markAllReadScope);
+    if (!scope) return c.json({ error: 'Invalid mark-all-read scope' }, 400);
+    return c.json({ updatedCount: await markAllRead(db, c.var.actor.tenantId, scope) });
   });
 
   api.patch('/items/:id', async (c) => {

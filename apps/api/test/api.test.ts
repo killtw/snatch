@@ -234,6 +234,70 @@ test('PostgreSQL API and ingestion worker', { timeout: 15_000, skip: connectionS
     }
   });
 
+  await t.test('mark all read updates only unread items in the selected Feed or source', async () => {
+    const tenant = randomUUID();
+    const otherTenant = randomUUID();
+    const source = randomUUID();
+    const otherSource = randomUUID();
+    await db.query('INSERT INTO tenants (tenant_id) VALUES ($1), ($2)', [tenant, otherTenant]);
+    await db.query("INSERT INTO sources (tenant_id, id, kind, address, title) VALUES ($1, $3, 'rss', $5, 'One'), " +
+      "($1, $4, 'rss', $6, 'Two'), ($2, $3, 'rss', $5, 'One')", [tenant, otherTenant, source, otherSource, url, url + '/two']);
+    const { token } = await createToken(db, tenant, 'write', 'read_write');
+    const readOnly = await createToken(db, tenant, 'read', 'read_only');
+    const outsider = await createToken(db, otherTenant, 'other', 'read_write');
+    async function add(title: string, location: Item['location'], sourceId = source, isRead = false, tenantId = tenant) {
+      const id = randomUUID();
+      await db.query("INSERT INTO items (tenant_id, id, kind, source_id, url, title, location, is_read) VALUES ($1, $2, 'rss', $3, $4, $5, $6, $7)",
+        [tenantId, id, sourceId, url, title, location, isRead]);
+      return id;
+    }
+    const archive = await add('Archived reference', 'archive');
+    const feed = await add('Feed item', 'feed', otherSource);
+    const inbox = await add('Inbox item', 'inbox');
+    const later = await add('Later item', 'later');
+    const otherLater = await add('Other source later item', 'later', otherSource);
+    const previouslyRead = await add('Previously read item', 'feed', source, true);
+    const otherFeed = await add('Other tenant feed item', 'feed', source, false, otherTenant);
+
+    const mark = (body?: object, writer?: string) => request(app, '/items/mark-all-read', { method: 'POST', token: writer, body });
+    assert.equal((await mark({ location: 'feed' })).status, 401);
+    assert.equal((await mark({ location: 'feed' }, readOnly.token)).status, 403);
+    for (const body of [undefined, {}, [], { location: 'inbox' }, { sourceId: 'invalid' }, { sourceId: null },
+      { location: 'feed', sourceId: source }, { sourceId: source, q: '' }, { location: 'feed', q: '' }]) {
+      assert.equal((await mark(body, token)).status, 400, JSON.stringify(body));
+    }
+
+    const list = (query: string) => ids(request(app, '/items?' + query, { token }));
+    assert.deepEqual(await list('sort=title&sourceId=' + source), [inbox, later, previouslyRead]);
+    assert.deepEqual(await list('q=archived%20reference&sourceId=' + source), []);
+    assert.deepEqual(await list('location=archive&sourceId=' + source), [archive]);
+    assert.deepEqual(await list('q=archived%20reference'), [archive]);
+
+    const assertUpdated = async (body: object, updatedCount: number) => {
+      const response = await mark(body, token);
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), { updatedCount });
+    };
+    const isRead = async (id: string, reader = token) => {
+      const response = await request(app, '/items/' + id, { token: reader });
+      assert.equal(response.status, 200);
+      return (await response.json() as Item).isRead;
+    };
+    await assertUpdated({ location: 'feed' }, 1);
+    await assertUpdated({ location: 'feed' }, 0);
+    assert.deepEqual(await list('location=feed&sort=title'), [feed, previouslyRead]);
+    assert.deepEqual(await Promise.all([feed, inbox, later, archive, previouslyRead].map((id) => isRead(id))),
+      [true, false, false, false, true]);
+
+    const nextFeed = await add('Source feed item', 'feed');
+    await assertUpdated({ sourceId: source }, 3);
+    await assertUpdated({ sourceId: source }, 0);
+    assert.deepEqual(await list('sort=title&sourceId=' + source), [inbox, later, previouslyRead, nextFeed]);
+    assert.deepEqual(await Promise.all([inbox, later, previouslyRead, nextFeed, archive, otherLater].map((id) => isRead(id))),
+      [true, true, true, true, false, false]);
+    assert.equal(await isRead(otherFeed, outsider.token), false);
+  });
+
   await t.test('PAT is shown once, authorizes its tenant and enforces scope and revocation', async () => {
     const a = await register(app, 'token-a@example.com');
     const b = await register(app, 'token-b@example.com');

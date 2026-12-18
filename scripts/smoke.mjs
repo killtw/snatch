@@ -80,7 +80,8 @@ try {
   const inbox = '/items?location=inbox&sort=oldest';
   assert.ok((await api(inbox)).some(row => row.id === entry.id));
   assert.equal((await api('/items/' + entry.id)).isRead, false);
-  await api('/items/' + entry.id, 'PATCH', { isRead: true });
+  assert.deepEqual(await api('/items/mark-all-read', 'POST', { sourceId: feed.id }), { updatedCount: 1 });
+  assert.deepEqual(await api('/items/mark-all-read', 'POST', { location: 'feed' }), { updatedCount: 0 });
   assert.ok(!(await api(inbox)).some(row => row.id === entry.id));
   assert.ok((await api('/items?location=feed')).some(row => row.id === entry.id));
   const syntheticKey = randomUUID();
