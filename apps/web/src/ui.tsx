@@ -1,4 +1,5 @@
 import { useEffect, useRef, type FormEvent, type ReactNode } from 'react';
+import { themes, type Preferences } from './reading-preferences';
 
 const paths = {
   mark: 'M6 3h12v18l-6-4-6 4z M9 7h6 M9 10h5',
@@ -32,6 +33,10 @@ export function Brand() {
 
 export function ErrorMessage({ message }: { message: string }) {
   return message && <p className="error" role="alert">{message}</p>;
+}
+
+export function ThemeSelect({ value, change }: { value: Preferences['theme']; change: (theme: Preferences['theme']) => void }) {
+  return <label>Theme<select value={value} onChange={(event) => change(event.target.value as Preferences['theme'])}>{themes.map((theme) => <option key={theme}>{theme}</option>)}</select></label>;
 }
 
 export function FormDialog({ title, busy, close, submit, children, action, className }: {

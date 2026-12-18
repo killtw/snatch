@@ -185,7 +185,7 @@ test('webhook targets support subscriptions, filters, secret rotation, deliverie
   await button(dialog, 'Refresh deliveries').click();
   await dialog.getByText(/delivered.*2 attempts/).waitFor();
   await button(dialog, 'Delete target').click();
-  await dialog.getByText('This target will stop receiving events.').waitFor();
+  await dialog.getByText('Queued deliveries will be canceled. Requests already in flight may still arrive.').waitFor();
   await button(dialog, 'Delete target').click();
   await dialog.getByText('No webhook targets.').waitFor();
   await dialog.getByText('No deliveries yet.').waitFor();

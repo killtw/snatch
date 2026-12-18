@@ -1,11 +1,14 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { api, ApiError, write } from './api';
-import { ErrorMessage, FormDialog } from './ui';
+import type { Preferences } from './reading-preferences';
+import { ErrorMessage, FormDialog, ThemeSelect } from './ui';
 
 const sections = ['AI provider', 'MCP', 'Webhooks'] as const;
 type Run = (task: () => Promise<void>, failure?: string) => void;
 
-export function SettingsDialog({ close, ended }: { close: () => void; ended: () => void }) {
+export function SettingsDialog({ close, ended, theme, changeTheme }: {
+  close: () => void; ended: () => void; theme: Preferences['theme']; changeTheme: (theme: Preferences['theme']) => void;
+}) {
   const [section, setSection] = useState<typeof sections[number]>('AI provider');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -23,6 +26,7 @@ export function SettingsDialog({ close, ended }: { close: () => void; ended: () 
   };
 
   return <FormDialog title="Settings" busy={busy} close={close} className="sources-dialog phase-three-settings">
+    <div className="appearance"><ThemeSelect value={theme} change={changeTheme} /></div>
     <nav aria-label="Settings sections" className="actions settings-nav">
       {sections.map((name) => <button key={name} type="button" className={'button' + (section === name ? ' primary' : '')} aria-pressed={section === name} disabled={busy} onClick={() => { setSection(name); setError(''); }}>{name}</button>)}
     </nav>
