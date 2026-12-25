@@ -150,8 +150,8 @@ export function createApp(db: Pool, config: AuthConfig) {
     const query = querySchema.safeParse(c.req.query());
     if (!query.success) return c.json({ error: 'Invalid item filters' }, 400);
     const { limit, offset, ...filters } = query.data;
-    const page = limit === undefined && offset === undefined ? undefined : { limit: limit ?? 25, offset: offset ?? 0 };
-    return c.json(await listItems(db, c.var.actor.tenantId, filters, page));
+    const page = { limit: limit ?? (offset === undefined ? 100 : 25), offset: offset ?? 0 };
+    return c.json(await listItems(db, c.var.actor.tenantId, filters, page, c.req.query('fields') === 'summary'));
   });
 
   api.get('/items/:id', async (c) => {
@@ -179,7 +179,7 @@ export function createApp(db: Pool, config: AuthConfig) {
     if (!success) return c.json({ error: 'Item not found' }, 404);
     const patch = await readJson(c, itemPatch);
     if (!patch) return c.json({ error: 'Invalid item update' }, 400);
-    const item = await updateItem(db, c.var.actor.tenantId, id, patch);
+    const item = await updateItem(db, c.var.actor.tenantId, id, patch, c.req.query('fields') === 'summary');
     return item ? c.json(item) : c.json({ error: 'Item not found' }, 404);
   });
 

@@ -38,6 +38,7 @@ export interface Item {
   markdown: string;
 }
 
+export type ItemMetadata = Omit<Item, 'html' | 'markdown'>;
 export type Triage = Partial<Pick<Item, 'location' | 'isRead' | 'tags'>>;
 export type Session = { user: { email: string } | null; allowSignup: boolean };
 
@@ -70,7 +71,7 @@ export const itemPath = (id: string) => '/items/' + encodeURIComponent(id);
 export const bookPath = (id: string) => '/books/' + encodeURIComponent(id);
 export const feedPath = (id: string) => '/feeds/' + encodeURIComponent(id);
 export const isBook = (kind: Item['kind']): kind is BookKind => kind === 'pdf' || kind === 'epub';
-export const itemLabel = (item: Item) => isBook(item.kind) ? item.kind.toUpperCase() : source(item.url) || (item.kind === 'email' ? 'Newsletter' : 'Article');
+export const itemLabel = (item: ItemMetadata) => isBook(item.kind) ? item.kind.toUpperCase() : source(item.url) || (item.kind === 'email' ? 'Newsletter' : 'Article');
 
 export function webUrl(value: string) {
   try {

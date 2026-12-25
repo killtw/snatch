@@ -51,7 +51,8 @@ async function fixture(t, viewport, { extraItems = [], extraSources = [], before
         (!query.has('q') || item.title.toLowerCase().includes(query.get('q').toLowerCase())));
       if (query.get('sort') === 'title') entries.sort((a, b) => a.title.localeCompare(b.title));
       else if (query.get('sort') !== 'oldest') entries.reverse();
-      return json(entries);
+      const offset = Number(query.get('offset'));
+      return json(entries.slice(offset, offset + Number(query.get('limit') ?? 100)));
     }
     if (path === '/api/items/mark-all-read' && req.method() === 'POST') {
       const scope = req.postDataJSON();
@@ -69,6 +70,7 @@ async function fixture(t, viewport, { extraItems = [], extraSources = [], before
         const patch = req.postDataJSON();
         patches.push({ id: item.id, ...patch });
         Object.assign(item, patch);
+        if (query.get('fields') === 'summary') return json({ ...item, html: undefined, markdown: undefined });
       }
       return json(item);
     }
@@ -250,17 +252,37 @@ test('Inbox opening preserves unread items, explicit triage removes them, and so
   assert.equal(listQueries.at(-1).get('sort'), 'title');
 });
 
+test('paging reaches older items and returns to the first page', async (t) => {
+  const extraItems = Array.from({ length: 50 }, (_, i) => ({ ...baseItem, kind: 'web', id: String(i), title: 'Link ' + i }));
+  const { page, listQueries } = await fixture(t, undefined, { extraItems });
+  await page.getByRole('button', { name: 'Next page' }).click();
+  await page.getByRole('button', { name: /PDF Test Book/ }).waitFor();
+  assert.equal(listQueries.at(-1).get('offset'), '50');
+  await page.getByRole('button', { name: 'Previous page' }).click();
+  await page.getByRole('button', { name: /Link 49/ }).waitFor();
+  assert.equal(listQueries.at(-1).get('offset'), '0');
+});
+
 test('opening RSS marks it read once and keeps the Inbox reader open', async (t) => {
   const webArticle = { ...baseItem, id: 'web-article', kind: 'web', title: 'Saved web article', sourceId: null };
-  const { page, patches } = await fixture(t, undefined, { extraItems: [webArticle, rssArticle], extraSources: [rssSource] });
+  const article = { ...rssArticle, html: '<p>Full RSS text</p>' };
+  const { page, patches, requests, listQueries } = await fixture(t, undefined, { extraItems: [webArticle, article], extraSources: [rssSource] });
   const list = page.getByRole('region', { name: 'Reading list' });
   const reader = page.getByRole('main', { name: 'Reader' });
   const rss = list.getByRole('button', { name: /RSS article/ });
   const markUnread = reader.getByRole('button', { name: 'Mark unread', exact: true });
   const markRead = reader.getByRole('button', { name: 'Mark read', exact: true });
 
+  await rss.waitFor();
+  assert.equal(listQueries.at(-1).get('fields'), 'summary');
+  const start = requests.length;
   await rss.click();
   await rss.waitFor({ state: 'detached' });
+  await reader.getByText('Full RSS text').waitFor();
+  const paths = requests.slice(start).map((url) => new URL(url).pathname + new URL(url).search);
+  assert.deepEqual(paths.filter((path) => /^\/api\/(items|tags|feeds)/.test(path)), [
+    '/api/items/rss-article', '/api/items/rss-article?fields=summary',
+  ]);
   await reader.getByRole('heading', { name: 'RSS article' }).waitFor();
   await markUnread.click();
   await markRead.waitFor();

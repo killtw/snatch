@@ -113,7 +113,7 @@ function ReadingContent({ item, size, width, children }: { item: Item; size: num
     const value = queued.current;
     saving.current = true;
     try {
-      await write(itemPath(item.id), 'PATCH', { progress: value }, true);
+      await write(itemPath(item.id) + '?fields=summary', 'PATCH', { progress: value }, true);
       lastSaved.current = value;
       if (pendingProgress.get(item.id) === value) pendingProgress.delete(item.id);
       if (mounted.current) setError('');
