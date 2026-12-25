@@ -99,6 +99,7 @@ export async function login(db: Pool, config: AuthConfig, { email, password }: C
 
 export async function createSession(db: Pool, { tenantId, userId }: Member): Promise<string> {
   const token = newSecret();
+  await db.query('DELETE FROM sessions WHERE expires_at <= now()');
   await db.query(
     "INSERT INTO sessions (token_hash, tenant_id, user_id, expires_at) VALUES ($1, $2, $3, now() + $4 * interval '1 second')",
     [digest(token), tenantId, userId, sessionLifetime],
