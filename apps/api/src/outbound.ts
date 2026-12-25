@@ -55,6 +55,15 @@ async function validatedUrl(value: string): Promise<string | undefined> {
   }
 }
 
+function sealSigningSecret(secret: string, tenantId: string, id: string) {
+  try {
+    return sealSecret(secret, signingContext(tenantId, id));
+  } catch (error) {
+    if (error instanceof Error && error.message === 'Invalid APP_ENCRYPTION_KEY') return null;
+    throw error;
+  }
+}
+
 async function cancelDeliveries(client: PoolClient, tenantId: string, id: string) {
   await client.query(
     "UPDATE outbound_deliveries SET status = 'canceled', lease_token = NULL, lease_until = NULL " +
@@ -88,10 +97,12 @@ export function outboundRoutes(db: Pool): Hono<ApiEnv> {
     const tenantId = c.var.actor.tenantId;
     const id = randomUUID();
     const secret = randomBytes(32).toString('base64url');
+    const sealed = sealSigningSecret(secret, tenantId, id);
+    if (!sealed) return c.json({ error: 'Webhook encryption key is unavailable or invalid' }, 503);
     const { rows: [target] } = await db.query<Target>(
       'INSERT INTO outbound_targets (tenant_id, id, url, signing_secret, enabled, events, location, source_type, tag) ' +
       'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING ' + targetFields,
-      [tenantId, id, url, sealSecret(secret, signingContext(tenantId, id)), input.enabled ?? true,
+      [tenantId, id, url, sealed, input.enabled ?? true,
         input.events, input.location ?? null, input.sourceType ?? null, input.tag ?? null],
     );
     return c.json({ ...target, secret }, 201);
@@ -150,9 +161,11 @@ export function outboundRoutes(db: Pool): Hono<ApiEnv> {
     if (!id.success) return c.json({ error: 'Webhook target not found' }, 404);
     const tenantId = c.var.actor.tenantId;
     const secret = randomBytes(32).toString('base64url');
+    const sealed = sealSigningSecret(secret, tenantId, id.data);
+    if (!sealed) return c.json({ error: 'Webhook encryption key is unavailable or invalid' }, 503);
     const { rowCount } = await db.query(
       'UPDATE outbound_targets SET signing_secret = $3 WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL',
-      [tenantId, id.data, sealSecret(secret, signingContext(tenantId, id.data))],
+      [tenantId, id.data, sealed],
     );
     return rowCount ? c.json({ secret }) : c.json({ error: 'Webhook target not found' }, 404);
   });

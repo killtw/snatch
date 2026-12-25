@@ -126,6 +126,14 @@ test('outbound webhooks use PostgreSQL and deliver signed HTTP requests', { time
     assert.equal((await request('/targets', 'POST', { url: origin, events: ['item.deleted'] })).status, 400);
     assert.equal((await request('/targets', 'POST', { url: origin.replace('http://', 'http://user@'), events: allEvents })).status, 400);
     const target = await createTarget({ tag: 'work', sourceType: 'rss', location: 'later' });
+    const originalKey = process.env.APP_ENCRYPTION_KEY!;
+    try {
+      process.env.APP_ENCRYPTION_KEY = 'invalid';
+      assert.equal((await request('/targets', 'POST', { url: origin, events: allEvents })).status, 503);
+      assert.equal((await request('/targets/' + target.id + '/rotate', 'POST')).status, 503);
+    } finally {
+      process.env.APP_ENCRYPTION_KEY = originalKey;
+    }
     const path = '/targets/' + target.id;
     assert.deepEqual(await (await request('/targets')).json(), [{
       id: target.id, url: origin + '/accept', events: allEvents, enabled: true, location: 'later', sourceType: 'rss', tag: 'work',

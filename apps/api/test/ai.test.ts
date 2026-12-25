@@ -165,6 +165,8 @@ test('BYOK with PostgreSQL, pgvector and an OpenAI-compatible HTTP provider', {
     assert.deepEqual(await json(request(path + '/tags', 'POST')), { tags: ['topic', 'reading'] });
     assert.deepEqual(await json(request(path)), { summary: 'A fixture summary', tags: ['topic', 'reading'] });
     assert.equal(calls.length, 3);
+    assert.deepEqual(await json(request(path + '/summary', 'POST', { force: true })), { summary: 'A fixture summary' });
+    assert.equal(calls.length, 4);
     const { rows: [row] } = await db.query<{ tags: string[] }>('SELECT tags FROM items WHERE tenant_id = $1 AND id = $2', [a.tenantId, id]);
     assert.deepEqual(row?.tags, []);
 

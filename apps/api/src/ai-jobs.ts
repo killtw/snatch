@@ -104,14 +104,14 @@ async function discard(db: Pool, job: Claim, retry: boolean, superseded = false)
   }
 }
 
-export async function manualAi(db: Pool, tenantId: string, itemId: string, kind: 'summary' | 'tags') {
+export async function manualAi(db: Pool, tenantId: string, itemId: string, kind: 'summary' | 'tags', force = false) {
   const job: Claim = { tenantId, itemId, kind, token: randomUUID(), automatic: false, attempts: 1 };
   const planned = await transaction(db, async (client) => {
     const item = requireArticle(await readArticle(client, tenantId, itemId, true));
     const { rows: [cached] } = await client.query<{ summary: string | null; tags: string[] | null }>(
       'SELECT summary, suggested_tags AS tags FROM ai_item_results WHERE tenant_id = $1 AND item_id = $2', [tenantId, itemId],
     );
-    if (kind === 'summary' && cached?.summary != null) return { result: { summary: cached.summary } };
+    if (kind === 'summary' && !force && cached?.summary != null) return { result: { summary: cached.summary } };
     if (kind === 'tags' && cached?.tags != null) return { result: { tags: cached.tags } };
     await client.query('SELECT 1 FROM tenants WHERE tenant_id = $1 FOR SHARE', [tenantId]);
     const config = requireConfig(await readConfig(client, tenantId));

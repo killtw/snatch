@@ -36,7 +36,10 @@ async function main() {
   const app = createHttpApp(createApp(db, config), root);
 
   const server = serve({ fetch: app.fetch, port: 3000 });
-  const stopWorker = startWorker(db, ingest, [() => pollOne(db), () => extractOne(db), () => cleanDeletedBook(db), () => workAi(db), () => deliverOne(db)]);
+  const stopWorker = startWorker(db, ingest, {
+    interactive: [() => extractOne(db), () => workAi(db), () => deliverOne(db)],
+    maintenance: [() => pollOne(db), () => cleanDeletedBook(db)],
+  });
   let shutdownStarted = false;
   async function shutdown() {
     if (shutdownStarted) return;

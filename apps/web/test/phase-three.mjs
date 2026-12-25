@@ -45,7 +45,11 @@ async function fixture(t, viewport) {
     }
     if (path === '/api/ai/items/one') return json({ summary: 'Saved summary for the first article.', tags: [] });
     if (path === '/api/ai/items/two') return json({ summary: 'Saved summary for the second article.', tags: [] });
-    if (path === '/api/ai/items/one/summary') return json({ summary: 'Fresh summary.' });
+    if (path === '/api/ai/items/one/summary') {
+      assert.equal(method, 'POST');
+      assert.deepEqual(data, { force: true });
+      return json({ summary: 'Fresh summary.' });
+    }
     if (path === '/api/ai/items/one/tags') return json({ tags: ['existing', 'new-tag'] });
     if (path === '/api/ai/items/one/ask') {
       if (!lateAsk) { lateAsk = true; return json({ answer: 'An answer for the first article.' }); }

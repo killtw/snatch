@@ -45,7 +45,9 @@ export function AiPanel({ item, busy, applyTags, ended }: { item: Item; busy: bo
         const { answer } = await api<{ answer: string }>(endpoint, { ...options, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ question: prompt }) });
         if (!controller.signal.aborted) { setExchange({ question: prompt, answer }); setQuestion(''); }
       } else if (action === 'summary') {
-        const { summary } = await api<Pick<Insights, 'summary'>>(endpoint, options);
+        const { summary } = await api<Pick<Insights, 'summary'>>(endpoint, insights.summary
+          ? { ...options, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ force: true }) }
+          : options);
         if (!controller.signal.aborted) setInsights((current) => ({ ...current, summary }));
       } else {
         const { tags } = await api<Pick<Insights, 'tags'>>(endpoint, options);

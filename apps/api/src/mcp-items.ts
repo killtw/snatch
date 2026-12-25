@@ -64,6 +64,8 @@ export async function deleteItem(db: Pool, tenantId: string, id: string) {
 }
 
 export async function cleanDeletedBook(db: Pool) {
+  const pending = await db.query('SELECT 1 FROM book_cleanup_jobs WHERE available_at <= now() LIMIT 1');
+  if (!pending.rowCount) return false;
   return transaction(db, async (client) => {
     const { rows: [job] } = await client.query<{ tenantId: string; id: string }>(
       'SELECT tenant_id AS "tenantId", item_id AS id FROM book_cleanup_jobs WHERE available_at <= now() ' +
