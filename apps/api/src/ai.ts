@@ -129,7 +129,8 @@ export function aiRoutes(db: Pool) {
     routes.post('/items/:id/' + kind, async (c) => {
       const id = z.uuid().safeParse(c.req.param('id'));
       if (!id.success) return c.json({ error: 'Item not found' }, 404);
-      return c.json(await manualAi(db, c.var.actor.tenantId, id.data, kind));
+      const force = kind === 'summary' && (await c.req.json<{ force?: boolean }>().catch(() => null))?.force === true;
+      return c.json(await manualAi(db, c.var.actor.tenantId, id.data, kind, force));
     });
   }
   routes.post('/items/:id/ask', async (c) => {

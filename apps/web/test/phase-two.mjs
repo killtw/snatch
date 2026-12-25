@@ -112,6 +112,9 @@ async function fixture(t, viewport, { extraItems = [], extraSources = [], before
 test('PDF upload, page resume and EPUB import, rendering and in-paragraph resume', async (t) => {
   const { page, progress, requests, upload, imported } = await fixture(t);
   await page.getByRole('complementary').getByRole('button', { name: 'Add a book' }).click();
+  await page.locator('input[type=file]').setInputFiles({ name: 'notapdf', mimeType: 'application/pdf', buffer: pdf() });
+  await page.getByRole('button', { name: 'Upload book' }).click();
+  await page.getByText('Choose a PDF or EPUB file.').waitFor();
   await page.locator('input[type=file]').setInputFiles({ name: 'My book.pdf', mimeType: 'application/pdf', buffer: pdf() });
   await page.getByRole('button', { name: 'Upload book' }).click();
   await page.locator('canvas[aria-label="PDF page 1"]:visible').waitFor();

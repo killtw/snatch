@@ -57,20 +57,31 @@ export async function workOne(db: Pool, ingest: Ingest, leaseMs = defaultLeaseMs
   return true;
 }
 
-async function runQueue(signal: AbortSignal, nextJob: () => Promise<boolean>) {
+type Queue = () => Promise<boolean>;
+
+async function runQueue(signal: AbortSignal, nextJob: Queue, initialMs: number, maxMs: number) {
+  let idleMs = initialMs;
   while (!signal.aborted) {
     try {
-      if (await nextJob()) continue;
+      if (await nextJob()) {
+        idleMs = initialMs;
+        continue;
+      }
     } catch {
       console.error('Worker could not process a PostgreSQL job');
     }
-    await delay(500, undefined, { signal }).catch(() => undefined);
+    await delay(idleMs, undefined, { signal }).catch(() => undefined);
+    idleMs = Math.min(maxMs, idleMs * 2);
   }
 }
 
-export function startWorker(db: Pool, ingest: Ingest, additional: Array<() => Promise<boolean>> = []) {
+export function startWorker(db: Pool, ingest: Ingest, queues: { interactive: Queue[]; maintenance: Queue[] }) {
   const stop = new AbortController();
-  const finished = Promise.all([() => workOne(db, ingest), ...additional].map(job => runQueue(stop.signal, job)));
+  const interactive = [() => workOne(db, ingest), ...queues.interactive];
+  const finished = Promise.all([
+    ...interactive.map(job => runQueue(stop.signal, job, 500, 10_000)),
+    ...queues.maintenance.map(job => runQueue(stop.signal, job, 30_000, 30_000)),
+  ]);
   return async () => {
     stop.abort();
     await finished;

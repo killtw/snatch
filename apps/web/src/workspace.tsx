@@ -314,7 +314,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
     event.preventDefault();
     const url = String(new FormData(event.currentTarget).get('url') ?? '').trim();
     void run(async () => {
-      if (file && !/.(pdf|epub)$/i.test(file.name)) throw new Error('Choose a PDF or EPUB file.');
+      if (file && !/\.(pdf|epub)$/i.test(file.name)) throw new Error('Choose a PDF or EPUB file.');
       if (!file && !webUrl(url)) throw new Error('Choose a file or enter a PDF or EPUB URL.');
       const saved = file ? await api<{ id: string }>('/books/upload', {
         method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Filename': encodeURIComponent(file.name) }, body: file,
