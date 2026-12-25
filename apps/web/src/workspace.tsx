@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type DragEvent, type FormEvent } from 'react';
-import { api, ApiError, isBook, itemLabel, itemPath, webUrl, write, type EmailAlias, type Item, type Location, type Source, type Triage } from './api';
+import { api, ApiError, isBook, itemLabel, itemPath, webUrl, write, type EmailAlias, type Item, type ItemMetadata, type Location, type Source, type Triage } from './api';
 import { Reader } from './reader';
 import { readPreferences, savePreferences, type Preferences } from './reading-preferences';
 import { SourceDialog } from './source-dialog';
@@ -31,8 +31,11 @@ function readSort(): ItemSort {
   return 'newest';
 }
 
+const pageSize = 50;
+
 function useResource<T>(path: string | null, version: number, interval: number, onUnauthorized: () => void) {
   const [result, setResult] = useState<{ path: string; value: Result<T> }>();
+  const modifiedPath = useRef<string | null>(null);
   const auth = useRef(onUnauthorized);
   auth.current = onUnauthorized;
   useEffect(() => {
@@ -47,9 +50,10 @@ function useResource<T>(path: string | null, version: number, interval: number, 
     async function load() {
       if (loading) return;
       loading = true;
+      modifiedPath.current = null;
       try {
         const data = await api<T>(path!, { signal: controller.signal });
-        if (!controller.signal.aborted) setResult({ path: path!, value: { data } });
+        if (!controller.signal.aborted && modifiedPath.current !== path) setResult({ path: path!, value: { data } });
       } catch (cause) {
         if (controller.signal.aborted) return;
         if (cause instanceof ApiError && cause.status === 401) auth.current();
@@ -72,7 +76,12 @@ function useResource<T>(path: string | null, version: number, interval: number, 
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [path, version, interval]);
-  return result?.path === path ? result?.value : undefined;
+  const update = useCallback((change: (value: T) => T) => {
+    modifiedPath.current = path;
+    setResult((current) => current?.path === path && 'data' in current.value
+      ? { path, value: { data: change(current.value.data) } } : current);
+  }, [path]);
+  return [result?.path === path ? result?.value : undefined, update] as const;
 }
 
 function data<T>(result: Result<T> | undefined) {
@@ -90,6 +99,9 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   const [id, setId] = useState<string>();
   const [dialog, setDialog] = useState<Dialog>();
   const [version, setVersion] = useState(0);
+  const [tagsVersion, setTagsVersion] = useState(0);
+  const [listVersion, setListVersion] = useState(0);
+  const [offset, setOffset] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -109,14 +121,18 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   else if (filter.location) params.set('location', filter.location);
   if (filter.sourceId) params.set('sourceId', filter.sourceId);
   if (!query) params.set('sort', sort);
+  useEffect(() => setOffset(0), [filter, sort, query]);
+  params.set('fields', 'summary');
+  params.set('limit', String(pageSize + 1));
+  params.set('offset', String(offset));
   const itemsPath = '/items?' + params;
-  const list = useResource<Item[]>(itemsPath, version, !mobile || panel === 'list' ? pendingPoll ? 2200 : 5000 : 0, ended);
-  const detail = useResource<Item>(id ? itemPath(id) : null, version, pendingPoll ? 2200 : 0, ended);
-  const tagList = useResource<string[]>('/tags', version, 0, ended);
-  const sourceList = useResource<Source[]>('/feeds', version, 0, ended);
-  const alias = useResource<EmailAlias>(dialog === 'sources' ? '/email/alias' : null, version, 0, ended);
+  const [list, updateList] = useResource<ItemMetadata[]>(itemsPath, version + listVersion, !mobile || panel === 'list' ? pendingPoll ? 2200 : 5000 : 0, ended);
+  const [detail, updateDetail] = useResource<Item>(id ? itemPath(id) : null, version, pendingPoll ? 2200 : 0, ended);
+  const [tagList] = useResource<string[]>('/tags', version + tagsVersion, 0, ended);
+  const [sourceList] = useResource<Source[]>('/feeds', version, 0, ended);
+  const [alias] = useResource<EmailAlias>(dialog === 'sources' ? '/email/alias' : null, version, 0, ended);
   const sources = data(sourceList) ?? [];
-  const items = data(list);
+  const items = data(list)?.slice(0, pageSize);
   const item = data(detail);
   const section = sections.find(({ id }) => id === filter.location);
   const selectedSource = sources.find((entry) => entry.id === filter.sourceId);
@@ -172,14 +188,14 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
     setError('');
   }
 
-  const run = useCallback(async (action: () => Promise<void>) => {
+  const run = useCallback(async (action: () => Promise<void>, refreshAll = true) => {
     if (busy) return;
     setBusy(true);
     setError('');
     setNotice('');
     try {
       await action();
-      refresh();
+      if (refreshAll) refresh();
     } catch (cause) {
       if (cause instanceof ApiError && cause.status === 401) ended();
       else setError((cause as Error).message);
@@ -188,14 +204,32 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
     }
   }, [busy, ended, refresh]);
 
+  const savePatch = useCallback(async (current: Item, value: Triage) => {
+    const updated = await write<ItemMetadata>(itemPath(current.id) + '?fields=summary', 'PATCH', value);
+    updateDetail((loaded) => ({ ...loaded, ...updated }));
+    const visible = query ? !filter.sourceId || updated.location !== 'archive'
+      : filter.tag ? updated.tags.includes(filter.tag)
+      : filter.sourceId ? updated.location !== 'archive'
+      : filter.location === 'inbox' ? !updated.isRead && ['inbox', 'feed'].includes(updated.location)
+      : updated.location === filter.location;
+    const rows = data(list);
+    if (!rows || (visible && !rows.some((entry) => entry.id === updated.id)) || (!visible && rows.length > pageSize)) {
+      setListVersion((n) => n + 1);
+    } else {
+      updateList((rows) => visible ? rows.map((row) => row.id === updated.id ? updated : row)
+        : rows.filter((row) => row.id !== updated.id));
+    }
+    if (value.tags && JSON.stringify(current.tags) !== JSON.stringify(updated.tags)) setTagsVersion((n) => n + 1);
+  }, [filter, query, list, updateDetail, updateList]);
+
   useEffect(() => {
     if (readOnOpen.current.id !== id) readOnOpen.current = { id, handled: false };
     if (busy || !item || readOnOpen.current.handled) return;
     readOnOpen.current.handled = true;
     if (item.kind === 'rss' && !item.isRead) {
-      void run(async () => { await write(itemPath(item.id), 'PATCH', { isRead: true }); });
+      void run(() => savePatch(item, { isRead: true }), false);
     }
-  }, [busy, id, item, run]);
+  }, [busy, id, item, run, savePatch]);
 
   function markAllRead(scope: MarkAllReadScope) {
     void run(async () => {
@@ -208,7 +242,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   function patch(value: Triage) {
     if (!item) return;
     void run(async () => {
-      await write(itemPath(item.id), 'PATCH', value);
+      await savePatch(item, value);
       if (value.location) {
         const destination = sections.find(({ id }) => id === value.location)?.name;
         setNotice('Moved to ' + destination + '.');
@@ -224,7 +258,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
         setId(next?.id);
         if (!next) showList();
       }
-    });
+    }, false);
   }
 
   useEffect(() => {
@@ -269,11 +303,11 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
         setNotice('Article text saved.');
       } else if (item && dialog === 'tags') {
         const tags = [...new Set(value.split(',').map((tag) => tag.trim()).filter(Boolean))];
-        await write(itemPath(item.id), 'PATCH', { tags });
+        await savePatch(item, { tags });
         setNotice('Tags updated.');
       }
       setDialog(undefined);
-    });
+    }, dialog !== 'tags');
   }
 
   function submitBook(event: FormEvent<HTMLFormElement>) {
@@ -370,6 +404,8 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
           </button>
         </li>)}
       </ul>}
+      {offset > 0 && <button className="quiet-button" onClick={() => setOffset(offset - pageSize)}>Previous page</button>}
+      {data(list)?.length === pageSize + 1 && <button className="quiet-button" onClick={() => setOffset(offset + pageSize)}>Next page</button>}
     </section>
     {item ? <Reader key={item.id} item={item} prefs={prefs} changePreferences={changePreferences} busy={busy} back={showList} patch={patch} tags={() => showDialog('tags')} paste={() => showDialog('paste')} movedFocus={panel === 'reader'} ended={ended} refetch={() => void run(async () => { await write(itemPath(item.id) + '/refetch', 'POST'); setNotice('Browser fetch requested.'); })} /> : <main className="reader placeholder" aria-label="Reader">
       {id && <button className="icon-button mobile-only reader-back" aria-label="Back to list" onClick={showList}><Icon name="left" /></button>}

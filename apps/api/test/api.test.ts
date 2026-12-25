@@ -229,6 +229,16 @@ test('PostgreSQL API and ingestion worker', { timeout: 15_000, skip: connectionS
     assert.deepEqual(await ids(list('location=feed')), [readFeed, rss]);
     assert.deepEqual(await ids(list('location=later')), [later, email]);
     assert.deepEqual(await ids(list('location=archive')), [archived, web]);
+    await db.query("INSERT INTO items (tenant_id, id, url, title, html, markdown) SELECT $1, gen_random_uuid(), $2, 'Page', '<p>Body</p>', 'Body' FROM generate_series(1, 101)", [tenant, url]);
+    assert.equal((await ids(list(''))).length, 100);
+    assert.equal((await ids(list('offset=1'))).length, 25);
+    const summaries = await (await list('fields=summary&location=inbox')).json() as Omit<Item, 'html' | 'markdown'>[];
+    assert.equal(summaries.length, 100);
+    assert.ok(summaries.every((row) => row.title === 'Page' && !('html' in row) && !('markdown' in row)));
+    const path = '/items/' + summaries[0]!.id;
+    const updated = await (await request(app, path + '?fields=summary', { method: 'PATCH', token, body: { isRead: true } })).json();
+    assert.deepEqual(updated, { ...summaries[0], isRead: true });
+    assert.deepEqual(await (await triage(summaries[0]!.id, { isRead: true })).json(), { ...summaries[0], isRead: true, html: '<p>Body</p>', markdown: 'Body' });
     for (const query of ['sort=random', 'sort=', 'limit=0', 'limit=101', 'offset=-1', 'offset=1.5']) {
       assert.equal((await list(query)).status, 400, query);
     }

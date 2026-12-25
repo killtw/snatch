@@ -1,11 +1,11 @@
 import { serve } from '@hono/node-server';
-import { serveStatic } from '@hono/node-server/serve-static';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { ingest } from '@snatch/ingest';
 import { createApp } from './app.js';
 import { seedAdmin } from './auth.js';
 import { migrate } from './db.js';
+import { createHttpApp } from './http.js';
 import { startWorker } from './worker.js';
 
 import { pollOne } from './feeds.js';
@@ -32,13 +32,8 @@ async function main() {
     throw error;
   }
 
-  const app = createApp(db, config);
   const root = fileURLToPath(new URL('../../web/dist/', import.meta.url));
-  app.get('*', serveStatic({ root }));
-  app.get('*', (c, next) => {
-    if (!c.req.header('Accept')?.includes('text/html')) return next();
-    return serveStatic({ root, path: 'index.html' })(c, next);
-  });
+  const app = createHttpApp(createApp(db, config), root);
 
   const server = serve({ fetch: app.fetch, port: 3000 });
   const stopWorker = startWorker(db, ingest, [() => pollOne(db), () => extractOne(db), () => cleanDeletedBook(db), () => workAi(db), () => deliverOne(db)]);

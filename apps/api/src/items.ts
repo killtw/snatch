@@ -41,7 +41,8 @@ export type Item = {
 type ItemSort = z.infer<typeof itemSort>;
 type ItemFilters = { location?: Item['location']; tag?: string; q?: string; sourceId?: string; sort?: ItemSort };
 type ItemPage = { limit: number; offset: number };
-type ItemSummary = Omit<Item, 'html' | 'markdown'> & { excerpt: string };
+type ItemMetadata = Omit<Item, 'html' | 'markdown'>;
+type ItemSummary = ItemMetadata & { excerpt: string };
 export const itemMetadataFields = 'id, kind, source_id AS "sourceId", url, title, published_at AS "publishedAt", ' +
   'location, is_read AS "isRead", tags, progress, status';
 const fields = itemMetadataFields + ', html, markdown';
@@ -60,7 +61,7 @@ const keywordMatch = "search_document @@ plainto_tsquery('simple'::regconfig, $4
 const sourceItems = (parameter: number, includeArchived = false) =>
   'source_id = $' + parameter + (includeArchived ? '' : " AND location <> 'archive'");
 
-async function findItems<T extends Item | ItemSummary>(db: Pool, tenantId: string, filters: ItemFilters, projection: string, page?: ItemPage) {
+async function findItems<T extends ItemMetadata>(db: Pool, tenantId: string, filters: ItemFilters, projection: string, page: ItemPage) {
   const { q, sort } = filters;
   const pattern = q ? '%' + q.replace(/[\\%_]/g, '\\$&') + '%' : null;
   const semantic = q && filters.location !== 'feed' ? await queryEmbedding(db, tenantId, q) : null;
@@ -83,16 +84,14 @@ async function findItems<T extends Item | ItemSummary>(db: Pool, tenantId: strin
       'WHERE tenant_id = $1 AND (lexical OR similarity >= 0.35) ' +
       'ORDER BY ' + (sort ? '' : 'lexical::int + GREATEST(similarity, 0) DESC, ') + ordering;
   }
-  if (page) {
-    sql += ' LIMIT $' + (values.length + 1) + ' OFFSET $' + (values.length + 2);
-    values.push(page.limit, page.offset);
-  }
+  sql += ' LIMIT $' + (values.length + 1) + ' OFFSET $' + (values.length + 2);
+  values.push(page.limit, page.offset);
   const { rows } = await db.query<T>(sql, values);
   return rows;
 }
 
-export function listItems(db: Pool, tenantId: string, filters: ItemFilters, page?: ItemPage): Promise<Item[]> {
-  return findItems<Item>(db, tenantId, filters, fields, page);
+export function listItems(db: Pool, tenantId: string, filters: ItemFilters, page: ItemPage, summary: boolean) {
+  return findItems<ItemMetadata>(db, tenantId, filters, summary ? itemMetadataFields : fields, page);
 }
 
 export function listItemSummaries(db: Pool, tenantId: string, filters: ItemFilters, page: ItemPage): Promise<ItemSummary[]> {
@@ -113,10 +112,10 @@ export async function createItem(db: Pool, tenantId: string, url: string): Promi
   return id;
 }
 
-export async function updateItem(db: Pool, tenantId: string, id: string, patch: z.infer<typeof itemPatch>): Promise<Item | null> {
-  const { rows: [item] } = await db.query<Item>(
+export async function updateItem(db: Pool, tenantId: string, id: string, patch: z.infer<typeof itemPatch>, summary: boolean) {
+  const { rows: [item] } = await db.query<ItemMetadata>(
     'UPDATE items SET location = COALESCE($3, location), is_read = COALESCE($4, is_read), ' +
-    'tags = COALESCE($5, tags), progress = COALESCE($6, progress) WHERE tenant_id = $1 AND id = $2 RETURNING ' + fields,
+    'tags = COALESCE($5, tags), progress = COALESCE($6, progress) WHERE tenant_id = $1 AND id = $2 RETURNING ' + (summary ? itemMetadataFields : fields),
     [tenantId, id, patch.location ?? null, patch.isRead ?? null, patch.tags ?? null, patch.progress ?? null],
   );
   return item ?? null;
