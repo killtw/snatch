@@ -1,5 +1,12 @@
 name: Core reader
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -14,17 +21,36 @@ jobs:
         options: --health-cmd pg_isready --health-interval 3s --health-timeout 3s --health-retries 20
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: npm install -g pnpm@10.32.1
+          cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: sudo apt-get update && sudo apt-get install -y poppler-utils
-      - run: pnpm typecheck && pnpm lint && pnpm test && pnpm build
+      - run: pnpm verify
         env:
           TEST_DATABASE_URL: postgresql://postgres@127.0.0.1/postgres
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: app
+          tags: snatch-app:latest
+          load: true
+          cache-from: type=gha,scope=app-amd64
+          cache-to: type=gha,mode=max,scope=app-amd64
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: browser
+          tags: snatch-browser:latest
+          load: true
+          cache-from: type=gha,scope=browser-amd64
+          cache-to: type=gha,mode=max,scope=browser-amd64
       - name: Run the three-service reading loop
         env:
+          COMPOSE_PROJECT_NAME: snatch
           SINGLE_USER_MODE: 'false'
           ALLOW_SIGNUP: 'true'
           ALLOW_PRIVATE_FETCH: 'true'
@@ -32,7 +58,11 @@ jobs:
         run: |
           export POSTGRES_PASSWORD="$(openssl rand -hex 20)"
           export APP_ENCRYPTION_KEY="$(openssl rand -base64 32)"
-          docker compose build
-          docker compose up -d --wait
+          docker compose up -d --wait --no-build
+          for service in app browser; do
+            container=$(docker compose ps -q "$service")
+            expected=$(docker image inspect -f '{{.Id}}' "snatch-$service:latest")
+            test "$(docker inspect -f '{{.Image}}' "$container")" = "$expected"
+          done
           curl --retry 30 --retry-all-errors --retry-delay 1 -fsS http://localhost:3000/api/auth/me > /dev/null
           docker compose exec -T app node --input-type=module < scripts/smoke.mjs

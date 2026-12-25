@@ -9,6 +9,7 @@ RUN pnpm install --frozen-lockfile
 COPY apps apps
 COPY packages packages
 RUN pnpm build
+RUN pnpm --filter @snatch/api --prod deploy --legacy /prod/api
 
 FROM node:24-bookworm-slim AS browser
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/chromium
@@ -24,8 +25,12 @@ FROM node:24-bookworm-slim AS app
 ENV NODE_ENV=production
 RUN apt-get update && apt-get install -y --no-install-recommends poppler-utils util-linux \
  && rm -rf /var/lib/apt/lists/* && install -d -o node -g node /data
-COPY --from=build /opt/snatch /opt/snatch
 WORKDIR /opt/snatch/apps/api
+COPY --from=build /prod/api/node_modules ./node_modules
+COPY --from=build /opt/snatch/apps/api/package.json ./
+COPY --from=build /opt/snatch/apps/api/dist ./dist
+COPY --from=build /opt/snatch/apps/api/migrations ./migrations
+COPY --from=build /opt/snatch/apps/web/dist /opt/snatch/apps/web/dist
 USER node
 EXPOSE 3000
 CMD ["node", "dist/index.js"]
