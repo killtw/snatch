@@ -80,6 +80,14 @@ test('PostgreSQL API and ingestion worker', { timeout: 15_000, skip: connectionS
   await migrate(db);
   const app = createApp(db, config);
 
+  await t.test('migrations replace the creation-time index with the unread inbox index', async () => {
+    const { rows } = await db.query(
+      `SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'items'
+       AND indexname IN ('items_tenant_created', 'items_inbox_unread')`,
+    );
+    assert.deepEqual(rows, [{ indexname: 'items_inbox_unread' }]);
+  });
+
   await t.test('signup, login, logout and the disabled-signup policy', async () => {
     assert.deepEqual(await (await request(app, '/auth/me')).json(), { user: null, allowSignup: true });
     assert.equal((await request(app, '/items')).status, 401);
@@ -108,6 +116,27 @@ test('PostgreSQL API and ingestion worker', { timeout: 15_000, skip: connectionS
     assert.deepEqual(await (await request(app, '/auth/me', { cookie: newCookie })).json(), { user: null, allowSignup: true });
     const closed = createApp(db, { ...config, allowSignup: false });
     assert.equal((await request(closed, '/auth/signup', { method: 'POST', body: { email, password } })).status, 403);
+  });
+
+  await t.test('login prunes expired sessions and preserves existing valid sessions', async () => {
+    const email = 'session-cleanup@example.com';
+    const cookie = await register(app, email);
+    const expired = await db.query(
+      `INSERT INTO sessions (token_hash, tenant_id, user_id, expires_at)
+       SELECT $1, tenant_id, id, now() - interval '1 day' FROM users WHERE email = $2`,
+      [randomUUID(), email],
+    );
+    assert.equal(expired.rowCount, 1);
+
+    const login = await request(app, '/auth/login', { method: 'POST', body: { email, password } });
+    assert.equal(login.status, 200);
+    const remaining = await db.query(
+      `SELECT 1 FROM sessions JOIN users ON users.id = sessions.user_id
+       WHERE users.email = $1 AND sessions.expires_at <= now()`,
+      [email],
+    );
+    assert.equal(remaining.rowCount, 0);
+    assert.deepEqual(await (await request(app, '/auth/me', { cookie })).json(), { user: { email }, allowSignup: true });
   });
 
   await t.test('operators can provision an account with signup disabled', async () => {
