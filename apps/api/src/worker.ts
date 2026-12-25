@@ -80,7 +80,7 @@ export function startWorker(db: Pool, ingest: Ingest, queues: { interactive: Que
   const interactive = [() => workOne(db, ingest), ...queues.interactive];
   const finished = Promise.all([
     ...interactive.map(job => runQueue(stop.signal, job, 500, 10_000)),
-    ...queues.maintenance.map(job => runQueue(stop.signal, job, 30_000, 30_000)),
+    ...queues.maintenance.map(job => runQueue(stop.signal, job, 1_000, 30_000)),
   ]);
   return async () => {
     stop.abort();
