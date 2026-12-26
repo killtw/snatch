@@ -368,6 +368,50 @@ test('PostgreSQL API and ingestion worker', { timeout: 15_000, skip: connectionS
     }
   });
 
+  await t.test('RSS full content jobs preserve the feed and keep summaries lean', async () => {
+    const cookie = await register(app, 'full@example.com');
+    const id = randomUUID();
+    const path = '/items/' + id + '/full-content';
+    const post = (body?: object) => request(app, path, { method: 'POST', cookie, body });
+    await db.query(
+      "INSERT INTO items (tenant_id, id, url, title, status, html, markdown) " +
+      "SELECT tenant_id, $1, $2, 'Feed title', 'ready', '<p>Feed</p>', 'Feed' FROM users WHERE email = 'full@example.com'",
+      [id, url],
+    );
+    assert.equal((await post()).status, 404);
+    for (const invalid of ['', 'file:///tmp/article', 'invalid']) {
+      await db.query("UPDATE items SET kind = 'rss', url = $2 WHERE id = $1", [id, invalid]);
+      assert.equal((await post()).status, 404);
+    }
+    await db.query('UPDATE items SET url = $2 WHERE id = $1', [id, url]);
+    assert.equal((await post({ browserOnly: 'false' })).status, 400);
+    const feed = await readItem(app, cookie, id);
+    for (const browserOnly of [false, true]) {
+      const response = await post({ browserOnly });
+      assert.equal(response.status, 202);
+      assert.equal((await response.json() as { fullContentStatus: string }).fullContentStatus, 'pending');
+      assert.equal((await post()).status, 202);
+      const content = browserOnly ? 'Rendered' : 'Extracted';
+      const calls: unknown[] = [];
+      assert.ok(await workOne(db, async (...args) => {
+        calls.push(args);
+        return { ...ready, html: '<p>' + content + '</p>', markdown: content };
+      }));
+      assert.deepEqual(calls, [[url, browserOnly]]);
+      const cached = { ...feed, fullContentStatus: 'ready', fullHtml: '<p>' + content + '</p>', fullMarkdown: content };
+      assert.deepEqual(await readItem(app, cookie, id), cached);
+      assert.deepEqual(await (await post()).json(), cached);
+    }
+    const [summary] = await (await request(app, '/items?fields=summary', { cookie })).json() as Item[];
+    assert.ok(summary);
+    assert.ok(!('fullHtml' in summary) && !('fullMarkdown' in summary));
+    await post({ browserOnly: true });
+    await workOne(db, async () => ({ ...ready, status: 'blocked' }));
+    assert.deepEqual(await readItem(app, cookie, id), {
+      ...feed, fullContentStatus: 'blocked', fullHtml: '<p>Rendered</p>', fullMarkdown: 'Rendered',
+    });
+  });
+
   await t.test('worker claims once, records blocked results and honors browser-only refetch', async () => {
     const cookie = await register(app, 'worker@example.com');
     const id = await save(app, cookie);

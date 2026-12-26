@@ -47,6 +47,9 @@ export const itemMetadataFields = 'id, kind, source_id AS "sourceId", url, title
   'location, is_read AS "isRead", tags, progress, status';
 const fields = itemMetadataFields + ', html, markdown';
 
+const detailFields = fields + ', full_html AS "fullHtml", full_markdown AS "fullMarkdown", full_content_status AS "fullContentStatus"';
+type ItemDetail = Item & { fullHtml: string; fullMarkdown: string; fullContentStatus: Item['status'] | null };
+
 const orderBy: Record<ItemSort, string> = {
   newest: 'COALESCE(published_at, created_at) DESC, id DESC',
   oldest: 'COALESCE(published_at, created_at) ASC, id ASC',
@@ -98,9 +101,12 @@ export function listItemSummaries(db: Pool, tenantId: string, filters: ItemFilte
   return findItems<ItemSummary>(db, tenantId, filters, itemMetadataFields + ', left(markdown, 400) AS excerpt', page);
 }
 
-export async function getItem(db: Pool, tenantId: string, id: string): Promise<Item | null> {
-  const { rows: [item] } = await db.query<Item>('SELECT ' + fields + ' FROM items WHERE tenant_id = $1 AND id = $2', [tenantId, id]);
-  return item ?? null;
+export async function getItem(db: Pool, tenantId: string, id: string): Promise<Item | ItemDetail | null> {
+  const { rows: [item] } = await db.query<ItemDetail>('SELECT ' + detailFields + ' FROM items WHERE tenant_id = $1 AND id = $2', [tenantId, id]);
+  if (!item) return null;
+  if (item.kind === 'rss') return item;
+  const { fullHtml: _html, fullMarkdown: _markdown, fullContentStatus: _status, ...original } = item;
+  return original;
 }
 
 export async function createItem(db: Pool, tenantId: string, url: string): Promise<string> {
@@ -138,6 +144,22 @@ export async function listTags(db: Pool, tenantId: string): Promise<string[]> {
 }
 
 // Worker completion takes the same item-then-job lock order as manual writes.
+export async function fetchFullContent(db: Pool, tenantId: string, id: string, browserOnly: boolean) {
+  return transaction(db, async (client) => {
+    const { rows: [item] } = await client.query<ItemDetail>(
+      'SELECT ' + detailFields + " FROM items WHERE tenant_id = $1 AND id = $2 AND kind = 'rss' FOR UPDATE",
+      [tenantId, id],
+    );
+    if (!item || !URL.canParse(item.url)) return null;
+    const url = new URL(item.url);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null;
+    if (item.fullContentStatus === 'pending' || (!browserOnly && item.fullContentStatus === 'ready')) return item;
+    await client.query("UPDATE items SET full_content_status = 'pending' WHERE tenant_id = $1 AND id = $2", [tenantId, id]);
+    await client.query('INSERT INTO ingestion_jobs (tenant_id, item_id, browser_only) VALUES ($1, $2, $3)', [tenantId, id, browserOnly]);
+    return { ...item, fullContentStatus: 'pending' as const };
+  });
+}
+
 export async function refetchItem(db: Pool, tenantId: string, id: string): Promise<Item | null> {
   return transaction(db, async (client) => {
     const { rows: [item] } = await client.query<Item>(

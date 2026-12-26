@@ -172,7 +172,7 @@ export function parseFeed(body: Buffer, base: URL): ParsedFeed {
     if (!identity || seen.has(identity)) continue;
     seen.add(identity);
     entries.push({
-      identity, url: (url ?? base).href, title: title || (url ?? base).href, content, base: contentBase,
+      identity, url: url?.href ?? '', title: title || (url ?? base).href, content, base: contentBase,
       publishedAt: publicationDate(node, isAtom),
     });
   }
