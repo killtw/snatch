@@ -261,7 +261,7 @@ test('opening Settings syncs the provider without saving after a failed initial 
   assert.ok(!writes.some(({ path }) => path === '/api/ai/config'));
 });
 
-test('tag edits and suggestions are locked while saving', async (t) => {
+test('tag edits and suggestions are locked while saving', { timeout: 15000 }, async (t) => {
   const { page } = await fixture(t, undefined, true);
   await page.getByRole('button', { name: /First article/ }).click();
   await button(page, 'Tags').click();
@@ -273,14 +273,20 @@ test('tag edits and suggestions are locked while saving', async (t) => {
   await apply.waitFor();
   await input.fill('edited');
   const save = Promise.withResolvers();
-  await page.route('**/api/items/one', async (route) => {
-    if (route.request().method() === 'PATCH') await save.promise;
+  const intercepted = Promise.withResolvers();
+  await page.route((url) => url.pathname === '/api/items/one', async (route) => {
+    const request = route.request();
+    if (request.method() === 'PATCH' && request.postDataJSON()?.tags) {
+      intercepted.resolve(request);
+      await save.promise;
+    }
     await route.fallback();
   });
-  const request = page.waitForRequest((r) => r.method() === 'PATCH' && r.postDataJSON()?.tags);
-  await button(dialog, 'Save tags').click();
-  await request;
   try {
+    await button(dialog, 'Save tags').click();
+    const request = await intercepted.promise;
+    assert.deepEqual(request.postDataJSON().tags, ['edited']);
+    assert.equal(request.existingResponse(), null);
     for (const control of [input, suggest, apply]) assert.ok(await control.isDisabled());
   } finally { save.resolve(); }
   await dialog.waitFor({ state: 'hidden' });
