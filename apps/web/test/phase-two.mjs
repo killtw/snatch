@@ -539,7 +539,8 @@ test('article code stands out from paper and scrolls within its block in every t
     for route in routing_table:
         if route.region == region:
             print(route.destination, route.gateway, route.interface, route.availability_zone)</code></pre>
-<p>Each <code>route</code> belongs to a <code>region</code>. A <code>/17</code> prefix covers half of a /16 network.</p>` };
+<p>Each <code>route</code> belongs to a <code>region</code>. A <code>/17</code> prefix covers half of a /16 network.</p>
+<h3><code>aws ec2 describe-route-tables --region ap-east-2</code></h3>` };
   const { page } = await fixture(t, { width: 1440, height: 900 }, { extraItems: [article] });
   await page.getByRole('button', { name: /讀懂 AWS/ }).click();
   const reader = page.getByRole('main', { name: 'Reader' });
@@ -556,19 +557,33 @@ test('article code stands out from paper and scrolls within its block in every t
       assert.notEqual(color, transparent, theme);
       assert.notEqual(color, paper, theme);
     }
-    assert.equal(await background(block.locator('code')), transparent, theme);
+    const nested = await block.locator('code').evaluate((el) => {
+      const css = getComputedStyle(el);
+      return [css.backgroundColor, css.padding, css.borderWidth];
+    });
+    assert.deepEqual(nested, [transparent, '0px', '0px'], theme);
     const [padding, border, color, overflow] = await block.evaluate((el) => {
       const css = getComputedStyle(el);
       return [css.paddingTop, css.borderTopWidth, css.borderTopColor, css.overflowX];
     });
     assert.ok(parseFloat(padding) > 0 && parseFloat(border) > 0, theme);
     assert.notEqual(color, transparent, theme);
+    assert.notEqual(color, await background(block), theme);
     assert.equal(overflow, 'auto', theme);
     if (process.env.SNATCH_SCREENSHOTS) {
       await page.screenshot({ path: process.env.SNATCH_SCREENSHOTS + '/code-' + theme.toLowerCase().replace(' ', '-') + '.png' });
     }
   }
   await page.setViewportSize({ width: 390, height: 844 });
+  const gaps = await reader.locator('.article-body h3 code').evaluate((el) => {
+    const range = document.createRange();
+    range.selectNode(el);
+    // The range includes the code boxes followed by their text fragments.
+    const lines = [...range.getClientRects()].slice(0, el.getClientRects().length);
+    return lines.slice(1).map((line, i) => line.top - lines[i].bottom);
+  });
+  assert.ok(gaps.length > 0, 'heading code must wrap');
+  for (const gap of gaps) assert.ok(gap >= 0, `heading code line gap: ${gap}px`);
   if (process.env.SNATCH_SCREENSHOTS) await page.screenshot({ path: process.env.SNATCH_SCREENSHOTS + '/code-mobile.png' });
   assert.ok(await block.evaluate((el) => {
     el.scrollLeft = el.scrollWidth;
