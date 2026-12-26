@@ -59,8 +59,8 @@ export function Reader({ item, busy, back, patch, tags, refetch, fetchFullConten
       <button className="tool" onClick={() => patch({ isRead: !item.isRead })} disabled={busy} title={item.isRead ? 'Mark unread' : 'Mark read'}><Icon name={item.isRead ? 'unread' : 'read'} /><span>{item.isRead ? 'Mark unread' : 'Mark read'}</span></button>
       <button className="tool" onClick={tags} disabled={busy}><Icon name="tag" /><span>Tags</span></button>
       {ai && <div className="ai-tools">
-        <button className="tool ai-toggle" disabled={!!ai.pending} aria-expanded={!!ai.summary && !ai.collapsed} onClick={() => {
-          if (ai.summary) ai.setCollapsed(!ai.collapsed);
+        <button className="tool ai-toggle" disabled={!!ai.pending} aria-expanded={ai.summaryVisible} onClick={() => {
+          if (ai.summary) ai.setCollapsed(ai.summaryVisible);
           else void ai.generate('summary');
         }}>Summarize</button>
         <button className="tool ai-toggle" aria-label="Ask AI" aria-expanded={showAi} aria-controls={showAi ? 'reader-ai' : undefined} onClick={() => setShowAi(!showAi)}>Ask AI</button>

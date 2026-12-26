@@ -170,12 +170,24 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   useEffect(() => {
     if (config) return;
     const controller = new AbortController();
-    void loadAiConfig(controller.signal).then((value) => {
-      if (!controller.signal.aborted) setConfig((current) => current ?? value);
-    }).catch((cause: unknown) => {
-      if (!controller.signal.aborted && cause instanceof ApiError && cause.status === 401) ended();
-    });
-    return () => controller.abort();
+    let timer: number | undefined;
+    async function load(retries = 0) {
+      try {
+        const value = await loadAiConfig(controller.signal);
+        if (!controller.signal.aborted) setConfig((current) => current ?? value);
+      } catch (cause) {
+        if (controller.signal.aborted) return;
+        if (cause instanceof ApiError && cause.status === 401) ended();
+        else if (retries < 3 && (cause instanceof TypeError || (cause instanceof ApiError && cause.status >= 500))) {
+          timer = window.setTimeout(() => void load(retries + 1), 1000 * 2 ** retries);
+        }
+      }
+    }
+    void load();
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
   }, [config, ended]);
   const ai = useArticleAi(config?.baseUrl && config.chatModel && item && !isBook(item.kind) && item.status === 'ready' ? item : undefined, ended);
   const section = sections.find(({ id }) => id === filter.location);
@@ -527,7 +539,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
     {(dialog === 'save' || dialog === 'paste' || dialog === 'tags') && <FormDialog title={shown[dialog]} close={closeDialog} busy={busy} submit={submit} action={dialog === 'save' ? 'Save link' : dialog === 'paste' ? 'Save text' : 'Save tags'}>
       {dialog === 'save' && <label>Article URL<input name="value" type="url" maxLength={8192} placeholder="https://example.org/article" required autoFocus /></label>}
       {dialog === 'paste' && <label>Article text<textarea name="value" rows={8} maxLength={200000} required autoFocus /></label>}
-      {dialog === 'tags' && <TagEditor key={item?.id} tags={item?.tags ?? []} ai={ai} />}
+      {dialog === 'tags' && <TagEditor busy={busy} key={item?.id} tags={item?.tags ?? []} ai={ai} />}
       <ErrorMessage message={error} />
     </FormDialog>}
   </div>;

@@ -62,6 +62,7 @@ export const loadAiConfig = (signal: AbortSignal) => api<AiConfig>(aiPath, { sig
 
 function AiSettings({ initial, busy, run, onConfig }: { onConfig: (config: AiConfig) => void; initial: AiConfig; busy: boolean; run: Run }) {
   const [config, setConfig] = useState(initial);
+  useEffect(() => onConfig(initial), [initial, onConfig]);
   const [saved, setSaved] = useState(false);
   function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
