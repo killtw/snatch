@@ -370,4 +370,20 @@ test('BYOK with PostgreSQL, pgvector and an OpenAI-compatible HTTP provider', {
     assert.equal(calls.at(-1)?.body.model, 'replacement-model');
     assert.equal(calls.at(-1)?.body.input, 'Notes\n\nUnchanged excerpt');
   });
+
+  await t.test('changing embedding model during a refetch embeds only the final full article', async () => {
+    const user = await member();
+    const id = await item('Short excerpt', { tenantId: user.tenantId });
+    const save = (embeddingModel: string) => json(request(configPath, 'PUT', { ...settings, embeddingModel }, user.cookie));
+    await db.query("UPDATE items SET kind = 'rss', full_content_status = 'ready', full_markdown = 'Full story' WHERE id = $1", [id]);
+    await save('old-model');
+    assert.ok(await workAi(db));
+    const before = calls.length;
+    await json(request('/items/' + id + '/full-content', 'POST', { browserOnly: true }, user.cookie), 202);
+    await save('new-model');
+    await workAi(db);
+    assert.ok(await workOne(db, async () => ({ status: 'ready', title: '', html: '', markdown: 'Full story' })));
+    assert.ok(await workAi(db));
+    assert.deepEqual(calls.slice(before).map(({ body }) => [body.model, body.input]), [['new-model', 'Notes\n\nFull story']]);
+  });
 });

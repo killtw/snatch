@@ -305,25 +305,27 @@ for (const [device, width, height] of [['desktop', 1440, 900], ['mobile', 390, 8
     await page.getByText(/清晨的河岸/).waitFor();
     assert.equal(await toggle.getAttribute('aria-pressed'), 'false');
     await capture('feed');
-    let autoAiPending = true;
-    await page.route('**/api/ai/items/rss-article', (route) => route.fulfill({
-      json: current.fullContentStatus === 'ready'
-        ? (autoAiPending ? { summary: null, tags: [], pending: true } : { summary: 'Full story summary', tags: ['river'] })
-        : { summary: 'Feed summary', tags: ['excerpt'] },
-    }));
+    const responses = [
+      { json: { summary: null, tags: [], pending: true } },
+      { status: 503, json: { error: 'Temporarily unavailable' } },
+    ];
+    await page.route('**/api/ai/items/rss-article', (route) => {
+      if (current.fullContentStatus !== 'ready') return route.fulfill({ json: { summary: 'Feed summary', tags: ['excerpt'] } });
+      return route.fulfill(responses.shift() ?? { json: { summary: 'Full story summary', tags: ['river'] } });
+    });
     await button('Article AI').press('Enter');
     await page.getByText('Feed summary').waitFor();
     await page.getByText('excerpt', { exact: true }).waitFor();
     await toggle.press('Enter');
     await page.getByText('Fetching full content...').waitFor();
+    await page.getByText('Feed summary').waitFor();
     current.fullHtml = '<p>天剛亮，我從橋下出發。穿過蘆葦叢，河面映著第一班列車的燈光。</p><h2>Morning light</h2><p>By the time I reached the bend, the mist had lifted. A heron stood perfectly still in the shallows.</p><button aria-label="Unsafe control"></button>';
     current.fullContentStatus = 'ready';
     current.fullMarkdown = 'Morning light';
     await page.getByText('Morning light').waitFor();
     await page.getByRole('region', { name: 'Article AI', busy: false }).waitFor();
     assert.equal(await page.getByText('Full story summary').count(), 0);
-    autoAiPending = false;
-    await page.getByText('Full story summary').waitFor({ timeout: 3000 });
+    await page.getByText('Full story summary').waitFor({ timeout: 6000 });
     await page.getByText('river', { exact: true }).waitFor();
     assert.equal(await page.getByText('Feed summary').count(), 0);
     assert.equal(await page.getByText('excerpt', { exact: true }).count(), 0);
