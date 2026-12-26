@@ -305,9 +305,10 @@ for (const [device, width, height] of [['desktop', 1440, 900], ['mobile', 390, 8
     await page.getByText(/清晨的河岸/).waitFor();
     assert.equal(await toggle.getAttribute('aria-pressed'), 'false');
     await capture('feed');
+    let autoAiPending = true;
     await page.route('**/api/ai/items/rss-article', (route) => route.fulfill({
       json: current.fullContentStatus === 'ready'
-        ? { summary: 'Full story summary', tags: ['river'] }
+        ? (autoAiPending ? { summary: null, tags: [], pending: true } : { summary: 'Full story summary', tags: ['river'] })
         : { summary: 'Feed summary', tags: ['excerpt'] },
     }));
     await button('Article AI').press('Enter');
@@ -319,6 +320,9 @@ for (const [device, width, height] of [['desktop', 1440, 900], ['mobile', 390, 8
     current.fullContentStatus = 'ready';
     current.fullMarkdown = 'Morning light';
     await page.getByText('Morning light').waitFor();
+    await page.getByRole('region', { name: 'Article AI', busy: false }).waitFor();
+    assert.equal(await page.getByText('Full story summary').count(), 0);
+    autoAiPending = false;
     await page.getByText('Full story summary').waitFor({ timeout: 3000 });
     await page.getByText('river', { exact: true }).waitFor();
     assert.equal(await page.getByText('Feed summary').count(), 0);
@@ -341,10 +345,17 @@ for (const [device, width, height] of [['desktop', 1440, 900], ['mobile', 390, 8
     await toggle.click();
     await page.getByText('Morning light').waitFor();
     assert.deepEqual(calls, [{ browserOnly: false }]);
+    await page.route('**/api/ai/items/rss-article', (route) => route.fulfill({
+      json: { summary: current.fullContentStatus === 'blocked' ? 'Fallback summary' : null, tags: [] },
+    }));
+    await button('Article AI').click();
     await retry.click();
     await page.getByText('Fetching full content...').waitFor();
+    await button('Summarize').waitFor();
     current.fullContentStatus = 'blocked';
     await page.getByText(/Showing the last saved copy/).waitFor();
+    await page.getByText('Fallback summary').waitFor({ timeout: 3000 });
+    await button('Article AI').click();
     await page.getByText('Morning light').waitFor();
     await toggle.click();
     await page.getByText(/清晨的河岸/).waitFor();

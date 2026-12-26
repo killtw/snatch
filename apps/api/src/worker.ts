@@ -40,7 +40,7 @@ export async function workOne(db: Pool, ingest: Ingest, leaseMs = defaultLeaseMs
   }
 
   await transaction(db, async (client) => {
-    await client.query('SELECT id FROM items WHERE tenant_id = $1 AND id = $2 FOR UPDATE', claim.slice(0, 2));
+    await client.query('SELECT id FROM items WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE', claim.slice(0, 2));
     const { rowCount } = await client.query(
       'DELETE FROM ingestion_jobs WHERE tenant_id = $1 AND item_id = $2 AND lease_token = $3',
       claim,

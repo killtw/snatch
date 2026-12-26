@@ -32,7 +32,7 @@ type Patch = { location?: Item['location']; isRead?: boolean; addTags?: string[]
 export async function patchItem(db: Pool, tenantId: string, id: string, patch: Patch) {
   return transaction(db, async (client) => {
     const { rows: [previous] } = await client.query<{ tags: string[] }>(
-      'SELECT tags FROM items WHERE tenant_id = $1 AND id = $2 FOR UPDATE', [tenantId, id],
+      'SELECT tags FROM items WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE', [tenantId, id],
     );
     if (!previous) return { status: 'missing' } as const;
 

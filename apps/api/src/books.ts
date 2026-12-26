@@ -250,7 +250,7 @@ export async function extractOne(db: Pool, storage: StorageAdapter = bookStorage
   }
 
   await transaction(db, async (client) => {
-    await client.query('SELECT id FROM items WHERE tenant_id = $1 AND id = $2 FOR UPDATE', claim.slice(0, 2));
+    await client.query('SELECT id FROM items WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE', claim.slice(0, 2));
     await client.query('SELECT item_id FROM ebooks WHERE tenant_id = $1 AND item_id = $2 FOR UPDATE', claim.slice(0, 2));
     const { rowCount } = await client.query('DELETE FROM ebook_jobs WHERE tenant_id = $1 AND item_id = $2 AND lease_token = $3', claim);
     if (!rowCount) return;

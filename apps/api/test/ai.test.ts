@@ -299,6 +299,13 @@ test('BYOK with PostgreSQL, pgvector and an OpenAI-compatible HTTP provider', {
     assert.ok(await workOne(db, async () => ({ status: 'ready', title: '', html: '', markdown: 'Complete story' })));
     assert.deepEqual(await json(request(path)), { summary: null, tags: [] });
     await checkChat('Complete story');
+    const cached = calls.length;
+    await json(request(fetchPath, 'POST', { browserOnly: true }), 202);
+    assert.deepEqual(await json(request(path)), { summary: null, tags: [] });
+    assert.ok(await workOne(db, async () => ({ status: 'ready', title: '', html: '', markdown: 'Complete story' })));
+    await json(request(path + '/summary', 'POST'));
+    await json(request(path + '/tags', 'POST'));
+    assert.equal(calls.length, cached);
     await json(request(fetchPath, 'POST', { browserOnly: true }), 202);
     assert.ok(await workOne(db, async () => ({ status: 'blocked', title: '', html: '', markdown: '' })));
     await checkChat('Feed excerpt');
@@ -314,9 +321,53 @@ test('BYOK with PostgreSQL, pgvector and an OpenAI-compatible HTTP provider', {
 
     await json(request(fetchPath, 'POST', { browserOnly: true }), 202);
     assert.ok(await workOne(db, async () => ({ status: 'ready', title: '', html: '', markdown: 'Revised story' })));
+    assert.deepEqual(await json(request(path)), { summary: null, tags: [], pending: true });
     const start = calls.length;
     for (let i = 0; i < 3; i++) assert.ok(await workAi(db));
     const generated = calls.slice(start).map(({ body }) => body.input ?? JSON.parse(body.messages![1].content).article);
     assert.deepEqual(generated.sort(), ['Notes\n\nRevised story', 'Revised story', 'Revised story']);
+    const saved = await json(request(path));
+    assert.deepEqual(saved, { summary: 'A fixture summary', tags: ['topic', 'reading'] });
+    await json(request(fetchPath, 'POST', { browserOnly: true }), 202);
+    assert.equal(await workAi(db), false);
+    assert.ok(await workOne(db, async () => ({ status: 'ready', title: '', html: '', markdown: 'Revised story' })));
+    assert.equal(await workAi(db), false);
+    assert.deepEqual(await json(request(path)), saved);
+    assert.equal(calls.length, start + 3);
+  });
+
+  await t.test('embedding backfill includes an unchanged article while its fetch waits on settings', async () => {
+    const user = await member();
+    const save = (embeddingModel: string) => json(request(configPath, 'PUT', { ...settings, embeddingModel }, user.cookie));
+    await save('old-model');
+    const id = await item('Unchanged excerpt', { tenantId: user.tenantId });
+    await db.query("UPDATE items SET kind = 'rss' WHERE id = $1", [id]);
+    await json(request('/items/' + id + '/full-content', 'POST', {}, user.cookie), 202);
+    assert.ok(await workAi(db));
+    const blocker = await db.connect();
+    async function waitForWaiter(pid: number) {
+      for (let attempt = 0; attempt < 100; attempt++) {
+        const { rows } = await db.query<{ pid: number }>('SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))', [pid]);
+        if (rows[0]) return rows[0].pid;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.fail('expected a blocked transaction');
+    }
+    try {
+      await blocker.query('BEGIN');
+      const lock = await blocker.query('SELECT pg_backend_pid() AS pid FROM ai_configs WHERE tenant_id = $1 FOR UPDATE', [user.tenantId]);
+      const saving = save('replacement-model');
+      const writer = await waitForWaiter(lock.rows[0].pid);
+      const fetching = workOne(db, async () => ({ status: 'blocked', title: '', html: '', markdown: '' }));
+      await waitForWaiter(writer);
+      await blocker.query('COMMIT');
+      await Promise.all([saving, fetching]);
+    } finally {
+      await blocker.query('ROLLBACK');
+      blocker.release();
+    }
+    assert.ok(await workAi(db));
+    assert.equal(calls.at(-1)?.body.model, 'replacement-model');
+    assert.equal(calls.at(-1)?.body.input, 'Notes\n\nUnchanged excerpt');
   });
 });

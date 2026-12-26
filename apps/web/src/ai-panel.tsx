@@ -3,6 +3,7 @@ import { api, ApiError, type Item } from './api';
 import { ErrorMessage } from './ui';
 
 type Insights = { summary: string | null; tags: string[] };
+type SavedInsights = Insights & { pending?: true };
 type Action = 'summary' | 'tags' | 'ask';
 
 export function AiPanel({ item, busy, applyTags, ended }: { item: Item; busy: boolean; applyTags: (tags: string[]) => void; ended: () => void }) {
@@ -13,22 +14,40 @@ export function AiPanel({ item, busy, applyTags, ended }: { item: Item; busy: bo
   const [pending, setPending] = useState<Action | 'load' | undefined>('load');
   const [error, setError] = useState('');
   const active = useRef<AbortController | null>(null);
+  const manualResults = useRef(new Set<keyof Insights>());
   const auth = useRef(ended);
   auth.current = ended;
 
   useEffect(() => {
     const controller = new AbortController();
-    active.current = controller;
-    void api<Insights>(path, { signal: controller.signal, cache: 'no-store' }).then((data) => {
-      if (!controller.signal.aborted) setInsights(data);
-    }).catch((cause: unknown) => {
-      if (controller.signal.aborted) return;
-      if (cause instanceof ApiError && cause.status === 401) auth.current();
-      else setError('Could not load saved AI results. You can still try an AI action.');
-    }).finally(() => {
-      if (!controller.signal.aborted) { active.current = null; setPending(undefined); }
-    });
-    return () => active.current?.abort();
+    let timer: number | undefined;
+    manualResults.current.clear();
+
+    async function load(initial = false) {
+      try {
+        const { summary, tags, pending: autoPending } = await api<SavedInsights>(path, { signal: controller.signal, cache: 'no-store' });
+        if (controller.signal.aborted) return;
+        const keepSummary = manualResults.current.has('summary');
+        const keepTags = manualResults.current.has('tags');
+        setInsights((current) => ({ summary: keepSummary ? current.summary : summary, tags: keepTags ? current.tags : tags }));
+        if (autoPending) timer = window.setTimeout(() => void load(), 1000);
+      } catch (cause: unknown) {
+        if (controller.signal.aborted) return;
+        if (cause instanceof ApiError && cause.status === 401) auth.current();
+        else if (initial) setError('Could not load saved AI results. You can still try an AI action.');
+      } finally {
+        if (initial && !controller.signal.aborted) setPending(undefined);
+      }
+    }
+
+    setPending('load');
+    void load(true);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+      active.current?.abort();
+      active.current = null;
+    };
   }, [path]);
 
   async function generate(action: Action, prompt?: string) {
@@ -48,10 +67,16 @@ export function AiPanel({ item, busy, applyTags, ended }: { item: Item; busy: bo
         const { summary } = await api<Pick<Insights, 'summary'>>(endpoint, insights.summary
           ? { ...options, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ force: true }) }
           : options);
-        if (!controller.signal.aborted) setInsights((current) => ({ ...current, summary }));
+        if (!controller.signal.aborted) {
+          manualResults.current.add('summary');
+          setInsights((current) => ({ ...current, summary }));
+        }
       } else {
         const { tags } = await api<Pick<Insights, 'tags'>>(endpoint, options);
-        if (!controller.signal.aborted) setInsights((current) => ({ ...current, tags }));
+        if (!controller.signal.aborted) {
+          manualResults.current.add('tags');
+          setInsights((current) => ({ ...current, tags }));
+        }
       }
     } catch (cause: unknown) {
       if (controller.signal.aborted) return;
