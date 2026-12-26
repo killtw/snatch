@@ -23,7 +23,7 @@ export function AiPanel({ item, busy, applyTags, ended }: { item: Item; busy: bo
     let timer: number | undefined;
     manualResults.current.clear();
 
-    async function load(initial = false) {
+    async function load(initial = false, retries = 0) {
       try {
         const { summary, tags, pending: autoPending } = await api<SavedInsights>(path, { signal: controller.signal, cache: 'no-store' });
         if (controller.signal.aborted) return;
@@ -34,7 +34,9 @@ export function AiPanel({ item, busy, applyTags, ended }: { item: Item; busy: bo
       } catch (cause: unknown) {
         if (controller.signal.aborted) return;
         if (cause instanceof ApiError && cause.status === 401) auth.current();
-        else if (initial) setError('Could not load saved AI results. You can still try an AI action.');
+        else if (!initial && retries < 3 && (cause instanceof TypeError || (cause instanceof ApiError && cause.status >= 500))) {
+          timer = window.setTimeout(() => void load(false, retries + 1), 1000 * 2 ** retries);
+        } else setError('Could not load saved AI results. You can still try an AI action.');
       } finally {
         if (initial && !controller.signal.aborted) setPending(undefined);
       }
