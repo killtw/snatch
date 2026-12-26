@@ -6,8 +6,8 @@ import { ErrorMessage, FormDialog, ThemeSelect } from './ui';
 const sections = ['AI provider', 'MCP', 'Webhooks'] as const;
 type Run = (task: () => Promise<void>, failure?: string) => void;
 
-export function SettingsDialog({ close, ended, theme, changeTheme }: {
-  close: () => void; ended: () => void; theme: Preferences['theme']; changeTheme: (theme: Preferences['theme']) => void;
+export function SettingsDialog({ onConfig, close, ended, theme, changeTheme }: {
+  onConfig: (config: AiConfig) => void; close: () => void; ended: () => void; theme: Preferences['theme']; changeTheme: (theme: Preferences['theme']) => void;
 }) {
   const [section, setSection] = useState<typeof sections[number]>('AI provider');
   const [busy, setBusy] = useState(false);
@@ -31,7 +31,7 @@ export function SettingsDialog({ close, ended, theme, changeTheme }: {
       {sections.map((name) => <button key={name} type="button" className={'button' + (section === name ? ' primary' : '')} aria-pressed={section === name} disabled={busy} onClick={() => { setSection(name); setError(''); }}>{name}</button>)}
     </nav>
     <ErrorMessage message={error} />
-    {section === 'AI provider' && <SettingsResource key="provider" load={loadAiConfig} ended={ended}>{(config) => <AiSettings initial={config} busy={busy} run={run} />}</SettingsResource>}
+    {section === 'AI provider' && <SettingsResource key="provider" load={loadAiConfig} ended={ended}>{(config) => <AiSettings onConfig={onConfig} initial={config} busy={busy} run={run} />}</SettingsResource>}
     {section === 'MCP' && <SettingsResource key="mcp" load={loadTokens} ended={ended}>{(tokens) => <McpSettings initial={tokens} busy={busy} run={run} />}</SettingsResource>}
     {section === 'Webhooks' && <SettingsResource key="webhooks" load={loadTargets} ended={ended}>{(targets) => <WebhookSettings initial={targets} busy={busy} run={run} ended={ended} />}</SettingsResource>}
   </FormDialog>;
@@ -56,43 +56,50 @@ function SettingsResource<T>({ load, children, ended }: { load: (signal: AbortSi
   return children(result.data);
 }
 
-type AiConfig = { baseUrl: string | null; chatModel: string | null; embeddingModel: string | null; keyConfigured: boolean; autoSummarize: boolean; autoTag: boolean };
+export type AiConfig = { baseUrl: string | null; chatModel: string | null; embeddingModel: string | null; keyConfigured: boolean; autoSummarize: boolean; autoTag: boolean };
 const aiPath = '/ai/config';
-const loadAiConfig = (signal: AbortSignal) => api<AiConfig>(aiPath, { signal, cache: 'no-store' });
+export const loadAiConfig = (signal: AbortSignal) => api<AiConfig>(aiPath, { signal, cache: 'no-store' });
 
-function AiSettings({ initial, busy, run }: { initial: AiConfig; busy: boolean; run: Run }) {
-  const [configured, setConfigured] = useState(initial.keyConfigured);
+function AiSettings({ initial, busy, run, onConfig }: { onConfig: (config: AiConfig) => void; initial: AiConfig; busy: boolean; run: Run }) {
+  const [config, setConfig] = useState(initial);
   const [saved, setSaved] = useState(false);
   function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const clear = (event.nativeEvent as SubmitEvent).submitter?.getAttribute('name') === 'clear';
+    if (clear && !window.confirm('Clear the AI provider, models, API key and automatic actions?')) return;
     const form = event.currentTarget;
     const fields = new FormData(form);
     const key = form.elements.namedItem('apiKey') as HTMLInputElement;
     const empty = (name: string) => String(fields.get(name) ?? '').trim();
     setSaved(false);
     run(async () => {
-      const config = await write<AiConfig>(aiPath, 'PUT', {
+      const next = await write<AiConfig>(aiPath, 'PUT', clear ? {
+        baseUrl: null, chatModel: null, embeddingModel: null, autoSummarize: false, autoTag: false,
+      } : {
         baseUrl: empty('baseUrl'), chatModel: empty('chatModel'), embeddingModel: empty('embeddingModel') || null,
         ...(key.value.trim() ? { apiKey: key.value.trim() } : {}),
         autoSummarize: fields.has('autoSummarize'), autoTag: fields.has('autoTag'),
       });
       key.value = '';
-      setConfigured(config.keyConfigured);
+      setConfig(next);
+      onConfig(next);
       setSaved(true);
     }, 'Could not save AI settings. Check the provider URL, models, and API key.');
   }
   return <section className="source-section" aria-labelledby="provider-heading">
     <h3 id="provider-heading">OpenAI-compatible provider</h3>
-    <form autoComplete="off" onSubmit={save} onChange={() => setSaved(false)}>
+    <form key={config.baseUrl} autoComplete="off" onSubmit={save} onChange={() => setSaved(false)}>
       <fieldset disabled={busy}>
-        <label>Provider base URL<input name="baseUrl" type="url" defaultValue={initial.baseUrl ?? ''} placeholder="https://api.openai.com/v1" required /></label>
-        <label>Chat model<input name="chatModel" defaultValue={initial.chatModel ?? ''} required /></label>
-        <label>Embedding model (optional)<input name="embeddingModel" defaultValue={initial.embeddingModel ?? ''} /></label>
+        <label>Provider base URL<input name="baseUrl" type="url" defaultValue={config.baseUrl ?? ''} placeholder="https://api.openai.com/v1" required /></label>
+        <label>Chat model<input name="chatModel" defaultValue={config.chatModel ?? ''} required /></label>
+        <label>Embedding model (optional)<input name="embeddingModel" defaultValue={config.embeddingModel ?? ''} /></label>
         <label>API key<input name="apiKey" type="password" autoComplete="new-password" aria-describedby="api-key-help" /></label>
-        <p id="api-key-help">{configured ? 'API key configured. Leave this field blank to keep it.' : 'No API key configured.'}</p>
-        <label className="source-toggle"><input name="autoSummarize" type="checkbox" defaultChecked={initial.autoSummarize} /> Automatically summarize new Inbox items</label>
-        <label className="source-toggle"><input name="autoTag" type="checkbox" defaultChecked={initial.autoTag} /> Automatically tag new Inbox items</label>
-        <div className="actions"><button className="button primary">Save AI settings</button>{saved && <p role="status">AI settings saved.</p>}</div>
+        <p id="api-key-help">{config.keyConfigured ? 'API key configured. Leave this field blank to keep it.' : 'No API key configured.'}</p>
+        <label className="source-toggle"><input name="autoSummarize" type="checkbox" defaultChecked={config.autoSummarize} /> Automatically summarize new Inbox items</label>
+        <label className="source-toggle"><input name="autoTag" type="checkbox" defaultChecked={config.autoTag} /> Automatically tag new Inbox items</label>
+        <div className="actions"><button className="button primary">Save AI settings</button>
+          {config.baseUrl && <button className="button" name="clear" formNoValidate>Clear AI settings</button>}
+          {saved && <p role="status">AI settings saved.</p>}</div>
       </fieldset>
     </form>
   </section>;

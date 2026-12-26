@@ -11,7 +11,7 @@ const newsletter = { ...baseItem, id: 'email', kind: 'email', title: 'Newsletter
 const rssArticle = { ...baseItem, id: 'rss-article', kind: 'rss', title: 'RSS article', sourceId: 'rss', location: 'feed' };
 const rssSource = { id: 'rss', kind: 'rss', address: 'https://example.invalid/feed.xml', title: 'RSS source', autoInbox: false };
 
-async function fixture(t, viewport, { extraItems = [], extraSources = [], beforeMarkAll } = {}) {
+async function fixture(t, viewport, { extraItems = [], extraSources = [], beforeMarkAll, ai = false } = {}) {
   const server = await createServer({ server: { host: '127.0.0.1', port: 0, proxy: {} } });
   await server.listen();
   t.after(() => server.close());
@@ -40,6 +40,7 @@ async function fixture(t, viewport, { extraItems = [], extraSources = [], before
     const req = route.request();
     const { pathname: path, searchParams: query } = new URL(req.url());
     const json = (value) => route.fulfill({ json: value });
+    if (path === '/api/ai/config') return json(ai ? { baseUrl: 'http://localhost:11434/v1', chatModel: 'local', keyConfigured: false } : {});
     if (path === '/api/auth/me') return json({ user: { email: 'reader@example.invalid' } });
     if (path === '/api/tags') return json([]);
     if (path === '/api/items') {
@@ -283,7 +284,7 @@ for (const [device, width, height] of [['desktop', 1440, 900], ['mobile', 390, 8
     const article = { ...rssArticle, title: '沿著河岸散步', url: 'https://journal.example.org/walk', html: '<p>清晨的河岸，只有自行車與鳥鳴。這是本週的散步筆記。</p>' };
     const web = { ...baseItem, id: 'web', kind: 'web', title: 'Field notes', url: 'https://example.org' };
     const second = { ...article, id: 'second', title: '河畔日記', html: '<p>Next feed excerpt</p>', fullContentStatus: 'ready', fullHtml: '<p>Cached story</p>' };
-    const { page, items } = await fixture(t, { width, height }, { extraItems: [web, second, article], extraSources: [rssSource] });
+    const { page, items } = await fixture(t, { width, height }, { ai: true, extraItems: [web, second, article], extraSources: [rssSource] });
     const current = items.find((item) => item.id === article.id);
     const calls = [];
     await page.route('**/api/items/rss-article/full-content', (route) => {
@@ -294,6 +295,14 @@ for (const [device, width, height] of [['desktop', 1440, 900], ['mobile', 390, 8
     const button = (name) => page.getByRole('button', { name, exact: true });
     const toggle = button('Full Content');
     const retry = button('Re-fetch with browser');
+    const responses = [
+      { json: { summary: null, tags: [], pending: true } },
+      { status: 503, json: { error: 'Temporarily unavailable' } },
+    ];
+    await page.route('**/api/ai/items/rss-article', (route) => {
+      if (current.fullContentStatus !== 'ready') return route.fulfill({ json: { summary: 'Feed summary', tags: ['excerpt'] } });
+      return route.fulfill(responses.shift() ?? { json: { summary: 'Full story summary', tags: ['river'] } });
+    });
     await page.getByRole('button', { name: /沿著河岸/ }).click();
     await button('Reading settings').click();
     await page.getByRole('main').getByLabel('Theme').selectOption('Kami Dark');
@@ -305,17 +314,11 @@ for (const [device, width, height] of [['desktop', 1440, 900], ['mobile', 390, 8
     await page.getByText(/清晨的河岸/).waitFor();
     assert.equal(await toggle.getAttribute('aria-pressed'), 'false');
     await capture('feed');
-    const responses = [
-      { json: { summary: null, tags: [], pending: true } },
-      { status: 503, json: { error: 'Temporarily unavailable' } },
-    ];
-    await page.route('**/api/ai/items/rss-article', (route) => {
-      if (current.fullContentStatus !== 'ready') return route.fulfill({ json: { summary: 'Feed summary', tags: ['excerpt'] } });
-      return route.fulfill(responses.shift() ?? { json: { summary: 'Full story summary', tags: ['river'] } });
-    });
-    await button('Article AI').press('Enter');
+
     await page.getByText('Feed summary').waitFor();
+    await button('Tags').press('Enter');
     await page.getByText('excerpt', { exact: true }).waitFor();
+    await page.keyboard.press('Escape');
     await toggle.press('Enter');
     await page.getByText('Fetching full content...').waitFor();
     await page.getByText('Feed summary').waitFor();
@@ -323,12 +326,14 @@ for (const [device, width, height] of [['desktop', 1440, 900], ['mobile', 390, 8
     current.fullContentStatus = 'ready';
     current.fullMarkdown = 'Morning light';
     await page.getByText('Morning light').waitFor();
-    await page.getByRole('region', { name: 'Article AI', busy: false }).waitFor();
+    await page.getByText('Preparing AI results...').waitFor();
     assert.equal(await page.getByText('Full story summary').count(), 0);
     await page.getByText('Full story summary').waitFor({ timeout: 6000 });
+    await button('Tags').click();
     await page.getByText('river', { exact: true }).waitFor();
     assert.equal(await page.getByText('Feed summary').count(), 0);
     assert.equal(await page.getByText('excerpt', { exact: true }).count(), 0);
+    await page.keyboard.press('Escape');
     await capture('full-ai');
     await page.route('**/api/items/rss-article/full-content', (route) => {
       current.fullMarkdown = 'Revised morning light';
@@ -336,9 +341,8 @@ for (const [device, width, height] of [['desktop', 1440, 900], ['mobile', 390, 8
     }, { times: 1 });
     await page.route('**/api/ai/items/rss-article', (route) => route.fulfill({ json: { summary: null, tags: [] } }));
     await retry.click();
-    await button('Summarize').waitFor();
-    assert.equal(await page.getByText('Full story summary').count(), 0);
-    await button('Article AI').click();
+    await page.getByText('Full story summary').waitFor({ state: 'detached' });
+    await page.getByText('Morning light').waitFor();
     assert.equal(await button('Unsafe control').count(), 0);
     assert.equal(await toggle.getAttribute('aria-pressed'), 'true');
     await capture('full');
@@ -350,14 +354,12 @@ for (const [device, width, height] of [['desktop', 1440, 900], ['mobile', 390, 8
     await page.route('**/api/ai/items/rss-article', (route) => route.fulfill({
       json: { summary: current.fullContentStatus === 'blocked' ? 'Fallback summary' : null, tags: [] },
     }));
-    await button('Article AI').click();
     await retry.click();
     await page.getByText('Fetching full content...').waitFor();
     await button('Summarize').waitFor();
     current.fullContentStatus = 'blocked';
     await page.getByText(/Showing the last saved copy/).waitFor();
     await page.getByText('Fallback summary').waitFor({ timeout: 3000 });
-    await button('Article AI').click();
     await page.getByText('Morning light').waitFor();
     await toggle.click();
     await page.getByText(/清晨的河岸/).waitFor();

@@ -6,19 +6,36 @@ type Insights = { summary: string | null; tags: string[] };
 type SavedInsights = Insights & { pending?: true };
 type Action = 'summary' | 'tags' | 'ask';
 
-export function AiPanel({ item, busy, applyTags, ended }: { item: Item; busy: boolean; applyTags: (tags: string[]) => void; ended: () => void }) {
-  const path = '/ai/items/' + encodeURIComponent(item.id);
+export type ArticleAi = ReturnType<typeof useArticleAi>;
+
+export function useArticleAi(item: Item | undefined, ended: () => void) {
+  const path = item ? '/ai/items/' + encodeURIComponent(item.id) : '';
+  const revision = item?.fullContentStatus + ':' + (item?.fullMarkdown || item?.markdown);
+  const [source, setSource] = useState({ path, revision });
+  const [collapsed, setCollapsed] = useState(false);
+  const [automatic, setAutomatic] = useState(false);
   const [insights, setInsights] = useState<Insights>({ summary: null, tags: [] });
   const [exchange, setExchange] = useState<{ question: string; answer: string }>();
   const [question, setQuestion] = useState('');
   const [pending, setPending] = useState<Action | 'load' | undefined>('load');
-  const [error, setError] = useState('');
+  const [failure, setFailure] = useState<Action | 'load'>();
+  if (source.path !== path || source.revision !== revision) {
+    setSource({ path, revision });
+    setInsights({ summary: null, tags: [] });
+    setExchange(undefined);
+    setQuestion('');
+    setPending('load');
+    setFailure(undefined);
+    setCollapsed(false);
+    setAutomatic(false);
+  }
   const active = useRef<AbortController | null>(null);
   const manualResults = useRef(new Set<keyof Insights>());
   const auth = useRef(ended);
   auth.current = ended;
 
   useEffect(() => {
+    if (!path) return;
     const controller = new AbortController();
     let timer: number | undefined;
     manualResults.current.clear();
@@ -30,19 +47,19 @@ export function AiPanel({ item, busy, applyTags, ended }: { item: Item; busy: bo
         const keepSummary = manualResults.current.has('summary');
         const keepTags = manualResults.current.has('tags');
         setInsights((current) => ({ summary: keepSummary ? current.summary : summary, tags: keepTags ? current.tags : tags }));
+        setAutomatic(!!autoPending);
         if (autoPending) timer = window.setTimeout(() => void load(), 1000);
       } catch (cause: unknown) {
         if (controller.signal.aborted) return;
         if (cause instanceof ApiError && cause.status === 401) auth.current();
         else if (!initial && retries < 3 && (cause instanceof TypeError || (cause instanceof ApiError && cause.status >= 500))) {
           timer = window.setTimeout(() => void load(false, retries + 1), 1000 * 2 ** retries);
-        } else setError('Could not load saved AI results. You can still try an AI action.');
+        } else { setAutomatic(false); setFailure('load'); }
       } finally {
         if (initial && !controller.signal.aborted) setPending(undefined);
       }
     }
 
-    setPending('load');
     void load(true);
     return () => {
       window.clearTimeout(timer);
@@ -50,14 +67,14 @@ export function AiPanel({ item, busy, applyTags, ended }: { item: Item; busy: bo
       active.current?.abort();
       active.current = null;
     };
-  }, [path]);
+  }, [path, revision]);
 
   async function generate(action: Action, prompt?: string) {
     if (active.current) return;
     const controller = new AbortController();
     active.current = controller;
     setPending(action);
-    setError('');
+    setFailure(undefined);
     try {
       const endpoint = path + '/' + action;
       const options = { method: 'POST', signal: controller.signal };
@@ -83,31 +100,63 @@ export function AiPanel({ item, busy, applyTags, ended }: { item: Item; busy: bo
     } catch (cause: unknown) {
       if (controller.signal.aborted) return;
       if (cause instanceof ApiError && cause.status === 401) auth.current();
-      else setError('AI request failed. Check your provider in Settings and try again.');
+      else setFailure(action);
     } finally {
       if (!controller.signal.aborted) { active.current = null; setPending(undefined); }
     }
   }
 
+  if (!item) return;
+  return { ...insights, pending, automatic, collapsed, setCollapsed, generate, exchange, question, setQuestion,
+    error: (action: Action) => failure === action ? 'AI request failed. Check your provider in Settings and try again.'
+      : failure === 'load' && action !== 'ask' ? 'Could not load saved AI results. You can still try an AI action.' : '',
+  };
+}
+
+type AiProps = { ai: NonNullable<ArticleAi> };
+
+export function Summary({ ai }: AiProps) {
+  const error = ai.error('summary');
+  const pending = ai.pending === 'summary';
+  if (ai.collapsed || !(ai.summary || pending || ai.automatic || error)) return null;
+  return <section className="ai-summary" aria-label="Summary" aria-live="polite">
+    {ai.summary && <><div className="summary-heading"><h2>Summary</h2>
+      <button className="quiet-button" disabled={!!ai.pending} onClick={() => void ai.generate('summary')}>Regenerate</button>
+    </div><p className="ai-text">{ai.summary}</p></>}
+    {(pending || (!ai.summary && ai.automatic)) && <p role="status">{pending ? 'Summarizing...' : 'Preparing AI results...'}</p>}
+    <ErrorMessage message={error} />
+  </section>;
+}
+
+export function TagEditor({ tags, ai }: { tags: string[]; ai: ArticleAi }) {
+  const [draft, setDraft] = useState(tags.join(', '));
+  const current = draft.split(',').map((tag) => tag.trim()).filter(Boolean);
+  const suggested = ai?.tags.filter((tag) => !tags.includes(tag) && !current.includes(tag)) ?? [];
+  return <>
+    <label>Tags (comma separated)<input name="value" value={draft} onChange={(event) => setDraft(event.target.value)} autoFocus /></label>
+    {ai && <div className="tag-suggestions">
+      <button type="button" className="button" disabled={!!ai.pending} onClick={() => void ai.generate('tags')}>Suggest tags</button>
+      {(ai.pending === 'tags' || ai.pending === 'load' || (ai.automatic && !ai.tags.length)) && <p role="status">Finding tags...</p>}
+      <ErrorMessage message={ai.error('tags')} />
+      {suggested.length > 0 && <>
+        <ul className="chips" aria-label="Suggested tags">{suggested.map((tag) => <li key={tag}>{tag}</li>)}</ul>
+        <button type="button" className="quiet-button" onClick={() => setDraft([...current, ...suggested].join(', '))}>Apply suggested tags</button>
+      </>}
+    </div>}
+  </>;
+}
+
+export function AskPanel({ ai }: AiProps) {
+  const { pending, question, setQuestion, exchange, generate } = ai;
   function ask(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const prompt = question.trim();
-    if (prompt) void generate('ask', prompt);
+    if (question.trim()) void generate('ask', question.trim());
   }
-
-  const suggested = insights.tags.filter((tag) => !item.tags.includes(tag));
-  return <section className="ai-panel" id="reader-ai" aria-label="Article AI" aria-busy={!!pending}>
-    <ErrorMessage message={error} />
-    {pending && <p role="status">{pending === 'load' ? 'Loading saved AI results...' : pending === 'summary' ? 'Summarizing...' : pending === 'tags' ? 'Finding tags...' : 'Preparing an answer...'}</p>}
+  return <section className="ai-panel" id="reader-ai" aria-label="Ask AI" aria-busy={pending === 'ask'}>
+    <ErrorMessage message={ai.error('ask')} />
+    {pending === 'ask' && <p role="status">Preparing an answer...</p>}
     <div className="ai-results" aria-live="polite">
-      {insights.summary && <div><h2>Summary</h2><p className="ai-text">{insights.summary}</p></div>}
-      {insights.tags.length > 0 && <div><h2>Suggested tags</h2>{suggested.length ? <ul className="chips" aria-label="Suggested tags">{suggested.map((tag) => <li key={tag}>{tag}</li>)}</ul> : <p>All suggested tags are on this article.</p>}</div>}
       {exchange && <div><h2>{exchange.question}</h2><p className="ai-text">{exchange.answer}</p></div>}
-    </div>
-    <div className="actions">
-      <button className="button" disabled={!!pending} onClick={() => void generate('summary')}>{insights.summary ? 'Regenerate summary' : 'Summarize'}</button>
-      <button className="button" disabled={!!pending} onClick={() => void generate('tags')}>Suggest tags</button>
-      {suggested.length > 0 && <button className="button" disabled={busy || !!pending} onClick={() => applyTags([...new Set([...item.tags, ...suggested])])}>Apply suggested tags</button>}
     </div>
     <form className="ai-question" onSubmit={ask}>
       <label>Ask about this article<input value={question} maxLength={2000} disabled={pending === 'ask'} required onChange={(event) => setQuestion(event.target.value)} /></label>
