@@ -64,13 +64,15 @@ export function Reader({ item, busy, back, patch, tags, refetch, paste, movedFoc
     {!book && item.status === 'ready' && showAi && <AiPanel item={item} busy={busy} applyTags={(tags) => patch({ tags })} ended={ended} />}
     {book ? <BookReader id={item.id} heading={heading} movedFocus={movedFocus} status={item.status} tags={item.tags} {...prefs} /> : <ReadingContent key={item.id + item.status} item={item} width={prefs.width} size={prefs.size}>
       <div className="article-metadata">
-        {articleUrl && <a className="source-link" href={articleUrl.href} target="_blank" rel="noopener noreferrer">{itemLabel(item)} <Icon name="external" size={14} /></a>}
+        <div className="article-actions">
+          {articleUrl && <a className="source-link" href={articleUrl.href} target="_blank" rel="noopener noreferrer">{itemLabel(item)} <Icon name="external" size="small" /></a>}
+          {item.status === 'ready' && webArticle && <button className="quiet-button" onClick={refetch} disabled={busy}>Re-fetch with browser</button>}
+        </div>
         <h1 ref={heading} tabIndex={-1}>{item.title || itemLabel(item)}</h1>
         {item.tags.length > 0 && <ul className="chips" aria-label="Article tags">{item.tags.map((tag) => <li key={tag}>{tag}</li>)}</ul>}
       </div>
       {item.status === 'pending' && <p className="reader-state" role="status"><span className="spinner" /> Fetching this article...</p>}
       {item.status === 'blocked' && <section className="reader-state"><h2>Article could not be fetched</h2>{webArticle && <><p>Try the browser fetch or paste the article text.</p><div className="actions"><button className="button primary" onClick={refetch} disabled={busy}>Re-fetch with browser</button><button className="button" onClick={paste} disabled={busy}>Paste article text</button></div></>}</section>}
-      {item.status === 'ready' && webArticle && <div className="article-actions"><button className="quiet-button" onClick={refetch} disabled={busy}>Re-fetch with browser</button></div>}
     </ReadingContent>}
   </main>;
 }

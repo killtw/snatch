@@ -6,7 +6,6 @@ import { openEpub } from './epub-content';
 import { ErrorMessage, Icon } from './ui';
 
 type Epub = Awaited<ReturnType<typeof openEpub>>;
-const widths = { Narrow: '37rem', Comfortable: '47rem', Wide: '61rem' } as const;
 const readingInset = 12;
 
 function visibleText(doc: Document, height: number) {
@@ -96,9 +95,9 @@ export default function EpubReader({ book, position, save, theme, width, size }:
         font:${token('--reading-weight')} ${size}px/${token('--reading-leading')} ${token('--serif')};
         font-synthesis:none;letter-spacing:${token('--reading-tracking')}}
 ` +
-      `body{max-width:${widths[width]};margin:0 auto;padding:1.1rem clamp(.9rem, 4vw, 2.5rem) 3rem;overflow-wrap:anywhere}
+      `body{max-width:${token('--' + width.toLowerCase())};margin:0 auto;padding:${token('--space-5')} ${token('--gutter')} ${token('--space-12')};overflow-wrap:anywhere}
 ` +
-      'img{max-width:100%;height:auto}table{max-width:100%}td,th{padding:.2em .4em}pre{white-space:pre-wrap}';
+      `img{max-width:100%;height:auto}table{max-width:100%}td,th{padding:${token('--space-1')} ${token('--space-2')}}pre{white-space:pre-wrap}`;
     loaded.head.append(style);
     return () => style.remove();
   }, [loaded, size, theme, width]);

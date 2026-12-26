@@ -15,7 +15,7 @@ const sections = [
 
 type Filter = { location?: Location; tag?: string; sourceId?: string };
 type MarkAllReadScope = { location: 'feed' } | { sourceId: string };
-type Panel = 'nav' | 'list' | 'reader';
+type Panel = 'list' | 'reader';
 type ItemDialog = 'save' | 'paste' | 'tags';
 type Dialog = ItemDialog | 'sources' | 'book' | 'settings';
 type Result<T> = { data: T } | { error: string };
@@ -32,6 +32,8 @@ function readSort(): ItemSort {
 }
 
 const pageSize = 50;
+const singlePaneQuery = '(width < 840px)';
+const drawerQuery = '(width < 1200px)';
 
 function useResource<T>(path: string | null, version: number, interval: number, onUnauthorized: () => void) {
   const [result, setResult] = useState<{ path: string; value: Result<T> }>();
@@ -107,14 +109,17 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   const [notice, setNotice] = useState('');
   const [shortcuts, setShortcuts] = useState(true);
   const [pendingPoll, setPendingPoll] = useState(false);
-  const [mobile, setMobile] = useState(() => window.matchMedia('(max-width: 760px)').matches);
+  const [singlePane, setSinglePane] = useState(() => window.matchMedia(singlePaneQuery).matches);
+  const [drawerLayout, setDrawerLayout] = useState(() => window.matchMedia(drawerQuery).matches);
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const [file, setFile] = useState<File>();
   const [dragging, setDragging] = useState(false);
   const readOnOpen = useRef({ id: undefined as string | undefined, handled: false });
   const dragDepth = useRef(0);
   const searchRef = useRef<HTMLInputElement>(null);
   const listHeading = useRef<HTMLHeadingElement>(null);
-  const navHeading = useRef<HTMLDivElement>(null);
+  const navToggle = useRef<HTMLButtonElement>(null);
+  const navClose = useRef<HTMLButtonElement>(null);
   const params = new URLSearchParams();
   if (query) params.set('q', query);
   else if (filter.tag) params.set('tag', filter.tag);
@@ -126,7 +131,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   params.set('limit', String(pageSize + 1));
   params.set('offset', String(offset));
   const itemsPath = '/items?' + params;
-  const [list, updateList] = useResource<ItemMetadata[]>(itemsPath, version + listVersion, !mobile || panel === 'list' ? pendingPoll ? 2200 : 5000 : 0, ended);
+  const [list, updateList] = useResource<ItemMetadata[]>(itemsPath, version + listVersion, !singlePane || panel === 'list' ? pendingPoll ? 2200 : 5000 : 0, ended);
   const [detail, updateDetail] = useResource<Item>(id ? itemPath(id) : null, version, pendingPoll ? 2200 : 0, ended);
   const [tagList] = useResource<string[]>('/tags', version + tagsVersion, 0, ended);
   const [sourceList] = useResource<Source[]>('/feeds', version, 0, ended);
@@ -148,11 +153,24 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   }, [composition, search]);
 
   useEffect(() => {
-    const viewport = window.matchMedia('(max-width: 760px)');
-    function change() { setMobile(viewport.matches); }
-    viewport.addEventListener('change', change);
-    return () => viewport.removeEventListener('change', change);
+    const narrow = window.matchMedia(singlePaneQuery);
+    const drawer = window.matchMedia(drawerQuery);
+    function changePane() { setSinglePane(narrow.matches); }
+    function changeDrawer() {
+      setDrawerLayout(drawer.matches);
+      if (!drawer.matches) setDrawerOpen(false);
+    }
+    narrow.addEventListener('change', changePane);
+    drawer.addEventListener('change', changeDrawer);
+    return () => {
+      narrow.removeEventListener('change', changePane);
+      drawer.removeEventListener('change', changeDrawer);
+    };
   }, []);
+
+  useEffect(() => {
+    if (drawerOpen) navClose.current?.focus();
+  }, [drawerOpen]);
 
   useEffect(() => { setPendingPoll(item?.status === 'pending' || !!items?.some((entry) => entry.status === 'pending')); }, [item, items]);
 
@@ -170,8 +188,14 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   }
 
   function showList() {
+    setDrawerOpen(false);
     setPanel('list');
     requestAnimationFrame(() => listHeading.current?.focus());
+  }
+
+  function closeDrawer() {
+    setDrawerOpen(false);
+    requestAnimationFrame(() => navToggle.current?.focus());
   }
 
   function browse(next: Filter) {
@@ -183,6 +207,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   }
 
   function open(next: string) {
+    setDrawerOpen(false);
     setId(next);
     setPanel('reader');
     setError('');
@@ -264,13 +289,20 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
       const target = event.target;
+      if (drawerOpen && !dialog && event.key === 'Escape' && !event.defaultPrevented && !event.isComposing) {
+        event.preventDefault();
+        closeDrawer();
+        return;
+      }
       if (!shortcuts || dialog || event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ||
         (target instanceof HTMLElement && (target.isContentEditable || !!target.closest('input, textarea, select')))) return;
       if (event.key === '/') {
         event.preventDefault();
+        setDrawerOpen(false);
         setPanel('list');
         requestAnimationFrame(() => searchRef.current?.focus());
       }
+      if (drawerOpen) return;
       if (event.key === 'j' || event.key === 'k') {
         const index = items?.findIndex((entry) => entry.id === id) ?? -1;
         const next = items?.[index < 0 ? 0 : index + (event.key === 'j' ? 1 : -1)];
@@ -352,19 +384,26 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   }
 
   function showDialog(next: Dialog) { setError(''); setDialog(next); if (next === 'book') setFile(undefined); }
-  function closeDialog() { setDialog(undefined); setError(''); setFile(undefined); }
+  function closeDialog() {
+    setDialog(undefined);
+    setError('');
+    setFile(undefined);
+    if (drawerOpen) requestAnimationFrame(() => {
+      if (document.activeElement === document.body) navClose.current?.focus();
+    });
+  }
   const shown = { save: 'Save a link', paste: 'Paste article text', tags: 'Edit tags' };
 
-  return <div className={'workspace theme-' + prefs.theme.toLowerCase()} data-panel={panel} onDragEnter={fileDrag} onDragOver={fileDrag} onDragLeave={fileDrag} onDrop={fileDrag}>
-    <aside className="sidebar" aria-label="Library navigation">
-      <div ref={navHeading} tabIndex={-1} className="sidebar-heading"><Brand /><button className="icon-button mobile-only" aria-label="Back to list" onClick={showList}><Icon name="close" /></button></div>
+  return <div className={'workspace theme-' + prefs.theme.toLowerCase() + (drawerOpen ? ' nav-open' : '')} data-panel={panel} onDragEnter={fileDrag} onDragOver={fileDrag} onDragLeave={fileDrag} onDrop={fileDrag}>
+    <aside id="library-navigation" className="sidebar" aria-label="Library navigation" inert={drawerLayout && !drawerOpen}>
+      <div className="sidebar-heading"><Brand /><button ref={navClose} className="icon-button drawer-only" aria-label="Back to list" onClick={closeDrawer}><Icon name="close" /></button></div>
       <div className="save-actions"><button className="button primary save" onClick={() => showDialog('save')}><Icon name="plus" />Save a link</button><button className="button save" onClick={() => showDialog('book')}><Icon name="book" />Add a book</button></div>
       <nav>
         <h2 className="eyebrow">Library</h2>
         {sections.slice(0, 3).map(({ id, name }) => <button key={id} className="nav-item" aria-current={!query && filter.location === id ? 'page' : undefined} onClick={() => browse({ location: id })}><Icon name={id} />{name}</button>)}
         <h2 className="eyebrow">Sources</h2>
         <button className="nav-item" aria-current={!query && filter.location === 'feed' && !filter.sourceId ? 'page' : undefined} onClick={() => browse({ location: 'feed' })}><Icon name="feed" />Feed</button>
-        {sources.map((entry) => <button key={entry.id} className="nav-item source-nav" aria-current={filter.sourceId === entry.id ? 'page' : undefined} onClick={() => browse({ sourceId: entry.id })}><Icon name={entry.kind === 'email' ? 'mail' : 'feed'} size={15} /><span>{entry.title || entry.address}</span></button>)}
+        {sources.map((entry) => <button key={entry.id} className="nav-item source-nav" aria-current={filter.sourceId === entry.id ? 'page' : undefined} onClick={() => browse({ sourceId: entry.id })}><Icon name={entry.kind === 'email' ? 'mail' : 'feed'} size="small" /><span>{entry.title || entry.address}</span></button>)}
         <button className="nav-item manage-sources" onClick={() => showDialog('sources')}>Manage sources</button>
         {sourceList && 'error' in sourceList && <button className="nav-item" onClick={refresh}>Retry loading sources</button>}
         <h2 className="eyebrow">Tags</h2>
@@ -378,45 +417,48 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
         <div className="account"><span title={email}>{email}</span><button className="icon-button" title="Sign out" aria-label="Sign out" disabled={busy} onClick={() => void run(async () => { await write('/auth/logout', 'POST'); ended(); })}><Icon name="logout" /></button></div>
       </div>
     </aside>
-    <section className="item-list" aria-label="Reading list">
-      <div className="list-heading">
-        <div className="list-controls">
-          <button className="icon-button mobile-only" aria-label="Open navigation" onClick={() => { setPanel('nav'); requestAnimationFrame(() => navHeading.current?.focus()); }}><Icon name="menu" /></button>
-          <label className="search"><Icon name="search" /><input ref={searchRef} type="search" value={search} maxLength={400} aria-label={filter.sourceId ? 'Search this source' : 'Search your library'} placeholder={filter.sourceId ? 'Search this source' : 'Search your library'} onChange={(event) => setSearch(event.target.value)} onCompositionStart={() => setComposition(true)} onCompositionEnd={() => setComposition(false)} /><kbd aria-hidden="true">/</kbd></label>
-          <button className="icon-button mobile-only" aria-label="Save a link" onClick={() => showDialog('save')}><Icon name="plus" /></button>
+    {drawerOpen && <div className="nav-scrim" aria-hidden="true" onClick={closeDrawer} />}
+    <div className="workspace-content" inert={drawerOpen}>
+      <section className="item-list" aria-label="Reading list">
+        <div className="list-heading">
+          <div className="list-controls">
+            <button ref={navToggle} className="icon-button drawer-only" aria-label="Open navigation" aria-controls="library-navigation" aria-expanded={drawerOpen} onClick={() => setDrawerOpen(true)}><Icon name="menu" /></button>
+            <label className="search"><Icon name="search" /><input ref={searchRef} type="search" value={search} maxLength={400} aria-label={filter.sourceId ? 'Search this source' : 'Search your library'} placeholder={filter.sourceId ? 'Search this source' : 'Search your library'} onChange={(event) => setSearch(event.target.value)} onCompositionStart={() => setComposition(true)} onCompositionEnd={() => setComposition(false)} /><kbd aria-hidden="true">/</kbd></label>
+            <button className="icon-button mobile-only" aria-label="Save a link" onClick={() => showDialog('save')}><Icon name="plus" /></button>
+          </div>
+          <div className="list-title"><h1 ref={listHeading} tabIndex={-1}>{title}</h1>{items && <span>{items.length} {items.length === 1 ? 'item' : 'items'}</span>}
+            {!query && <label className="list-sort"><span className="sr-only">Sort items</span><select value={sort} onChange={(event) => changeSort(event.target.value as ItemSort)}>
+              {Object.entries(sorts).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+            </select></label>}
+          </div>
+          {markAllScope && <button className="button mark-all-read" disabled={busy || !items?.some((entry) => !entry.isRead)} onClick={() => markAllRead(markAllScope)}>Mark all read</button>}
         </div>
-        <div className="list-title"><h1 ref={listHeading} tabIndex={-1}>{title}</h1>{items && <span>{items.length} {items.length === 1 ? 'item' : 'items'}</span>}
-          {!query && <label className="list-sort"><span className="sr-only">Sort items</span><select value={sort} onChange={(event) => changeSort(event.target.value as ItemSort)}>
-            {Object.entries(sorts).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-          </select></label>}
-        </div>
-        {markAllScope && <button className="button mark-all-read" disabled={busy || !items?.some((entry) => !entry.isRead)} onClick={() => markAllRead(markAllScope)}>Mark all read</button>}
+        {!list && <p className="list-state" role="status">Loading items...</p>}
+        {list && 'error' in list && <div className="list-state"><ErrorMessage message={list.error} /><button className="button" onClick={refresh}>Try again</button></div>}
+        {items?.length === 0 && <div className="list-state empty-list"><Icon name={query ? 'search' : selectedSource ? 'feed' : section?.id || 'tag'} size="large" /><h2>{query ? 'No matching items' : 'No items here'}</h2><p>{query ? 'Try a different search term.' : selectedSource ? 'Items from this source will appear here.' : section?.empty || 'Items with this tag will appear here.'}</p></div>}
+        {!!items?.length && <ul className="rows">
+          {items.map((entry) => <li key={entry.id}>
+            <button className="item-row" aria-current={id === entry.id ? 'true' : undefined} onClick={() => open(entry.id)}>
+              <span className="row-meta"><span>{itemLabel(entry)}</span>{!entry.isRead && <span className="unread-dot"><span className="sr-only">Unread</span></span>}</span>
+              <strong>{entry.title || itemLabel(entry)}</strong>
+              {(entry.tags.length > 0 || (!isBook(entry.kind) && entry.status !== 'ready')) && <span className="row-footer">{!isBook(entry.kind) && entry.status !== 'ready' && <span className="status-label">{entry.status === 'pending' ? 'Fetching' : 'Fetch blocked'}</span>}{entry.tags.map((tag) => <span className="chip" key={tag}>{tag}</span>)}</span>}
+            </button>
+          </li>)}
+        </ul>}
+        {offset > 0 && <button className="quiet-button" onClick={() => setOffset(offset - pageSize)}>Previous page</button>}
+        {data(list)?.length === pageSize + 1 && <button className="quiet-button" onClick={() => setOffset(offset + pageSize)}>Next page</button>}
+      </section>
+      {item ? <Reader key={item.id} item={item} prefs={prefs} changePreferences={changePreferences} busy={busy} back={showList} patch={patch} tags={() => showDialog('tags')} paste={() => showDialog('paste')} movedFocus={panel === 'reader'} ended={ended} refetch={() => void run(async () => { await write(itemPath(item.id) + '/refetch', 'POST'); setNotice('Browser fetch requested.'); })} /> : <main className="reader placeholder" aria-label="Reader">
+        {id && <button className="icon-button mobile-only reader-back" aria-label="Back to list" onClick={showList}><Icon name="left" /></button>}
+        {detail && 'error' in detail ? <div><ErrorMessage message={detail.error} /><button className="button" onClick={refresh}>Try again</button></div> : id ? <p role="status">Opening item...</p> : <div className="reader-empty"><div className="book-ornament"><Icon name="book" size="hero" /></div><h2>Choose something to read</h2><p>Open an item from your list or add something new.</p><div className="actions"><button className="button" onClick={() => showDialog('save')}>Save a link</button><button className="button" onClick={() => showDialog('book')}>Add a book</button></div></div>}
+      </main>}
+      <div className={notice || (error && !dialog) ? 'notice' : 'sr-only'}>
+        <span role="status">{notice}</span>
+        {!dialog && <ErrorMessage message={error} />}
+        {(notice || (error && !dialog)) && <button className="icon-button" aria-label="Dismiss message" onClick={() => { setNotice(''); setError(''); }}><Icon name="close" size="small" /></button>}
       </div>
-      {!list && <p className="list-state" role="status">Loading items...</p>}
-      {list && 'error' in list && <div className="list-state"><ErrorMessage message={list.error} /><button className="button" onClick={refresh}>Try again</button></div>}
-      {items?.length === 0 && <div className="list-state empty-list"><Icon name={query ? 'search' : selectedSource ? 'feed' : section?.id || 'tag'} size={23} /><h2>{query ? 'No matching items' : 'No items here'}</h2><p>{query ? 'Try a different search term.' : selectedSource ? 'Items from this source will appear here.' : section?.empty || 'Items with this tag will appear here.'}</p></div>}
-      {!!items?.length && <ul className="rows">
-        {items.map((entry) => <li key={entry.id}>
-          <button className="item-row" aria-current={id === entry.id ? 'true' : undefined} onClick={() => open(entry.id)}>
-            <span className="row-meta"><span>{itemLabel(entry)}</span>{!entry.isRead && <span className="unread-dot"><span className="sr-only">Unread</span></span>}</span>
-            <strong>{entry.title || itemLabel(entry)}</strong>
-            {(entry.tags.length > 0 || (!isBook(entry.kind) && entry.status !== 'ready')) && <span className="row-footer">{!isBook(entry.kind) && entry.status !== 'ready' && <span className="status-label">{entry.status === 'pending' ? 'Fetching' : 'Fetch blocked'}</span>}{entry.tags.map((tag) => <span className="chip" key={tag}>{tag}</span>)}</span>}
-          </button>
-        </li>)}
-      </ul>}
-      {offset > 0 && <button className="quiet-button" onClick={() => setOffset(offset - pageSize)}>Previous page</button>}
-      {data(list)?.length === pageSize + 1 && <button className="quiet-button" onClick={() => setOffset(offset + pageSize)}>Next page</button>}
-    </section>
-    {item ? <Reader key={item.id} item={item} prefs={prefs} changePreferences={changePreferences} busy={busy} back={showList} patch={patch} tags={() => showDialog('tags')} paste={() => showDialog('paste')} movedFocus={panel === 'reader'} ended={ended} refetch={() => void run(async () => { await write(itemPath(item.id) + '/refetch', 'POST'); setNotice('Browser fetch requested.'); })} /> : <main className="reader placeholder" aria-label="Reader">
-      {id && <button className="icon-button mobile-only reader-back" aria-label="Back to list" onClick={showList}><Icon name="left" /></button>}
-      {detail && 'error' in detail ? <div><ErrorMessage message={detail.error} /><button className="button" onClick={refresh}>Try again</button></div> : id ? <p role="status">Opening item...</p> : <div className="reader-empty"><div className="book-ornament"><Icon name="book" size={32} /></div><h2>Choose something to read</h2><p>Open an item from your list or add something new.</p><div className="actions"><button className="button" onClick={() => showDialog('save')}>Save a link</button><button className="button" onClick={() => showDialog('book')}>Add a book</button></div></div>}
-    </main>}
-    <div className={notice || (error && !dialog) ? 'notice' : 'sr-only'}>
-      <span role="status">{notice}</span>
-      {!dialog && <ErrorMessage message={error} />}
-      {(notice || (error && !dialog)) && <button className="icon-button" aria-label="Dismiss message" onClick={() => { setNotice(''); setError(''); }}><Icon name="close" size={16} /></button>}
     </div>
-    {dragging && <div className="drop-overlay" aria-hidden="true"><div><Icon name="book" size={35} /><strong>Drop a PDF or EPUB here</strong></div></div>}
+    {dragging && <div className="drop-overlay" aria-hidden="true"><div><Icon name="book" size="hero" /><strong>Drop a PDF or EPUB here</strong></div></div>}
     {dialog === 'sources' && <SourceDialog sources={sources} alias={data(alias)} busy={busy} error={error || (alias && 'error' in alias ? alias.error : '') || (sourceList && 'error' in sourceList ? sourceList.error : '')} close={closeDialog} run={(task) => void run(task)} removed={(sourceId) => { if (filter.sourceId === sourceId) browse({ location: 'feed' }); }} />}
     {dialog === 'book' && <FormDialog title="Add a book" close={closeDialog} busy={busy} submit={submitBook} action={file ? 'Upload book' : 'Import book'}>
       <label className="book-upload"><span>Choose a PDF or EPUB, or drop it here</span><input type="file" name="file" accept=".pdf,.epub,application/pdf,application/epub+zip" disabled={busy} onChange={(event) => { setFile(event.target.files?.[0]); setError(''); }} />{file && <strong>{file.name}</strong>}</label>

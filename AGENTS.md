@@ -14,6 +14,9 @@ Root `pnpm typecheck` and `pnpm test` already build ingest first.
 
 ## Code and tests
 
+Before editing `apps/web`, read `DESIGN.md` and `.agents/skills/snatch-design-system/SKILL.md`.
+Use the shared design tokens and inspect desktop and mobile Chromium screenshots after UI changes.
+
 - `packages/ingest` fetches pages and extracts articles. Tests live in `packages/ingest/test`.
 - `apps/api` serves HTTP requests and runs background jobs. See `apps/api/test` and `apps/api/migrations`.
 - `apps/web` contains the reader UI. Run `pnpm --filter @snatch/web test:browser` for

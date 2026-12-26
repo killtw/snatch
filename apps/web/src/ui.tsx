@@ -23,12 +23,12 @@ const paths = {
   settings: 'M3 6h18 M3 12h18 M3 18h18 M8 3v6 M16 9v6 M10 15v6',
 };
 
-export function Icon({ name, size = 18 }: { name: keyof typeof paths; size?: number }) {
-  return <svg aria-hidden="true" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round"><path d={paths[name]} /></svg>;
+export function Icon({ name, size = 'normal' }: { name: keyof typeof paths; size?: 'small' | 'normal' | 'large' | 'hero' }) {
+  return <svg aria-hidden="true" className={'icon-' + size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round"><path d={paths[name]} /></svg>;
 }
 
 export function Brand() {
-  return <div className="brand"><span><Icon name="mark" size={23} /></span>Snatch<span className="brand-dot">.</span></div>;
+  return <div className="brand"><span><Icon name="mark" size="large" /></span>Snatch<span className="brand-dot">.</span></div>;
 }
 
 export function ErrorMessage({ message }: { message: string }) {
