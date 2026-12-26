@@ -6,18 +6,18 @@ Kami pairs warm paper and system serif reading with quiet sans-serif controls. F
 
 Kami is the default. Apply the theme class to the workspace so dialogs inherit it. Use paper for reading and selected rows, panel for lists and toolbars, soft for navigation and AI surrounds. Pair accent fills with on-accent text.
 
-| Token | theme-kami | theme-light | theme-dark | theme-sepia |
-|---|---|---|---|---|
-| --paper | #f5f4ed | #f8f7f2 | #202722 | #f5e8d3 |
-| --panel | #efeee5 | #f0f0e9 | #29332c | #efe1cb |
-| --soft | #e8e6dc | #e4ebe0 | #354137 | #ecdcc3 |
-| --ink | #302d29 | #252e29 | #e8eae1 | #3a2e22 |
-| --muted | #686158 | #58635a | #b1bfb2 | #71553b |
-| --line | #d3cfc2 | #d9dcd3 | #49564b | #d4c3a9 |
-| --accent | #1b365d | #2b4338 | #d3e7b6 | #644427 |
-| --on-accent | #f5f4ed | #f4f6ed | #243121 | #f5e8d3 |
-| --error | #8d362d | #8d362d | #ffb4a7 | #8d362d |
-| --scrim | #302d2966 | #302d2966 | #070907a6 | #302d2966 |
+| Token | theme-kami | theme-kami-dark | theme-light | theme-dark | theme-sepia |
+|---|---|---|---|---|---|
+| --paper | #f5f4ed | #2b2723 | #f8f7f2 | #202722 | #f5e8d3 |
+| --panel | #efeee5 | #221f1c | #f0f0e9 | #29332c | #efe1cb |
+| --soft | #e8e6dc | #191715 | #e4ebe0 | #354137 | #ecdcc3 |
+| --ink | #302d29 | #ede4d5 | #252e29 | #e8eae1 | #3a2e22 |
+| --muted | #686158 | #bdb09e | #58635a | #b1bfb2 | #71553b |
+| --line | #d3cfc2 | #7b7064 | #d9dcd3 | #49564b | #d4c3a9 |
+| --accent | #1b365d | #f4c58e | #2b4338 | #d3e7b6 | #644427 |
+| --on-accent | #f5f4ed | #302014 | #f4f6ed | #243121 | #f5e8d3 |
+| --error | #8d362d | #ffa99a | #8d362d | #ffb4a7 | #8d362d |
+| --scrim | #302d2966 | #100c09ad | #302d2966 | #070907a6 | #302d2966 |
 
 ## Spacing and controls
 

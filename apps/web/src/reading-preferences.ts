@@ -1,4 +1,4 @@
-export const themes = ['Kami', 'Light', 'Dark', 'Sepia'] as const;
+export const themes = ['Kami', 'Kami Dark', 'Light', 'Dark', 'Sepia'] as const;
 export const widths = ['Narrow', 'Comfortable', 'Wide'] as const;
 export type Preferences = { theme: typeof themes[number]; width: typeof widths[number]; size: number };
 const key = 'snatch:reader';
