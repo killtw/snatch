@@ -129,6 +129,11 @@ test('BYOK with PostgreSQL, pgvector and an OpenAI-compatible HTTP provider', {
     assert.equal(stored.rows[0].key_ciphertext.includes(key), false);
     await json(request(configPath, 'PUT', { ...settings, baseUrl: baseUrl.replace('127.0.0.1', 'localhost') }), 409);
     assert.deepEqual(await json(request(configPath)), saved);
+    const cleared = { baseUrl: null, chatModel: null, embeddingModel: null, autoSummarize: false, autoTag: false };
+    const empty = { ...cleared, baseUrl: '', chatModel: '', embeddingModel: '', keyConfigured: false };
+    assert.deepEqual(await json(request(configPath, 'PUT', cleared)), empty);
+    assert.deepEqual(await json(request(configPath)), empty);
+    assert.deepEqual(await json(request(configPath, 'PUT', settings)), { ...saved, keyConfigured: false });
     assert.equal((await json<{ keyConfigured: boolean }>(request(configPath, 'GET', undefined, b.cookie))).keyConfigured, false);
     assert.equal((await json<{ keyConfigured: boolean }>(request(configPath, 'PUT', { ...settings, baseUrl: baseUrl.replace('127.0.0.1', 'localhost'), apiKey: null }))).keyConfigured, false);
     assert.deepEqual(await json(request(configPath, 'PUT', { ...settings, apiKey: key })), saved);

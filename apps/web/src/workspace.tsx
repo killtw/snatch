@@ -3,7 +3,8 @@ import { api, ApiError, isBook, itemLabel, itemPath, webUrl, write, type EmailAl
 import { Reader } from './reader';
 import { readPreferences, savePreferences, type Preferences } from './reading-preferences';
 import { SourceDialog } from './source-dialog';
-import { SettingsDialog } from './settings-dialog';
+import { TagEditor, useArticleAi } from './ai-panel';
+import { SettingsDialog, loadAiConfig, type AiConfig } from './settings-dialog';
 import { Brand, ErrorMessage, FormDialog, Icon } from './ui';
 
 const sections = [
@@ -165,6 +166,18 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   const items = data(list)?.slice(0, pageSize);
   const unreadCount = items?.filter((entry) => !entry.isRead).length ?? 0;
   const item = data(detail);
+  const [config, setConfig] = useState<AiConfig>();
+  useEffect(() => {
+    if (config) return;
+    const controller = new AbortController();
+    void loadAiConfig(controller.signal).then((value) => {
+      if (!controller.signal.aborted) setConfig((current) => current ?? value);
+    }).catch((cause: unknown) => {
+      if (!controller.signal.aborted && cause instanceof ApiError && cause.status === 401) ended();
+    });
+    return () => controller.abort();
+  }, [config, ended]);
+  const ai = useArticleAi(config?.baseUrl && config.chatModel && item && !isBook(item.kind) && item.status === 'ready' ? item : undefined, ended);
   const section = sections.find(({ id }) => id === filter.location);
   const selectedSource = sources.find((entry) => entry.id === filter.sourceId);
   const title = query ? 'Search results' : selectedSource?.title || selectedSource?.address || filter.tag || section?.name || 'Library';
@@ -492,7 +505,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
         {pageOffsets.length > 1 && <button className="quiet-button" onClick={() => setPageOffsets((pages) => pages.slice(0, -1))}>Previous page</button>}
         {data(list)?.length === pageSize + 1 && <button className="quiet-button" onClick={() => setPageOffsets((pages) => [...pages, offset + (inbox ? unreadCount : pageSize)])}>Next page</button>}
       </section>
-      {item ? <Reader key={item.id} item={item} prefs={prefs} changePreferences={changePreferences} busy={busy} back={showList} patch={patch} fetchFullContent={fetchFullContent} tags={() => showDialog('tags')} paste={() => showDialog('paste')} movedFocus={panel === 'reader'} ended={ended} refetch={() => void run(async () => { await write(itemPath(item.id) + '/refetch', 'POST'); setNotice('Browser fetch requested.'); })} /> : <main className="reader placeholder" aria-label="Reader">
+      {item ? <Reader ai={ai} key={item.id} item={item} prefs={prefs} changePreferences={changePreferences} busy={busy} back={showList} patch={patch} fetchFullContent={fetchFullContent} tags={() => showDialog('tags')} paste={() => showDialog('paste')} movedFocus={panel === 'reader'} refetch={() => void run(async () => { await write(itemPath(item.id) + '/refetch', 'POST'); setNotice('Browser fetch requested.'); })} /> : <main className="reader placeholder" aria-label="Reader">
         {id && <button className="icon-button mobile-only reader-back" aria-label="Back to list" onClick={showList}><Icon name="left" /></button>}
         {detail && 'error' in detail ? <div><ErrorMessage message={detail.error} /><button className="button" onClick={refresh}>Try again</button></div> : id ? <p role="status">Opening item...</p> : <div className="reader-empty"><div className="book-ornament"><Icon name="book" size="hero" /></div><h2>Choose something to read</h2><p>Open an item from your list or add something new.</p><div className="actions"><button className="button" onClick={() => showDialog('save')}>Save a link</button><button className="button" onClick={() => showDialog('book')}>Add a book</button></div></div>}
       </main>}
@@ -510,11 +523,11 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
       <label>Or import by URL<input name="url" type="url" maxLength={8192} placeholder="https://example.org/book.epub" disabled={!!file || busy} /></label>
       <ErrorMessage message={error} />
     </FormDialog>}
-    {dialog === 'settings' && <SettingsDialog close={closeDialog} ended={ended} theme={prefs.theme} changeTheme={(theme) => changePreferences({ theme })} />}
+    {dialog === 'settings' && <SettingsDialog onConfig={setConfig} close={closeDialog} ended={ended} theme={prefs.theme} changeTheme={(theme) => changePreferences({ theme })} />}
     {(dialog === 'save' || dialog === 'paste' || dialog === 'tags') && <FormDialog title={shown[dialog]} close={closeDialog} busy={busy} submit={submit} action={dialog === 'save' ? 'Save link' : dialog === 'paste' ? 'Save text' : 'Save tags'}>
       {dialog === 'save' && <label>Article URL<input name="value" type="url" maxLength={8192} placeholder="https://example.org/article" required autoFocus /></label>}
       {dialog === 'paste' && <label>Article text<textarea name="value" rows={8} maxLength={200000} required autoFocus /></label>}
-      {dialog === 'tags' && <label>Tags (comma separated)<input name="value" defaultValue={item?.tags.join(', ')} autoFocus /></label>}
+      {dialog === 'tags' && <TagEditor key={item?.id} tags={item?.tags ?? []} ai={ai} />}
       <ErrorMessage message={error} />
     </FormDialog>}
   </div>;

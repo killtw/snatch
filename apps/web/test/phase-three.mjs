@@ -6,7 +6,7 @@ import { chromium } from 'playwright-core';
 const baseItem = { kind: 'web', url: '', location: 'inbox', isRead: false, progress: 0, status: 'ready', sourceId: null, html: '', markdown: 'Article text.' };
 const timestamp = '2026-12-17T14:00:00.000Z';
 
-async function fixture(t, viewport) {
+async function fixture(t, viewport, configured = false) {
   const server = await createServer({ server: { host: '127.0.0.1', port: 0, proxy: {} } });
   await server.listen();
   t.after(() => server.close());
@@ -15,7 +15,7 @@ async function fixture(t, viewport) {
   const page = await browser.newPage({ viewport });
   page.setDefaultTimeout(6000);
   const items = [{ ...baseItem, id: 'one', title: 'First article', tags: ['existing'] }, { ...baseItem, id: 'two', title: 'Second article', tags: [] }];
-  let config = { baseUrl: null, chatModel: null, embeddingModel: null, autoSummarize: false, autoTag: false, keyConfigured: false };
+  let config = { baseUrl: configured ? 'http://localhost:11434/v1' : null, chatModel: configured ? 'local' : null, embeddingModel: null, autoSummarize: false, autoTag: false, keyConfigured: false };
   let token;
   let target;
   let deliveries = [];
@@ -39,7 +39,7 @@ async function fixture(t, viewport) {
     if (path === '/api/ai/config') {
       if (method === 'PUT') {
         const { apiKey, ...fields } = data;
-        config = { ...fields, keyConfigured: !!apiKey || config.keyConfigured };
+        config = { ...fields, keyConfigured: !!apiKey || (!!fields.baseUrl && config.keyConfigured) };
       }
       return json(config);
     }
@@ -197,19 +197,27 @@ test('webhook targets support subscriptions, filters, secret rotation, deliverie
 });
 
 test('article AI reads saved results, applies tag suggestions and ignores a late answer after switching articles', async (t) => {
-  const { page, writes, delayedAsk, askReleased } = await fixture(t);
+  const { page, writes, delayedAsk, askReleased } = await fixture(t, undefined, true);
   await page.getByRole('button', { name: /First article/ }).click();
-  await button(page, 'Article AI').click();
-  const panel = page.getByRole('region', { name: 'Article AI' });
-  await panel.getByText('Saved summary for the first article.').waitFor();
-  await button(panel, 'Regenerate summary').click();
-  await panel.getByText('Fresh summary.').waitFor();
-  await button(panel, 'Suggest tags').click();
-  await panel.getByText('new-tag', { exact: true }).waitFor();
-  await button(panel, 'Apply suggested tags').click();
-  await panel.getByText('All suggested tags are on this article.').waitFor();
+  const panel = page.getByRole('region', { name: 'Ask AI' });
+  const saved = page.getByText('Saved summary for the first article.');
+  await saved.waitFor();
+  await button(page, 'Summarize').click();
+  await saved.waitFor({ state: 'detached' });
+  await button(page, 'Summarize').click();
+  await button(page, 'Regenerate').click();
+  await page.getByText('Fresh summary.').waitFor();
+  await button(page, 'Tags').click();
+  const dialog = page.getByRole('dialog');
+  await button(dialog, 'Suggest tags').click();
+  await dialog.getByText('new-tag', { exact: true }).waitFor();
+  assert.equal(await dialog.getByRole('listitem').count(), 1);
+  await button(dialog, 'Apply suggested tags').click();
+  await button(dialog, 'Save tags').click();
+  await dialog.waitFor({ state: 'hidden' });
   assert.deepEqual(writes.at(-1).data, { tags: ['existing', 'new-tag'] });
-
+  await button(page, 'Ask AI').click();
+  assert.deepEqual(await panel.getByRole('button').allTextContents(), ['Ask']);
   const question = panel.getByLabel('Ask about this article');
   await question.fill('What happened?');
   await button(panel, 'Ask').click();
@@ -221,12 +229,75 @@ test('article AI reads saved results, applies tag suggestions and ignores a late
   await requested;
   await page.getByRole('button', { name: /Second article/ }).click();
   await panel.waitFor({ state: 'detached' });
-  await button(page, 'Article AI').click();
-  await panel.getByText('Saved summary for the second article.').waitFor();
+  await button(page, 'Ask AI').click();
+  await page.getByText('Saved summary for the second article.').waitFor();
   delayedAsk.resolve();
   await askReleased.promise;
   assert.doesNotMatch(await panel.innerText(), /first article/i);
   assert.equal(await question.inputValue(), '');
-  await button(page, 'Article AI').click();
+  await button(page, 'Ask AI').click();
   await panel.waitFor({ state: 'detached' });
 });
+
+for (const theme of ['Kami', 'Kami Dark']) {
+  test('reader AI follows keyless settings without reloading in ' + theme, async (t) => {
+    const { page } = await fixture(t, { width: 1440, height: 900 });
+    const requests = [];
+    await page.route('**/api/ai/items/**', (route) => {
+      const request = route.request();
+      requests.push(request.url());
+      if (request.method() === 'GET') return route.fulfill({ json: { summary: null, tags: ['reading', 'notes'] } });
+      if (request.url().endsWith('/summary')) return route.fulfill({ json: { summary: 'A short introduction to keeping reading notes.' } });
+      return route.fallback();
+    });
+    const capture = async (name) => {
+      if (process.env.SNATCH_SCREENSHOTS) await page.screenshot({ path: process.env.SNATCH_SCREENSHOTS + '/' + (theme === 'Kami' ? 'light-' : 'dark-') + name + '.png' });
+    };
+    const dialog = page.getByRole('dialog');
+    const click = (name) => button(page, name).click();
+    await page.getByRole('button', { name: /First article/ }).click();
+    await click('Reading settings');
+    await page.getByRole('main').getByLabel('Theme').selectOption(theme);
+    await click('Reading settings');
+    const hidden = async () => {
+      for (const name of ['Summarize', 'Ask AI', 'Article AI']) assert.equal(await button(page, name).count(), 0);
+      assert.equal(await page.getByRole('region', { name: 'Summary' }).count(), 0);
+      await capture('off');
+      await click('Tags');
+      await dialog.getByLabel('Tags (comma separated)').waitFor();
+      assert.equal(await button(dialog, 'Suggest tags').count(), 0);
+      await capture('off-tags');
+      await page.keyboard.press('Escape');
+      assert.equal(requests.length, 0);
+    };
+    await hidden();
+    await click('Settings');
+    await dialog.getByLabel('Provider base URL').fill('http://localhost:11434/v1');
+    await dialog.getByLabel('Chat model').fill('local');
+    await click('Save AI settings');
+    await dialog.getByText('AI settings saved.').waitFor();
+    await click('Close dialog');
+    await button(page.locator('header'), 'Summarize').click();
+    await page.getByText('A short introduction to keeping reading notes.').waitFor();
+    assert.equal(await button(page, 'Article AI').count(), 0);
+    await capture('reader');
+    await click('Tags');
+    await button(dialog, 'Suggest tags').waitFor();
+    await capture('tags');
+    await page.keyboard.press('Escape');
+    await button(page, 'Ask AI').press('Enter');
+    await page.getByLabel('Ask about this article').fill('What happened?');
+    await click('Ask');
+    await page.getByText('An answer for the first article.').waitFor();
+    await capture('ask');
+    await click('Settings');
+    page.once('dialog', (confirmation) => confirmation.accept());
+    await click('Clear AI settings');
+    await dialog.getByText('AI settings saved.').waitFor();
+    await click('Close dialog');
+    requests.length = 0;
+    await page.getByRole('button', { name: /Second article/ }).click();
+    await page.getByRole('heading', { name: 'Second article' }).waitFor();
+    await hidden();
+  });
+}

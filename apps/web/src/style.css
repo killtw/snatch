@@ -227,11 +227,16 @@ input:not([type=checkbox], [type=search]), select, summary, .source-toggle, .che
 .nav-item[aria-current], .item-row[aria-current] { border-color: var(--line); background: var(--paper); box-shadow: inset var(--space-1) 0 var(--accent); color: var(--accent); }
 .nav-item[aria-current] { font-weight: 600; }
 .sidebar .button:not(.primary):hover, .sidebar .icon-button:hover { background: var(--paper); }
-.reader-toolbar .ai-toggle { margin-left: auto; border-color: var(--line); color: var(--accent); font-weight: 600; }
-.ai-toggle + .type-button { margin-left: 0; }
+.ai-tools { display: flex; gap: var(--space-1); margin-left: auto; }
+.ai-toggle { border-color: var(--line); color: var(--accent); font-weight: 600; }
+.ai-tools + .type-button { margin-left: 0; }
 .ai-results > div { padding: var(--space-3) var(--space-4); border-radius: var(--radius); border: var(--stroke) solid var(--line); background: var(--paper); }
 .ai-results h2 { color: var(--accent); }
-.ai-panel .actions { margin: 0; }
+.ai-summary, .tag-suggestions { display: grid; gap: var(--space-2); background: var(--soft); border-radius: var(--radius); padding: var(--space-3) var(--space-4); font: var(--ui)/var(--leading) var(--sans); overflow-wrap: anywhere; }
+.ai-summary { margin-block: var(--space-4); max-height: 36dvh; overflow: auto; }
+.summary-heading { display: flex; align-items: center; justify-content: space-between; }
+.summary-heading h2 { font: var(--reading-weight) var(--story) var(--serif); color: var(--accent); }
+.tag-suggestions { justify-items: start; }
 .ai-question input { padding-block: var(--space-1); }
 .notice, .entry-card { box-shadow: var(--shadow); }
 .notice { z-index: var(--layer-notice); }
@@ -259,7 +264,7 @@ input:not([type=checkbox], [type=search]), select, summary, .source-toggle, .che
   .tool, .icon-button, .button, .quiet-button { min-width: var(--control); }
   .reading-settings select, .list-sort select, .ai-question input { font-size: var(--input); }
   .tool span { position: absolute; clip-path: inset(50%); inline-size: var(--stroke); overflow: hidden; }
-  .reader-toolbar .ai-toggle, .type-button { margin-left: 0; }
+  .ai-tools, .type-button { margin-left: 0; }
   .book-heading, .reading-settings { gap: var(--space-2); padding: var(--space-2); }
   .book-heading img { width: var(--space-8); height: var(--space-10); }
   .book-heading .button { flex: none; padding-inline: var(--space-2); }

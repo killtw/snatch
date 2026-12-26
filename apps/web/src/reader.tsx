@@ -2,7 +2,7 @@ import DOMPurify from 'dompurify';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type UIEvent } from 'react';
 import { isBook, itemLabel, itemPath, webUrl, write, type Item, type Triage } from './api';
 import { BookReader } from './book-reader';
-import { AiPanel } from './ai-panel';
+import { AskPanel, Summary, type ArticleAi } from './ai-panel';
 import { widths, type Preferences } from './reading-preferences';
 import { ErrorMessage, Icon, ThemeSelect } from './ui';
 
@@ -30,11 +30,11 @@ function cleanArticle(html: string) {
   return template.innerHTML;
 }
 
-export function Reader({ item, busy, back, patch, tags, refetch, fetchFullContent, paste, movedFocus, ended, prefs, changePreferences }: {
+export function Reader({ item, busy, back, patch, tags, refetch, fetchFullContent, paste, movedFocus, ai, prefs, changePreferences }: {
   item: Item; busy: boolean; back: () => void; patch: (value: Triage) => void;
   fetchFullContent: (browserOnly: boolean) => void;
   tags: () => void; refetch: () => void; paste: () => void; movedFocus: boolean;
-  ended: () => void;
+  ai: ArticleAi;
   prefs: Preferences; changePreferences: (next: Partial<Preferences>) => void;
 }) {
   const [settings, setSettings] = useState(false);
@@ -58,7 +58,13 @@ export function Reader({ item, busy, back, patch, tags, refetch, fetchFullConten
       {item.location !== 'archive' && <button className="tool" onClick={() => patch({ location: 'archive' })} disabled={busy} title="Archive (E)"><Icon name="archive" /><span>Archive</span></button>}
       <button className="tool" onClick={() => patch({ isRead: !item.isRead })} disabled={busy} title={item.isRead ? 'Mark unread' : 'Mark read'}><Icon name={item.isRead ? 'unread' : 'read'} /><span>{item.isRead ? 'Mark unread' : 'Mark read'}</span></button>
       <button className="tool" onClick={tags} disabled={busy}><Icon name="tag" /><span>Tags</span></button>
-      {!book && item.status === 'ready' && <button className="tool ai-toggle" aria-expanded={showAi} aria-controls={showAi ? 'reader-ai' : undefined} onClick={() => setShowAi(!showAi)}>Article AI</button>}
+      {ai && <div className="ai-tools">
+        <button className="tool ai-toggle" disabled={!!ai.pending} aria-expanded={!!ai.summary && !ai.collapsed} onClick={() => {
+          if (ai.summary) ai.setCollapsed(!ai.collapsed);
+          else void ai.generate('summary');
+        }}>Summarize</button>
+        <button className="tool ai-toggle" aria-label="Ask AI" aria-expanded={showAi} aria-controls={showAi ? 'reader-ai' : undefined} onClick={() => setShowAi(!showAi)}>Ask AI</button>
+      </div>}
       <button className="type-button" aria-label="Reading settings" aria-expanded={settings} aria-controls="reading-settings" onClick={() => setSettings(!settings)}>Aa</button>
     </header>
     {settings && <div className="reading-settings" id="reading-settings">
@@ -68,9 +74,7 @@ export function Reader({ item, busy, back, patch, tags, refetch, fetchFullConten
         <label>Text size <output>{prefs.size}px</output><input type="range" min="15" max="27" value={prefs.size} onChange={(event) => changePreferences({ size: event.target.valueAsNumber })} /></label>
       </>}
     </div>}
-    {!book && item.status === 'ready' && showAi && <AiPanel
-      key={item.fullContentStatus + ':' + (item.fullContentStatus === 'ready' ? item.fullMarkdown : item.markdown)}
-      item={item} busy={busy} applyTags={(tags) => patch({ tags })} ended={ended} />}
+    {ai && showAi && <AskPanel ai={ai} />}
     {book ? <BookReader id={item.id} heading={heading} movedFocus={movedFocus} status={item.status} tags={item.tags} {...prefs} /> : <ReadingContent key={item.id + item.status} item={displayed} width={prefs.width} size={prefs.size}>
       <div className="article-metadata">
         <div className="article-actions">
@@ -85,6 +89,7 @@ export function Reader({ item, busy, back, patch, tags, refetch, fetchFullConten
         <h1 ref={heading} tabIndex={-1}>{item.title || itemLabel(item)}</h1>
         {item.tags.length > 0 && <ul className="chips" aria-label="Article tags">{item.tags.map((tag) => <li key={tag}>{tag}</li>)}</ul>}
       </div>
+      {ai && <Summary ai={ai} />}
       {full === 'pending' && <p className="reader-state" role="status"><span className="spinner" /> Fetching full content...</p>}
       {full === 'blocked' && <p className="reader-state" role="status">Full content could not be fetched. {cached ? 'Showing the last saved copy.' : 'Turn off Full Content to read the feed or try the browser.'}</p>}
       {item.status === 'pending' && <p className="reader-state" role="status"><span className="spinner" /> Fetching this article...</p>}
