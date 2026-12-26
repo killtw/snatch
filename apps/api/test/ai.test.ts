@@ -8,6 +8,7 @@ import { createApp } from '../src/app.js';
 import { createSession, createToken } from '../src/auth.js';
 import { migrate } from '../src/db.js';
 import { listItemSummaries } from '../src/items.js';
+import { workOne } from '../src/worker.js';
 
 const connectionString = process.env.TEST_DATABASE_URL;
 
@@ -239,10 +240,13 @@ test('BYOK with PostgreSQL, pgvector and an OpenAI-compatible HTTP provider', {
       assert.deepEqual(await json(request(path)), { summary: null, tags: [] });
     }
     await invalidate(() => json(request('/items/' + id + '/paste', 'POST', { text: 'Updated article' })));
+    await db.query("UPDATE items SET kind = 'rss' WHERE id = $1", [id]);
+    await json(request('/items/' + id + '/full-content', 'POST'), 202);
+    await invalidate(() => workOne(db, async () => ({ status: 'ready', title: '', html: '', markdown: 'Full article' })));
     await invalidate(() => json(request(configPath, 'PUT', { ...settings, chatModel: 'new-chat-model' })));
     assert.deepEqual(await json(request(path + '/summary', 'POST')), { summary: 'A fixture summary' });
     assert.equal(calls.at(-1)?.body.model, 'new-chat-model');
-    assert.equal(JSON.parse(calls.at(-1)!.body.messages![1].content).article, 'Updated article');
+    assert.equal(JSON.parse(calls.at(-1)!.body.messages![1].content).article, 'Full article');
   });
 
   await t.test('embedding backfill enables ranked results with all filters and lexical fallback', async () => {
@@ -275,5 +279,44 @@ test('BYOK with PostgreSQL, pgvector and an OpenAI-compatible HTTP provider', {
     assert.deepEqual(await ids(), [lexical, both]);
     await json(request(configPath, 'PUT', settings));
     assert.deepEqual(await ids(), [lexical, both]);
+  });
+
+  await t.test('RSS AI follows the available text through fetch, retry and embedding backfill', async () => {
+    const id = await item('Feed excerpt');
+    await db.query("UPDATE items SET kind = 'rss' WHERE id = $1", [id]);
+    const path = itemPath(id);
+    const fetchPath = '/items/' + id + '/full-content';
+    async function checkChat(expected: string) {
+      const before = calls.length;
+      await json(request(path + '/summary', 'POST'));
+      await json(request(path + '/tags', 'POST'));
+      await json(request(path + '/ask', 'POST', { question: 'What happened?' }));
+      assert.deepEqual(calls.slice(before).map(({ body }) => JSON.parse(body.messages![1].content).article),
+        [expected, expected, expected]);
+    }
+    await checkChat('Feed excerpt');
+    await json(request(fetchPath, 'POST'), 202);
+    assert.ok(await workOne(db, async () => ({ status: 'ready', title: '', html: '', markdown: 'Complete story' })));
+    assert.deepEqual(await json(request(path)), { summary: null, tags: [] });
+    await checkChat('Complete story');
+    await json(request(fetchPath, 'POST', { browserOnly: true }), 202);
+    assert.ok(await workOne(db, async () => ({ status: 'blocked', title: '', html: '', markdown: '' })));
+    await checkChat('Feed excerpt');
+
+    const fullOnly = await item('');
+    await db.query("UPDATE items SET kind = 'rss', full_content_status = 'ready', full_markdown = 'Only text' WHERE id = $1", [fullOnly]);
+    await json(request(configPath, 'PUT', { ...settings, embeddingModel: 'test-embedding', autoSummarize: true, autoTag: true }));
+    const before = calls.length;
+    while (await workAi(db)) assert.ok(calls.length - before < 50);
+    const inputs = calls.slice(before).map(({ body }) => body.input);
+    assert.ok(inputs.includes('Notes\n\nOnly text'));
+    assert.ok(inputs.includes('Notes\n\nFeed excerpt'));
+
+    await json(request(fetchPath, 'POST', { browserOnly: true }), 202);
+    assert.ok(await workOne(db, async () => ({ status: 'ready', title: '', html: '', markdown: 'Revised story' })));
+    const start = calls.length;
+    for (let i = 0; i < 3; i++) assert.ok(await workAi(db));
+    const generated = calls.slice(start).map(({ body }) => body.input ?? JSON.parse(body.messages![1].content).article);
+    assert.deepEqual(generated.sort(), ['Notes\n\nRevised story', 'Revised story', 'Revised story']);
   });
 });
