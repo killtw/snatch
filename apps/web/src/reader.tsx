@@ -30,8 +30,9 @@ function cleanArticle(html: string) {
   return template.innerHTML;
 }
 
-export function Reader({ item, busy, back, patch, tags, refetch, paste, movedFocus, ended, prefs, changePreferences }: {
+export function Reader({ item, busy, back, patch, tags, refetch, fetchFullContent, paste, movedFocus, ended, prefs, changePreferences }: {
   item: Item; busy: boolean; back: () => void; patch: (value: Triage) => void;
+  fetchFullContent: (browserOnly: boolean) => void;
   tags: () => void; refetch: () => void; paste: () => void; movedFocus: boolean;
   ended: () => void;
   prefs: Preferences; changePreferences: (next: Partial<Preferences>) => void;
@@ -39,6 +40,12 @@ export function Reader({ item, busy, back, patch, tags, refetch, paste, movedFoc
   const [settings, setSettings] = useState(false);
   const [showAi, setShowAi] = useState(false);
   const articleUrl = webUrl(item.url);
+  const [selection, setSelection] = useState<boolean>();
+  const showFull = selection ?? (item.fullContentStatus === 'ready' || item.fullContentStatus === 'pending');
+  const canFetch = item.kind === 'rss' && articleUrl && !articleUrl.username && !articleUrl.password;
+  const full = canFetch && showFull ? item.fullContentStatus : null;
+  const cached = full === 'blocked' && !!(item.fullHtml || item.fullMarkdown);
+  const displayed: Item = full ? { ...item, status: cached ? 'ready' : full, html: item.fullHtml ?? '', markdown: item.fullMarkdown ?? '' } : item;
   const book = isBook(item.kind);
   const webArticle = !book && item.kind !== 'email' && item.kind !== 'rss';
   const heading = useRef<HTMLHeadingElement>(null);
@@ -62,15 +69,22 @@ export function Reader({ item, busy, back, patch, tags, refetch, paste, movedFoc
       </>}
     </div>}
     {!book && item.status === 'ready' && showAi && <AiPanel item={item} busy={busy} applyTags={(tags) => patch({ tags })} ended={ended} />}
-    {book ? <BookReader id={item.id} heading={heading} movedFocus={movedFocus} status={item.status} tags={item.tags} {...prefs} /> : <ReadingContent key={item.id + item.status} item={item} width={prefs.width} size={prefs.size}>
+    {book ? <BookReader id={item.id} heading={heading} movedFocus={movedFocus} status={item.status} tags={item.tags} {...prefs} /> : <ReadingContent key={item.id + item.status} item={displayed} width={prefs.width} size={prefs.size}>
       <div className="article-metadata">
         <div className="article-actions">
           {articleUrl && <a className="source-link" href={articleUrl.href} target="_blank" rel="noopener noreferrer">{itemLabel(item)} <Icon name="external" size="small" /></a>}
+          {canFetch && <button className={full ? 'button primary' : 'button'} aria-pressed={!!full} disabled={busy && !item.fullContentStatus} onClick={() => {
+            if (!item.fullContentStatus) fetchFullContent(false);
+            setSelection(!full);
+          }}>Full Content</button>}
+          {(full === 'ready' || full === 'blocked') && <button className="quiet-button" onClick={() => fetchFullContent(true)} disabled={busy}>Re-fetch with browser</button>}
           {item.status === 'ready' && webArticle && <button className="quiet-button" onClick={refetch} disabled={busy}>Re-fetch with browser</button>}
         </div>
         <h1 ref={heading} tabIndex={-1}>{item.title || itemLabel(item)}</h1>
         {item.tags.length > 0 && <ul className="chips" aria-label="Article tags">{item.tags.map((tag) => <li key={tag}>{tag}</li>)}</ul>}
       </div>
+      {full === 'pending' && <p className="reader-state" role="status"><span className="spinner" /> Fetching full content...</p>}
+      {full === 'blocked' && <p className="reader-state" role="status">Full content could not be fetched. {cached ? 'Showing the last saved copy.' : 'Turn off Full Content to read the feed or try the browser.'}</p>}
       {item.status === 'pending' && <p className="reader-state" role="status"><span className="spinner" /> Fetching this article...</p>}
       {item.status === 'blocked' && <section className="reader-state"><h2>Article could not be fetched</h2>{webArticle && <><p>Try the browser fetch or paste the article text.</p><div className="actions"><button className="button primary" onClick={refetch} disabled={busy}>Re-fetch with browser</button><button className="button" onClick={paste} disabled={busy}>Paste article text</button></div></>}</section>}
     </ReadingContent>}

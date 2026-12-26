@@ -36,7 +36,8 @@ export function SourceDialog({ sources, alias, busy, error, close, run, removed 
     const form = new FormData(event.currentTarget);
     const title = String(form.get('title') ?? '').trim();
     const autoInbox = form.has('autoInbox');
-    run(() => write(feedPath(feed.id), 'PATCH', { autoInbox, title: title || undefined }));
+    const fetchFullContent = feed.kind === 'rss' ? form.has('fetchFullContent') : undefined;
+    run(() => write(feedPath(feed.id), 'PATCH', { autoInbox, fetchFullContent, title: title || undefined }));
   }
 
   return <FormDialog title="Manage sources" busy={busy} close={close} className="sources-dialog">
@@ -74,6 +75,7 @@ export function SourceDialog({ sources, alias, busy, error, close, run, removed 
         <label>Source title<input name="title" defaultValue={feed.title} maxLength={200} required /></label>
         <p className="source-address">{feed.address}</p>
         <label className="source-toggle"><input type="checkbox" name="autoInbox" defaultChecked={feed.autoInbox} /> Send new items to Inbox</label>
+        {feed.kind === 'rss' && <label className="source-toggle"><input type="checkbox" name="fetchFullContent" defaultChecked={feed.fetchFullContent} /> Full content</label>}
         <div className="actions"><button className="button" disabled={busy}>Save settings</button>{feed.kind === 'rss' && <button type="button" className="quiet-button" disabled={busy} onClick={() => setConfirm({ kind: 'rss', source: feed })}>Unsubscribe</button>}</div>
       </form>)}
     </section>}
