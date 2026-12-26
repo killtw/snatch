@@ -19,7 +19,7 @@ const claimWhere = targetWhere + ' AND lease_token = $4';
 const targetParams = ({ tenantId, itemId, kind, token }: Target) => [tenantId, itemId, kind, token];
 const readArticle = async (db: Reader, tenantId: string, itemId: string, lock = false) => {
   const { rows: [item] } = await db.query<Article>(
-    'SELECT status, location, left(title, 1000) AS title, left(markdown, 16000) AS markdown ' +
+    'SELECT status, location, left(title, 1000) AS title, left(ai_markdown(items), 16000) AS markdown ' +
     'FROM items WHERE tenant_id = $1 AND id = $2' + (lock ? ' FOR NO KEY UPDATE' : ''), [tenantId, itemId],
   );
   return item;
