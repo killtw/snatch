@@ -115,6 +115,10 @@ kbd { border: var(--stroke) solid var(--line); border-radius: var(--radius-sm); 
 .article-body img { height: auto; }
 .article-body figure { margin: var(--space-4) 0; }
 .article-body :is(pre, table) { display: block; overflow: auto; }
+.article-body :is(pre, code) { background: var(--soft); font-family: var(--mono); font-size: var(--code-size); letter-spacing: normal; }
+.article-body pre { margin: var(--space-5) 0; padding: var(--space-4); border: var(--stroke) solid var(--line); border-radius: var(--radius); line-height: var(--leading); }
+.article-body code { padding: calc(var(--space-1) / 2) var(--space-1); border-radius: var(--radius-sm); }
+.article-body pre code { background: transparent; border: 0; padding: 0; font-size: inherit; }
 .article-body blockquote { margin: var(--space-6) 0; padding-inline-start: var(--space-4); border-inline-start: var(--stroke) solid var(--line); }
 .article-body.plain { white-space: pre-wrap; }
 .reader-state { padding: var(--space-5) 0; color: var(--muted); }

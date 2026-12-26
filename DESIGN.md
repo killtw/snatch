@@ -42,6 +42,7 @@ Kami is the default. Apply the theme class to the workspace so dialogs inherit i
 | Role | Tokens (rem sizes shown at a 16px base) |
 |---|---|
 | --sans | Avenir Next, Segoe UI, system-ui, sans-serif. --caption 12px, --small 13px, --ui 14px (16px compact), --input 16px. |
+| --mono | ui-monospace, SFMono-Regular, Menlo, Consolas, monospace. Article code uses --code-size .875em and --soft. |
 | --serif | Source Han Serif TC, Noto Serif CJK TC, Songti TC, PMingLiU, Charter, Georgia, serif. --story 18px, --row 20px, --section 24px, --heading 32px, --title by viewport. |
 | Rhythm | --leading 1.5 UI, --tight 1.2 headings and controls. --caps .12em, --display -.025em, --underline .2em offset. |
 | Reading | 19px default, adjustable 15-27px. --reading-leading 1.55, --reading-weight 500, --reading-tracking .02em. Preserve user settings in articles and EPUB. |
