@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type DragEvent, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type FormEvent } from 'react';
 import { api, ApiError, isBook, itemLabel, itemPath, webUrl, write, type EmailAlias, type Item, type ItemMetadata, type Location, type Source, type Triage } from './api';
 import { Reader } from './reader';
 import { readPreferences, savePreferences, type Preferences } from './reading-preferences';
@@ -35,8 +35,17 @@ const pageSize = 50;
 const singlePaneQuery = '(width < 840px)';
 const drawerQuery = '(width < 1200px)';
 
-function useResource<T>(path: string | null, version: number, interval: number, onUnauthorized: () => void) {
-  const [result, setResult] = useState<{ path: string; value: Result<T> }>();
+function mergeInboxRows(previous: ItemMetadata[], incoming: ItemMetadata[]) {
+  const rows = [...incoming];
+  previous.forEach((row, index) => {
+    if (row.isRead && !incoming.some(({ id }) => id === row.id)) rows.splice(index, 0, row);
+  });
+  return rows.slice(0, pageSize + 1);
+}
+
+function useResource<T>(path: string | null, version: number, interval: number, onUnauthorized: () => void,
+  scope?: object, merge?: (previous: T, incoming: T) => T) {
+  const [result, setResult] = useState<{ path: string; scope?: object; value: Result<T> }>();
   const modifiedPath = useRef<string | null>(null);
   const auth = useRef(onUnauthorized);
   auth.current = onUnauthorized;
@@ -55,12 +64,17 @@ function useResource<T>(path: string | null, version: number, interval: number, 
       modifiedPath.current = null;
       try {
         const data = await api<T>(path!, { signal: controller.signal });
-        if (!controller.signal.aborted && modifiedPath.current !== path) setResult({ path: path!, value: { data } });
+        if (!controller.signal.aborted && modifiedPath.current !== path) {
+          setResult((previous) => ({ path: path!, scope, value: {
+            data: merge && previous?.path === path && previous.scope === scope && 'data' in previous.value
+              ? merge(previous.value.data, data) : data,
+          } }));
+        }
       } catch (cause) {
         if (controller.signal.aborted) return;
         if (cause instanceof ApiError && cause.status === 401) auth.current();
-        else setResult((previous) => previous?.path === path && 'data' in previous.value && interval
-          ? previous : { path: path!, value: { error: (cause as Error).message } });
+        else setResult((previous) => previous?.path === path && previous.scope === scope && 'data' in previous.value && (interval || merge)
+          ? previous : { path: path!, scope, value: { error: (cause as Error).message } });
       } finally {
         loading = false;
         schedule();
@@ -77,13 +91,13 @@ function useResource<T>(path: string | null, version: number, interval: number, 
       window.clearTimeout(timer);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [path, version, interval]);
+  }, [path, version, interval, scope, merge]);
   const update = useCallback((change: (value: T) => T) => {
     modifiedPath.current = path;
-    setResult((current) => current?.path === path && 'data' in current.value
-      ? { path, value: { data: change(current.value.data) } } : current);
-  }, [path]);
-  return [result?.path === path ? result?.value : undefined, update] as const;
+    setResult((current) => current?.path === path && current.scope === scope && 'data' in current.value
+      ? { path, scope, value: { data: change(current.value.data) } } : current);
+  }, [path, scope]);
+  return [result?.path === path && result.scope === scope ? result.value : undefined, update] as const;
 }
 
 function data<T>(result: Result<T> | undefined) {
@@ -103,7 +117,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   const [version, setVersion] = useState(0);
   const [tagsVersion, setTagsVersion] = useState(0);
   const [listVersion, setListVersion] = useState(0);
-  const [offset, setOffset] = useState(0);
+  const [pageOffsets, setPageOffsets] = useState<number[]>([0]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -120,24 +134,29 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   const listHeading = useRef<HTMLHeadingElement>(null);
   const navToggle = useRef<HTMLButtonElement>(null);
   const navClose = useRef<HTMLButtonElement>(null);
+  const offset = pageOffsets[pageOffsets.length - 1];
+  const inbox = !query && !filter.tag && !filter.sourceId && filter.location === 'inbox';
+  const listScope = useMemo(() => ({}), [filter, sort, query, version, pageOffsets]);
   const params = new URLSearchParams();
   if (query) params.set('q', query);
   else if (filter.tag) params.set('tag', filter.tag);
   else if (filter.location) params.set('location', filter.location);
   if (filter.sourceId) params.set('sourceId', filter.sourceId);
   if (!query) params.set('sort', sort);
-  useEffect(() => setOffset(0), [filter, sort, query]);
+  useEffect(() => setPageOffsets((pages) => pages.length > 1 ? [0] : pages), [filter, sort, query]);
   params.set('fields', 'summary');
   params.set('limit', String(pageSize + 1));
   params.set('offset', String(offset));
   const itemsPath = '/items?' + params;
-  const [list, updateList] = useResource<ItemMetadata[]>(itemsPath, version + listVersion, !singlePane || panel === 'list' ? pendingPoll ? 2200 : 5000 : 0, ended);
+  const [list, updateList] = useResource<ItemMetadata[]>(itemsPath, version + listVersion,
+    !singlePane || panel === 'list' ? pendingPoll ? 2200 : 5000 : 0, ended, inbox ? listScope : undefined, inbox ? mergeInboxRows : undefined);
   const [detail, updateDetail] = useResource<Item>(id ? itemPath(id) : null, version, pendingPoll ? 2200 : 0, ended);
   const [tagList] = useResource<string[]>('/tags', version + tagsVersion, 0, ended);
   const [sourceList] = useResource<Source[]>('/feeds', version, 0, ended);
   const [alias] = useResource<EmailAlias>(dialog === 'sources' ? '/email/alias' : null, version, 0, ended);
   const sources = data(sourceList) ?? [];
   const items = data(list)?.slice(0, pageSize);
+  const unreadCount = items?.filter((entry) => !entry.isRead).length ?? 0;
   const item = data(detail);
   const section = sections.find(({ id }) => id === filter.location);
   const selectedSource = sources.find((entry) => entry.id === filter.sourceId);
@@ -229,7 +248,10 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
     }
   }, [busy, ended, refresh]);
 
-  const savePatch = useCallback(async (current: Item, value: Triage) => {
+  const savePatch = useCallback(async (current: Item, value: Triage, autoRead = false) => {
+    const rows = data(list);
+    const retain = inbox && (autoRead || (current.isRead && value.tags !== undefined));
+    const retainedIndex = retain ? rows?.slice(0, pageSize).findIndex(({ id }) => id === current.id) ?? -1 : -1;
     const updated = await write<ItemMetadata>(itemPath(current.id) + '?fields=summary', 'PATCH', value);
     updateDetail((loaded) => ({ ...loaded, ...updated }));
     const visible = query ? !filter.sourceId || updated.location !== 'archive'
@@ -237,22 +259,29 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
       : filter.sourceId ? updated.location !== 'archive'
       : filter.location === 'inbox' ? !updated.isRead && ['inbox', 'feed'].includes(updated.location)
       : updated.location === filter.location;
-    const rows = data(list);
-    if (!rows || (visible && !rows.some((entry) => entry.id === updated.id)) || (!visible && rows.length > pageSize)) {
+    if (retainedIndex >= 0 && updated.isRead && ['inbox', 'feed'].includes(updated.location)) {
+      updateList((loaded) => {
+        const index = loaded.findIndex(({ id }) => id === updated.id);
+        const next = loaded.filter((row) => row.id !== updated.id);
+        next.splice(index >= 0 && index < pageSize ? index : retainedIndex, 0, updated);
+        return next.slice(0, pageSize + 1);
+      });
+    } else if (!rows || (visible && !rows.some((entry) => entry.id === updated.id))) {
       setListVersion((n) => n + 1);
     } else {
       updateList((rows) => visible ? rows.map((row) => row.id === updated.id ? updated : row)
         : rows.filter((row) => row.id !== updated.id));
+      if (!visible && rows.length > pageSize) setListVersion((n) => n + 1);
     }
     if (value.tags && JSON.stringify(current.tags) !== JSON.stringify(updated.tags)) setTagsVersion((n) => n + 1);
-  }, [filter, query, list, updateDetail, updateList]);
+  }, [filter, query, inbox, list, updateDetail, updateList]);
 
   useEffect(() => {
     if (readOnOpen.current.id !== id) readOnOpen.current = { id, handled: false };
     if (busy || !item || readOnOpen.current.handled) return;
     readOnOpen.current.handled = true;
     if (item.kind === 'rss' && !item.isRead) {
-      void run(() => savePatch(item, { isRead: true }), false);
+      void run(() => savePatch(item, { isRead: true }, true), false);
     }
   }, [busy, id, item, run, savePatch]);
 
@@ -426,7 +455,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
             <label className="search"><Icon name="search" /><input ref={searchRef} type="search" value={search} maxLength={400} aria-label={filter.sourceId ? 'Search this source' : 'Search your library'} placeholder={filter.sourceId ? 'Search this source' : 'Search your library'} onChange={(event) => setSearch(event.target.value)} onCompositionStart={() => setComposition(true)} onCompositionEnd={() => setComposition(false)} /><kbd aria-hidden="true">/</kbd></label>
             <button className="icon-button mobile-only" aria-label="Save a link" onClick={() => showDialog('save')}><Icon name="plus" /></button>
           </div>
-          <div className="list-title"><h1 ref={listHeading} tabIndex={-1}>{title}</h1>{items && <span>{items.length} {items.length === 1 ? 'item' : 'items'}</span>}
+          <div className="list-title"><h1 ref={listHeading} tabIndex={-1}>{title}</h1>{items && <span>{inbox ? unreadCount + ' unread' : items.length + (items.length === 1 ? ' item' : ' items')}</span>}
             {!query && <label className="list-sort"><span className="sr-only">Sort items</span><select value={sort} onChange={(event) => changeSort(event.target.value as ItemSort)}>
               {Object.entries(sorts).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
             </select></label>}
@@ -445,8 +474,8 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
             </button>
           </li>)}
         </ul>}
-        {offset > 0 && <button className="quiet-button" onClick={() => setOffset(offset - pageSize)}>Previous page</button>}
-        {data(list)?.length === pageSize + 1 && <button className="quiet-button" onClick={() => setOffset(offset + pageSize)}>Next page</button>}
+        {pageOffsets.length > 1 && <button className="quiet-button" onClick={() => setPageOffsets((pages) => pages.slice(0, -1))}>Previous page</button>}
+        {data(list)?.length === pageSize + 1 && <button className="quiet-button" onClick={() => setPageOffsets((pages) => [...pages, offset + (inbox ? unreadCount : pageSize)])}>Next page</button>}
       </section>
       {item ? <Reader key={item.id} item={item} prefs={prefs} changePreferences={changePreferences} busy={busy} back={showList} patch={patch} tags={() => showDialog('tags')} paste={() => showDialog('paste')} movedFocus={panel === 'reader'} ended={ended} refetch={() => void run(async () => { await write(itemPath(item.id) + '/refetch', 'POST'); setNotice('Browser fetch requested.'); })} /> : <main className="reader placeholder" aria-label="Reader">
         {id && <button className="icon-button mobile-only reader-back" aria-label="Back to list" onClick={showList}><Icon name="left" /></button>}
