@@ -94,7 +94,7 @@ async function saveConfig(db: Pool, tenantId: string, input: z.output<typeof set
       await client.query(
         'INSERT INTO ai_jobs (tenant_id, item_id, kind) ' +
         "SELECT tenant_id, id, 'embedding' FROM items WHERE tenant_id = $1 AND status = 'ready' AND location <> 'feed' " +
-        "AND markdown ~ '[^[:space:]]' FOR KEY SHARE SKIP LOCKED " +
+        "AND ai_markdown(items) ~ '[^[:space:]]' FOR KEY SHARE SKIP LOCKED " +
         'ON CONFLICT (tenant_id, item_id, kind) DO UPDATE SET attempts = 0, available_at = now(), lease_token = NULL, lease_until = NULL',
         [tenantId],
       );

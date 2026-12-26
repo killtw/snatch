@@ -68,7 +68,7 @@ export function Reader({ item, busy, back, patch, tags, refetch, fetchFullConten
         <label>Text size <output>{prefs.size}px</output><input type="range" min="15" max="27" value={prefs.size} onChange={(event) => changePreferences({ size: event.target.valueAsNumber })} /></label>
       </>}
     </div>}
-    {!book && item.status === 'ready' && showAi && <AiPanel item={item} busy={busy} applyTags={(tags) => patch({ tags })} ended={ended} />}
+    {!book && item.status === 'ready' && showAi && <AiPanel key={item.fullContentStatus === 'ready' ? item.fullMarkdown : item.markdown} item={item} busy={busy} applyTags={(tags) => patch({ tags })} ended={ended} />}
     {book ? <BookReader id={item.id} heading={heading} movedFocus={movedFocus} status={item.status} tags={item.tags} {...prefs} /> : <ReadingContent key={item.id + item.status} item={displayed} width={prefs.width} size={prefs.size}>
       <div className="article-metadata">
         <div className="article-actions">
