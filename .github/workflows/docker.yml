@@ -105,3 +105,26 @@ jobs:
             args+=("$IMAGE@$digest")
           done
           docker buildx imagetools create "${args[@]}"
+
+  deploy:
+    needs: publish
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Trigger Arcane deploy webhook
+        env:
+          ARCANE_WEBHOOK_URL: ${{ secrets.ARCANE_WEBHOOK_URL }}
+        run: |
+          if [[ -z "$ARCANE_WEBHOOK_URL" ]]; then
+            echo "ARCANE_WEBHOOK_URL is not configured; skipping deploy webhook."
+            exit 0
+          fi
+
+          if ! status=$(curl --silent --show-error --fail-with-body --max-time 30 -X POST "$ARCANE_WEBHOOK_URL" \
+            --globoff --output /dev/null --write-out '%{http_code}' 2>/dev/null) || [[ $status != 2?? ]]; then
+            echo "Arcane deploy webhook failed." >&2
+            exit 1
+          fi
+          echo "Arcane deploy webhook accepted."
