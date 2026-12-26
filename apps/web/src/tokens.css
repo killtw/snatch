@@ -1,0 +1,78 @@
+:root {
+  --serif: 'Source Han Serif TC', 'Noto Serif CJK TC', 'Songti TC', 'PMingLiU', Charter, Georgia, serif;
+  --reading-leading: 1.55;
+  --reading-tracking: .02em;
+  --reading-weight: 500;
+  --ink: #302d29;
+  --muted: #686158;
+  --paper: #f5f4ed;
+  --panel: #efeee5;
+  --soft: #e8e6dc;
+  --line: #d3cfc2;
+  --accent: #1b365d;
+  --on-accent: #f5f4ed;
+  --error: #8d362d;
+  --sans: 'Avenir Next', 'Segoe UI', system-ui, sans-serif;
+  --scrim: #302d2966;
+  --stroke: 1px;
+  --ring: 2px;
+  --radius-sm: 4px;
+  --radius: 8px;
+  --radius-lg: 16px;
+  --pill: 100vmax;
+  --layer-notice: 1;
+  --layer-scrim: 2;
+  --layer-nav: 3;
+  --layer-drop: 4;
+  --shadow: 0 8px 32px rgb(0 0 0 / 16%);
+  --nav-width: 240px;
+  --list-width: 372px;
+  --drawer: 320px;
+  --card: 432px;
+  --narrow: 592px;
+  --comfortable: 752px;
+  --wide: 976px;
+  --control: 36px;
+  --compact: 32px;
+  --leading: 1.5;
+  --tight: 1.2;
+  --caps: .12em;
+  --display: -.025em;
+  --underline: .2em;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-7: 28px;
+  --space-8: 32px;
+  --space-9: 36px;
+  --space-10: 40px;
+  --space-11: 44px;
+  --space-12: 48px;
+  --space-13: 52px;
+  --space-14: 56px;
+  --space-15: 60px;
+  --space-16: 64px;
+  --caption: 0.75rem;
+  --small: 0.8125rem;
+  --ui: 0.875rem;
+  --input: 1rem;
+  --story: 1.125rem;
+  --row: 1.25rem;
+  --section: 1.5rem;
+  --heading: 2rem;
+  --title: 3rem;
+  --gutter: var(--space-12);
+}
+.theme-kami { color-scheme: light; }
+.theme-light { --ink: #252e29; --muted: #58635a; --paper: #f8f7f2; --panel: #f0f0e9; --soft: #e4ebe0; --line: #d9dcd3; --accent: #2b4338; --on-accent: #f4f6ed; }
+.theme-dark { color-scheme: dark; --scrim: #070907a6; --ink: #e8eae1; --muted: #b1bfb2; --paper: #202722; --panel: #29332c; --soft: #354137; --line: #49564b; --accent: #d3e7b6; --on-accent: #243121; --error: #ffb4a7; }
+.theme-sepia { --ink: #3a2e22; --muted: #71553b; --paper: #f5e8d3; --panel: #efe1cb; --soft: #ecdcc3; --line: #d4c3a9; --accent: #644427; --on-accent: #f5e8d3; }
+@media (width < 1200px) {
+  :root { --gutter: var(--space-6); --list-width: 328px; --title: 2.25rem; }
+}
+@media (width < 840px) {
+  :root { --control: 44px; --compact: 44px; --gutter: var(--space-5); --ui: 1rem; --title: 2rem; }
+}

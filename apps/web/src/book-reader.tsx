@@ -93,7 +93,7 @@ export function BookReader({ id, heading, movedFocus, status, tags, theme, width
     <header className="book-heading">
       {book.hasCover && <img src={'/api' + bookPath(id) + '/cover'} alt="" />}
       <div><h1 ref={heading} tabIndex={-1}>{book.title}</h1>{book.author && <p>{book.author}</p>}{tags.length > 0 && <ul className="chips" aria-label="Book tags">{tags.map((tag) => <li key={tag}>{tag}</li>)}</ul>}</div>
-      <a className="button" href={'/api' + bookPath(id) + '/file'} download={book.filename}><Icon name="external" size={15} /> Download {book.kind.toUpperCase()}</a>
+      <a className="button" href={'/api' + bookPath(id) + '/file'} download={book.filename}><Icon name="external" size="small" /> Download {book.kind.toUpperCase()}</a>
     </header>
     {error && <div className="progress-error"><ErrorMessage message={error} /><button className="quiet-button" onClick={flush}>Retry</button></div>}
     <Suspense fallback={<p className="book-state" role="status">Loading {book.kind.toUpperCase()} reader...</p>}>
