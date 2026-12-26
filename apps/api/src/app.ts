@@ -11,11 +11,11 @@ import {
 } from './auth.js';
 import type { Actor, AuthConfig, Member } from './auth.js';
 import {
-  createItem, getItem, itemPageLimit, itemPageOffset, itemPatch, itemSort, listItems, listTags, location, nonNul,
+  createItem, fetchFullContent, getItem, itemPageLimit, itemPageOffset, itemPatch, itemSort, listItems, listTags, location, nonNul,
   markAllRead, markAllReadScope, pasteItem, refetchItem, tag, updateItem,
 } from './items.js';
 
-import { feedRoutes } from './feeds.js';
+import { feedRoutes, sourceRoutes } from './feeds.js';
 import { emailWebhooks, aliasRoutes } from './email.js';
 import { bookRoutes } from './books.js';
 import { aiRoutes } from './ai.js';
@@ -129,6 +129,8 @@ export function createApp(db: Pool, config: AuthConfig) {
   api.use('/items/*', requireActor);
   api.use('/tags', requireActor);
   api.use('/feeds/*', requireActor);
+  api.use('/sources/*', requireActor);
+  api.route('/sources', sourceRoutes(db));
   api.use('/email/*', requireActor);
   api.use('/books/*', requireActor);
   api.use('/ai/*', requireActor);
@@ -184,6 +186,16 @@ export function createApp(db: Pool, config: AuthConfig) {
   });
 
   api.get('/tags', async (c) => c.json(await listTags(db, c.var.actor.tenantId)));
+
+  api.post('/items/:id/full-content', async (c) => {
+    const { success, data: id } = idSchema.safeParse(c.req.param('id'));
+    if (!success) return c.json({ error: 'Item not found' }, 404);
+    const input = c.req.raw.body ? await readJson(c, z.strictObject({ browserOnly: z.boolean().optional() })) : {};
+    if (!input) return c.json({ error: 'Invalid full content request' }, 400);
+    const item = await fetchFullContent(db, c.var.actor.tenantId, id, input.browserOnly ?? false);
+    if (!item) return c.json({ error: 'RSS article with a valid URL not found' }, 404);
+    return c.json(item, item.fullContentStatus === 'pending' ? 202 : 200);
+  });
 
   api.post('/items/:id/refetch', async (c) => {
     const { success, data: id } = idSchema.safeParse(c.req.param('id'));

@@ -9,6 +9,7 @@ import pg from 'pg';
 import { createApp } from '../src/app.js';
 import { createToken } from '../src/auth.js';
 import { migrate } from '../src/db.js';
+import { workOne } from '../src/worker.js';
 import { pollOne } from '../src/feeds.js';
 import type { Source } from '../src/feeds.js';
 import type { Item } from '../src/items.js';
@@ -81,7 +82,7 @@ test('RSS sources, OPML and polling use PostgreSQL', { timeout: 20_000, skip }, 
     assert.equal((await request('/feeds', 'POST', { url: 'https://reader@example.com/feed' })).status, 400);
     const source = await subscribe(origin + '/feeds?q=1&x=2#latest', 'News & "Links"');
     assert.deepEqual(source, {
-      id: source.id, kind: 'rss', address: origin + '/feeds?q=1&x=2', title: 'News & "Links"', autoInbox: false,
+      id: source.id, kind: 'rss', address: origin + '/feeds?q=1&x=2', title: 'News & "Links"', autoInbox: false, fetchFullContent: false,
     });
     assert.equal((await request('/feeds', 'POST', { url: source.address })).status, 409);
     assert.equal((await request('/feeds/' + source.id, 'PATCH', { autoInbox: true }, other)).status, 404);
@@ -95,7 +96,8 @@ test('RSS sources, OPML and polling use PostgreSQL', { timeout: 20_000, skip }, 
     );
     const patch = await request('/feeds/' + emailId, 'PATCH', { autoInbox: true, title: 'My newsletter' });
     assert.equal(patch.status, 200);
-    const email = { id: emailId, kind: 'email', address: 'newsletter@example.com', title: 'My newsletter', autoInbox: true };
+    const email = { id: emailId, kind: 'email', address: 'newsletter@example.com', title: 'My newsletter', autoInbox: true, fetchFullContent: false };
+    assert.equal((await request('/sources/' + emailId, 'PATCH', { fetchFullContent: true })).status, 404);
     assert.deepEqual(await patch.json(), email);
     assert.deepEqual(await (await request('/feeds', 'GET', undefined, readOnly)).json(), [email, source]);
     assert.equal((await request('/feeds/' + emailId, 'DELETE')).status, 404);
@@ -301,6 +303,10 @@ test('RSS sources, OPML and polling use PostgreSQL', { timeout: 20_000, skip }, 
     requests.length = 0;
 
     assert.equal((await request('/feeds/' + source.id, 'PATCH', { autoInbox: true, title: source.address })).status, 200);
+    const settings = '/sources/' + source.id;
+    assert.equal((await request(settings, 'PATCH', { fetchFullContent: true })).status, 200);
+    const configured = await (await request('/sources')).json() as Source[];
+    assert.equal(configured.find((entry) => entry.id === source.id)?.fetchFullContent, true);
     await db.query('UPDATE items SET published_at = NULL WHERE tenant_id = $1 AND id = $2', [tenantId, first.id]);
     mode = 'atom';
     await schedule(source.id);
@@ -319,9 +325,24 @@ test('RSS sources, OPML and polling use PostgreSQL', { timeout: 20_000, skip }, 
     assert.equal(dates['First post'], '2015-10-21T07:28:00.000Z');
     assert.equal(dates['Second post'], '2025-01-01T19:04:05.000Z');
     assert.equal(dates['Updated only'], '2025-02-03T04:05:06.000Z');
+    const unlinked = documents.find(({ title }) => title === 'Updated only');
+    assert.equal(unlinked?.url, '');
+    assert.equal((await request('/items/' + unlinked.id + '/full-content', 'POST')).status, 404);
     const second = documents.find(({ title }) => title === 'Second post');
     assert.equal(second?.url, origin + '/articles/two');
     assert.ok(second?.html.includes(origin + '/articles/details'));
+    const detail = async () => await (await request('/items/' + second.id)).json() as Item & { fullContentStatus: string; fullHtml: string };
+    assert.equal((await detail()).fullContentStatus, 'pending');
+    const calls: unknown[] = [];
+    assert.ok(await workOne(db, async (...args) => {
+      calls.push(args);
+      return { status: 'ready', title: 'Extracted', html: '<p>Original</p>', markdown: 'Original' };
+    }));
+    assert.deepEqual(calls, [[second.url, false]]);
+    assert.deepEqual(await detail(), { ...second, fullContentStatus: 'ready', fullHtml: '<p>Original</p>', fullMarkdown: 'Original' });
+    assert.equal(await workOne(db, async () => assert.fail()), false);
+    assert.equal((await request(settings, 'PATCH', { fetchFullContent: false })).status, 200);
+    assert.equal((await sources()).find((entry) => entry.id === source.id)?.fetchFullContent, false);
 
     mode = 'invalid';
     await schedule(source.id);

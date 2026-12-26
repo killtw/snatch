@@ -5,7 +5,7 @@ import { transaction } from './db.js';
 
 type FetchResult = { status: 'ready' | 'blocked'; title: string; html: string; markdown: string };
 export type Ingest = (url: string, browserOnly: boolean) => Promise<FetchResult>;
-type Job = { tenantId: string; itemId: string; url: string; browserOnly: boolean; attempts: number };
+type Job = { tenantId: string; itemId: string; kind: string; url: string; browserOnly: boolean; attempts: number };
 const maxAttempts = 3;
 const defaultLeaseMs = 90_000;
 
@@ -19,7 +19,7 @@ export async function workOne(db: Pool, ingest: Ingest, leaseMs = defaultLeaseMs
     "lease_until = now() + $2 * interval '1 millisecond', attempts = j.attempts + 1 " +
     'FROM candidate c WHERE j.tenant_id = c.tenant_id AND j.item_id = c.item_id ' +
     'RETURNING j.tenant_id, j.item_id, j.browser_only, j.attempts) ' +
-    'SELECT c.tenant_id AS "tenantId", c.item_id AS "itemId", i.url, c.browser_only AS "browserOnly", c.attempts ' +
+    'SELECT c.tenant_id AS "tenantId", c.item_id AS "itemId", i.kind, i.url, c.browser_only AS "browserOnly", c.attempts ' +
     'FROM claimed c JOIN items i ON i.tenant_id = c.tenant_id AND i.id = c.item_id',
     [token, leaseMs],
   );
@@ -47,6 +47,14 @@ export async function workOne(db: Pool, ingest: Ingest, leaseMs = defaultLeaseMs
     );
     if (!rowCount) return;
     const article = result?.status === 'ready' ? result : undefined;
+    if (job.kind === 'rss') {
+      await client.query(
+        'UPDATE items SET full_content_status = $3, full_html = COALESCE($4, full_html), ' +
+        'full_markdown = COALESCE($5, full_markdown) WHERE tenant_id = $1 AND id = $2',
+        [job.tenantId, job.itemId, article ? 'ready' : 'blocked', article?.html ?? null, article?.markdown ?? null],
+      );
+      return;
+    }
     await client.query(
       'UPDATE items SET status = $3, title = COALESCE($4, title), ' +
       'html = COALESCE($5, html), markdown = COALESCE($6, markdown) WHERE tenant_id = $1 AND id = $2',

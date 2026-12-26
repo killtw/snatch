@@ -12,11 +12,11 @@ import { discoverFeed, FeedSubscriptionError, feedTitle } from './feed-discovery
 import { escapeXml, feedXmlLimit, httpUrl, opmlXmlLimit, parseFeed, parseOpml } from './feed-xml.js';
 import type { FeedEntry, Subscription } from './feed-xml.js';
 
-export type Source = Subscription & { id: string; kind: 'rss' | 'email'; autoInbox: boolean };
-const sourceFields = 'id, kind, address, title, auto_inbox AS "autoInbox"';
+export type Source = Subscription & { id: string; kind: 'rss' | 'email'; autoInbox: boolean; fetchFullContent: boolean };
+const sourceFields = 'id, kind, address, title, auto_inbox AS "autoInbox", fetch_full_content AS "fetchFullContent"';
 const title = z.string().trim().min(1).max(512).refine((value) => !value.includes('\0'));
 export const subscribeInput = z.strictObject({ url: z.string().max(8192), title: title.optional() });
-const sourcePatch = z.strictObject({ autoInbox: z.boolean().optional(), title: title.optional() });
+const sourcePatch = z.strictObject({ autoInbox: z.boolean().optional(), fetchFullContent: z.boolean().optional(), title: title.optional() });
 const idSchema = z.uuid();
 
 async function readJson<T>(c: Context, schema: z.ZodType<T>): Promise<T | undefined> {
@@ -63,10 +63,29 @@ export async function unsubscribeFeed(db: Pool, tenantId: string, id: string) {
   return rowCount === 1;
 }
 
-export function feedRoutes(db: Pool) {
+export function sourceRoutes(db: Pool) {
   const routes = new Hono<ApiEnv>();
   routes.get('/', async (c) => c.json(await listSources(db, c.var.actor.tenantId)));
 
+  routes.patch('/:id', async (c) => {
+    const { success, data: id } = idSchema.safeParse(c.req.param('id'));
+    if (!success) return c.json({ error: 'Source not found' }, 404);
+    const patch = await readJson(c, sourcePatch);
+    if (!patch) return c.json({ error: 'Invalid source update' }, 400);
+    const { rows: [source] } = await db.query<Source>(
+      'UPDATE sources SET auto_inbox = COALESCE($3, auto_inbox), title = COALESCE($4, title), title_is_custom = title_is_custom OR $4 IS NOT NULL, ' +
+      'fetch_full_content = COALESCE($5, fetch_full_content) ' +
+      "WHERE tenant_id = $1 AND id = $2 AND ($5::boolean IS NULL OR kind = 'rss') RETURNING " + sourceFields,
+      [c.var.actor.tenantId, id, patch.autoInbox ?? null, patch.title ?? null, patch.fetchFullContent ?? null],
+    );
+    return source ? c.json(source) : c.json({ error: 'Source not found' }, 404);
+  });
+
+  return routes;
+}
+
+export function feedRoutes(db: Pool) {
+  const routes = sourceRoutes(db);
   routes.post('/', async (c) => {
     const input = await readJson(c, subscribeInput);
     const url = input ? httpUrl(input.url) : undefined;
@@ -110,19 +129,6 @@ export function feedRoutes(db: Pool) {
     }
     const added = await addSubscriptions(db, c.var.actor.tenantId, subscriptions);
     return c.json({ imported: added.length });
-  });
-
-  routes.patch('/:id', async (c) => {
-    const { success, data: id } = idSchema.safeParse(c.req.param('id'));
-    if (!success) return c.json({ error: 'Source not found' }, 404);
-    const patch = await readJson(c, sourcePatch);
-    if (!patch) return c.json({ error: 'Invalid source update' }, 400);
-    const { rows: [source] } = await db.query<Source>(
-      'UPDATE sources SET auto_inbox = COALESCE($3, auto_inbox), title = COALESCE($4, title), title_is_custom = title_is_custom OR $4 IS NOT NULL ' +
-      'WHERE tenant_id = $1 AND id = $2 RETURNING ' + sourceFields,
-      [c.var.actor.tenantId, id, patch.autoInbox ?? null, patch.title ?? null],
-    );
-    return source ? c.json(source) : c.json({ error: 'Source not found' }, 404);
   });
 
   routes.delete('/:id', async (c) => {
@@ -199,8 +205,8 @@ export async function pollOne(db: Pool): Promise<boolean> {
 
   await transaction(db, async (client) => {
     // Unsubscribe locks the source before cascading to the poll row.
-    const { rows: [source] } = await client.query<{ autoInbox: boolean }>(
-      'SELECT auto_inbox AS "autoInbox" FROM sources WHERE tenant_id = $1 AND id = $2 FOR UPDATE',
+    const { rows: [source] } = await client.query<Pick<Source, 'autoInbox' | 'fetchFullContent'>>(
+      'SELECT auto_inbox AS "autoInbox", fetch_full_content AS "fetchFullContent" FROM sources WHERE tenant_id = $1 AND id = $2 FOR UPDATE',
       claim.slice(0, 2),
     );
     if (!source) return;
@@ -217,12 +223,23 @@ export async function pollOne(db: Pool): Promise<boolean> {
     }
     if (!result.entries.length) return;
     await client.query(
-      'INSERT INTO items (tenant_id, id, kind, source_id, external_id, url, title, location, status, html, markdown, published_at) ' +
-      "SELECT $1, gen_random_uuid(), 'rss', $2, external_id, url, title, $3, 'ready', html, markdown, published_at " +
-      'FROM jsonb_to_recordset($4::jsonb) AS input(external_id text, url text, title text, html text, markdown text, published_at timestamptz) ' +
-      'ON CONFLICT (tenant_id, source_id, external_id) DO UPDATE SET published_at = EXCLUDED.published_at ' +
-      'WHERE items.published_at IS NULL AND EXCLUDED.published_at IS NOT NULL',
-      [poll.tenantId, poll.sourceId, source.autoInbox ? 'inbox' : 'feed', JSON.stringify(result.entries)],
+      `WITH input AS (
+        SELECT * FROM jsonb_to_recordset($4::jsonb) AS entry(external_id text, url text, title text, html text,
+          markdown text, published_at timestamptz)
+      ), added AS (
+        INSERT INTO items (tenant_id, id, kind, source_id, external_id, url, title, location, status, html, markdown, published_at, full_content_status)
+        SELECT $1, gen_random_uuid(), 'rss', $2, external_id, url, title, $3, 'ready', html, markdown, published_at,
+          CASE WHEN $5 AND url <> '' THEN 'pending' END FROM input
+        ON CONFLICT (tenant_id, source_id, external_id) DO NOTHING
+        RETURNING tenant_id, id, full_content_status
+      ), queued AS (
+        INSERT INTO ingestion_jobs (tenant_id, item_id, browser_only)
+        SELECT tenant_id, id, false FROM added WHERE full_content_status = 'pending'
+      )
+      UPDATE items SET published_at = input.published_at FROM input
+      WHERE items.tenant_id = $1 AND items.source_id = $2 AND items.external_id = input.external_id
+        AND items.published_at IS NULL AND input.published_at IS NOT NULL`,
+      [poll.tenantId, poll.sourceId, source.autoInbox ? 'inbox' : 'feed', JSON.stringify(result.entries), source.fetchFullContent],
     );
   });
   return true;
