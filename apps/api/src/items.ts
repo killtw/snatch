@@ -147,7 +147,7 @@ export async function listTags(db: Pool, tenantId: string): Promise<string[]> {
 export async function fetchFullContent(db: Pool, tenantId: string, id: string, browserOnly: boolean) {
   return transaction(db, async (client) => {
     const { rows: [item] } = await client.query<ItemDetail>(
-      'SELECT ' + detailFields + " FROM items WHERE tenant_id = $1 AND id = $2 AND kind = 'rss' FOR UPDATE",
+      'SELECT ' + detailFields + " FROM items WHERE tenant_id = $1 AND id = $2 AND kind = 'rss' FOR NO KEY UPDATE",
       [tenantId, id],
     );
     if (!item || !URL.canParse(item.url)) return null;

@@ -9,7 +9,7 @@ type Target = { tenantId: string; itemId: string; kind: JobKind; token: string }
 type Claim = Target & { automatic: boolean; attempts: number };
 type Article = ArticleText & { status: string; location: string };
 type Result = { summary: string } | { tags: string[] } | { vector: string };
-export type ItemAi = { summary: string | null; tags: string[] };
+export type ItemAi = { summary: string | null; tags: string[]; pending?: boolean };
 
 type Reader = Pick<Pool, 'query'>;
 const maxAttempts = 3;
@@ -27,11 +27,14 @@ const readArticle = async (db: Reader, tenantId: string, itemId: string, lock = 
 
 export async function readAi(db: Reader, tenantId: string, itemId: string) {
   const { rows: [result] } = await db.query<ItemAi>(
-    "SELECT r.summary, COALESCE(r.suggested_tags, '{}') AS tags FROM items i " +
+    "SELECT r.summary, COALESCE(r.suggested_tags, '{}') AS tags, " +
+    'EXISTS (SELECT FROM ai_jobs j WHERE j.tenant_id = i.tenant_id AND j.item_id = i.id ' +
+    "AND j.automatic AND j.kind IN ('summary', 'tags')) AS pending FROM items i " +
     'LEFT JOIN ai_item_results r ON r.tenant_id = i.tenant_id AND r.item_id = i.id ' +
     'WHERE i.tenant_id = $1 AND i.id = $2', [tenantId, itemId],
   );
-  return result ?? null;
+  if (!result) return null;
+  return result.pending ? result : { summary: result.summary, tags: result.tags };
 }
 
 export async function readConfig(db: Reader, tenantId: string) {
