@@ -305,11 +305,34 @@ for (const [device, width, height] of [['desktop', 1440, 900], ['mobile', 390, 8
     await page.getByText(/清晨的河岸/).waitFor();
     assert.equal(await toggle.getAttribute('aria-pressed'), 'false');
     await capture('feed');
+    await page.route('**/api/ai/items/rss-article', (route) => route.fulfill({
+      json: current.fullContentStatus === 'ready'
+        ? { summary: 'Full story summary', tags: ['river'] }
+        : { summary: 'Feed summary', tags: ['excerpt'] },
+    }));
+    await button('Article AI').press('Enter');
+    await page.getByText('Feed summary').waitFor();
+    await page.getByText('excerpt', { exact: true }).waitFor();
     await toggle.press('Enter');
     await page.getByText('Fetching full content...').waitFor();
     current.fullHtml = '<p>天剛亮，我從橋下出發。穿過蘆葦叢，河面映著第一班列車的燈光。</p><h2>Morning light</h2><p>By the time I reached the bend, the mist had lifted. A heron stood perfectly still in the shallows.</p><button aria-label="Unsafe control"></button>';
     current.fullContentStatus = 'ready';
+    current.fullMarkdown = 'Morning light';
     await page.getByText('Morning light').waitFor();
+    await page.getByText('Full story summary').waitFor({ timeout: 3000 });
+    await page.getByText('river', { exact: true }).waitFor();
+    assert.equal(await page.getByText('Feed summary').count(), 0);
+    assert.equal(await page.getByText('excerpt', { exact: true }).count(), 0);
+    await capture('full-ai');
+    await page.route('**/api/items/rss-article/full-content', (route) => {
+      current.fullMarkdown = 'Revised morning light';
+      return route.fulfill({ status: 202, json: { ...current, fullContentStatus: 'pending' } });
+    }, { times: 1 });
+    await page.route('**/api/ai/items/rss-article', (route) => route.fulfill({ json: { summary: null, tags: [] } }));
+    await retry.click();
+    await button('Summarize').waitFor();
+    assert.equal(await page.getByText('Full story summary').count(), 0);
+    await button('Article AI').click();
     assert.equal(await button('Unsafe control').count(), 0);
     assert.equal(await toggle.getAttribute('aria-pressed'), 'true');
     await capture('full');
