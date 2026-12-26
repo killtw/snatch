@@ -532,6 +532,50 @@ test('long Inbox stays within the viewport and scrolls inside each pane', async 
   }
 });
 
+test('article code stands out from paper and scrolls within its block in every theme', async (t) => {
+  const article = { ...baseItem, id: 'routes', kind: 'web', title: '讀懂 AWS 路由表', html:
+    `<p>執行 <code>aws-routes.py</code>，找出符合指定區域的路由。</p>
+<pre><code><span>def</span> routes(region):
+    for route in routing_table:
+        if route.region == region:
+            print(route.destination, route.gateway, route.interface, route.availability_zone)</code></pre>
+<p>Each <code>route</code> belongs to a <code>region</code>. A <code>/17</code> prefix covers half of a /16 network.</p>` };
+  const { page } = await fixture(t, { width: 1440, height: 900 }, { extraItems: [article] });
+  await page.getByRole('button', { name: /讀懂 AWS/ }).click();
+  const reader = page.getByRole('main', { name: 'Reader' });
+  const block = reader.locator('.article-body pre');
+  const transparent = 'rgba(0, 0, 0, 0)';
+  const settings = reader.getByRole('button', { name: 'Reading settings' });
+  for (const theme of ['Kami', 'Light', 'Dark', 'Sepia', 'Kami Dark']) {
+    await settings.click();
+    await reader.getByLabel('Theme').selectOption(theme);
+    await settings.click();
+    const paper = await background(reader);
+    for (const surface of [block, reader.locator('.article-body p code').first()]) {
+      const color = await background(surface);
+      assert.notEqual(color, transparent, theme);
+      assert.notEqual(color, paper, theme);
+    }
+    assert.equal(await background(block.locator('code')), transparent, theme);
+    const [padding, border, color, overflow] = await block.evaluate((el) => {
+      const css = getComputedStyle(el);
+      return [css.paddingTop, css.borderTopWidth, css.borderTopColor, css.overflowX];
+    });
+    assert.ok(parseFloat(padding) > 0 && parseFloat(border) > 0, theme);
+    assert.notEqual(color, transparent, theme);
+    assert.equal(overflow, 'auto', theme);
+    if (process.env.SNATCH_SCREENSHOTS) {
+      await page.screenshot({ path: process.env.SNATCH_SCREENSHOTS + '/code-' + theme.toLowerCase().replace(' ', '-') + '.png' });
+    }
+  }
+  await page.setViewportSize({ width: 390, height: 844 });
+  if (process.env.SNATCH_SCREENSHOTS) await page.screenshot({ path: process.env.SNATCH_SCREENSHOTS + '/code-mobile.png' });
+  assert.ok(await block.evaluate((el) => {
+    el.scrollLeft = el.scrollWidth;
+    return el.scrollLeft > 0 && el.getBoundingClientRect().right <= innerWidth;
+  }));
+});
+
 test('Kami is the whole workspace default and themes persist across desktop and mobile panes', async (t) => {
   const { page, fonts } = await fixture(t);
   const nav = page.getByRole('complementary', { name: 'Library navigation' });
