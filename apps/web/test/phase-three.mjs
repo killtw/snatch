@@ -6,7 +6,7 @@ import { chromium } from 'playwright-core';
 const baseItem = { kind: 'web', url: '', location: 'inbox', isRead: false, progress: 0, status: 'ready', sourceId: null, html: '', markdown: 'Article text.' };
 const timestamp = '2026-12-17T14:00:00.000Z';
 
-async function fixture(t, viewport, configured = false) {
+async function fixture(t, viewport, configured = false, configFailures = []) {
   const server = await createServer({ server: { host: '127.0.0.1', port: 0, proxy: {} } });
   await server.listen();
   t.after(() => server.close());
@@ -37,6 +37,10 @@ async function fixture(t, viewport, configured = false) {
     const item = items.find(({ id }) => path === '/api/items/' + id);
     if (item) { if (method === 'PATCH') Object.assign(item, data); return json(item); }
     if (path === '/api/ai/config') {
+      if (method === 'GET' && configFailures.length) {
+        const status = configFailures.shift();
+        return status ? route.fulfill({ status, json: {} }) : route.abort();
+      }
       if (method === 'PUT') {
         const { apiKey, ...fields } = data;
         config = { ...fields, keyConfigured: !!apiKey || (!!fields.baseUrl && config.keyConfigured) };
@@ -239,6 +243,49 @@ test('article AI reads saved results, applies tag suggestions and ignores a late
   await panel.waitFor({ state: 'detached' });
 });
 
+test('reader recovers from network and server errors loading AI settings', async (t) => {
+  const { page } = await fixture(t, undefined, true, [0, 503]);
+  await page.getByRole('button', { name: /First article/ }).click();
+  await button(page, 'Ask AI').waitFor();
+});
+
+test('opening Settings syncs the provider without saving after a failed initial load', async (t) => {
+  const { page, writes } = await fixture(t, undefined, true, [403]);
+  await page.getByRole('button', { name: /First article/ }).click();
+  await button(page, 'Tags').waitFor();
+  assert.equal(await button(page, 'Ask AI').count(), 0);
+  await button(page, 'Settings').click();
+  await page.getByLabel('Chat model').waitFor();
+  await button(page, 'Close dialog').click();
+  await button(page, 'Ask AI').waitFor();
+  assert.ok(!writes.some(({ path }) => path === '/api/ai/config'));
+});
+
+test('tag edits and suggestions are locked while saving', async (t) => {
+  const { page } = await fixture(t, undefined, true);
+  await page.getByRole('button', { name: /First article/ }).click();
+  await button(page, 'Tags').click();
+  const dialog = page.getByRole('dialog');
+  const input = dialog.getByLabel('Tags (comma separated)');
+  const suggest = button(dialog, 'Suggest tags');
+  const apply = button(dialog, 'Apply suggested tags');
+  await suggest.click();
+  await apply.waitFor();
+  await input.fill('edited');
+  const save = Promise.withResolvers();
+  await page.route('**/api/items/one', async (route) => {
+    if (route.request().method() === 'PATCH') await save.promise;
+    await route.fallback();
+  });
+  const request = page.waitForRequest((r) => r.method() === 'PATCH' && r.postDataJSON()?.tags);
+  await button(dialog, 'Save tags').click();
+  await request;
+  try {
+    for (const control of [input, suggest, apply]) assert.ok(await control.isDisabled());
+  } finally { save.resolve(); }
+  await dialog.waitFor({ state: 'hidden' });
+});
+
 for (const theme of ['Kami', 'Kami Dark']) {
   test('reader AI follows keyless settings without reloading in ' + theme, async (t) => {
     const { page } = await fixture(t, { width: 1440, height: 900 });
@@ -246,7 +293,7 @@ for (const theme of ['Kami', 'Kami Dark']) {
     await page.route('**/api/ai/items/**', (route) => {
       const request = route.request();
       requests.push(request.url());
-      if (request.method() === 'GET') return route.fulfill({ json: { summary: null, tags: ['reading', 'notes'] } });
+      if (request.method() === 'GET') return route.fulfill({ json: { summary: null, tags: ['reading', 'notes'], pending: true } });
       if (request.url().endsWith('/summary')) return route.fulfill({ json: { summary: 'A short introduction to keeping reading notes.' } });
       return route.fallback();
     });
@@ -259,16 +306,17 @@ for (const theme of ['Kami', 'Kami Dark']) {
     await click('Reading settings');
     await page.getByRole('main').getByLabel('Theme').selectOption(theme);
     await click('Reading settings');
-    const hidden = async () => {
+    const hidden = async (expectedRequests = 0) => {
       for (const name of ['Summarize', 'Ask AI', 'Article AI']) assert.equal(await button(page, name).count(), 0);
       assert.equal(await page.getByRole('region', { name: 'Summary' }).count(), 0);
+      assert.equal(await page.getByRole('region', { name: 'Ask AI' }).count(), 0);
       await capture('off');
       await click('Tags');
       await dialog.getByLabel('Tags (comma separated)').waitFor();
       assert.equal(await button(dialog, 'Suggest tags').count(), 0);
       await capture('off-tags');
       await page.keyboard.press('Escape');
-      assert.equal(requests.length, 0);
+      assert.equal(requests.length, expectedRequests);
     };
     await hidden();
     await click('Settings');
@@ -277,7 +325,10 @@ for (const theme of ['Kami', 'Kami Dark']) {
     await click('Save AI settings');
     await dialog.getByText('AI settings saved.').waitFor();
     await click('Close dialog');
-    await button(page.locator('header'), 'Summarize').click();
+    await page.getByText('Preparing AI results...').waitFor();
+    const summarize = button(page.locator('header'), 'Summarize');
+    assert.equal(await summarize.getAttribute('aria-expanded'), 'true');
+    await summarize.click();
     await page.getByText('A short introduction to keeping reading notes.').waitFor();
     assert.equal(await button(page, 'Article AI').count(), 0);
     await capture('reader');
@@ -290,14 +341,18 @@ for (const theme of ['Kami', 'Kami Dark']) {
     await click('Ask');
     await page.getByText('An answer for the first article.').waitFor();
     await capture('ask');
+    await page.waitForResponse((r) => r.url().endsWith('/ai/items/one'));
     await click('Settings');
     page.once('dialog', (confirmation) => confirmation.accept());
     await click('Clear AI settings');
     await dialog.getByText('AI settings saved.').waitFor();
     await click('Close dialog');
-    requests.length = 0;
+    const afterClear = requests.length;
+    await hidden(afterClear);
+    await page.waitForTimeout(1200);
+    assert.equal(requests.length, afterClear);
     await page.getByRole('button', { name: /Second article/ }).click();
     await page.getByRole('heading', { name: 'Second article' }).waitFor();
-    await hidden();
+    await hidden(afterClear);
   });
 }

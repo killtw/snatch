@@ -107,7 +107,8 @@ export function useArticleAi(item: Item | undefined, ended: () => void) {
   }
 
   if (!item) return;
-  return { ...insights, pending, automatic, collapsed, setCollapsed, generate, exchange, question, setQuestion,
+  const summaryVisible = !collapsed && !!(insights.summary || pending === 'summary' || automatic || failure === 'summary' || failure === 'load');
+  return { ...insights, pending, automatic, summaryVisible, setCollapsed, generate, exchange, question, setQuestion,
     error: (action: Action) => failure === action ? 'AI request failed. Check your provider in Settings and try again.'
       : failure === 'load' && action !== 'ask' ? 'Could not load saved AI results. You can still try an AI action.' : '',
   };
@@ -118,7 +119,7 @@ type AiProps = { ai: NonNullable<ArticleAi> };
 export function Summary({ ai }: AiProps) {
   const error = ai.error('summary');
   const pending = ai.pending === 'summary';
-  if (ai.collapsed || !(ai.summary || pending || ai.automatic || error)) return null;
+  if (!ai.summaryVisible) return null;
   return <section className="ai-summary" aria-label="Summary" aria-live="polite">
     {ai.summary && <><div className="summary-heading"><h2>Summary</h2>
       <button className="quiet-button" disabled={!!ai.pending} onClick={() => void ai.generate('summary')}>Regenerate</button>
@@ -128,19 +129,19 @@ export function Summary({ ai }: AiProps) {
   </section>;
 }
 
-export function TagEditor({ tags, ai }: { tags: string[]; ai: ArticleAi }) {
+export function TagEditor({ tags, ai, busy }: { busy: boolean; tags: string[]; ai: ArticleAi }) {
   const [draft, setDraft] = useState(tags.join(', '));
   const current = draft.split(',').map((tag) => tag.trim()).filter(Boolean);
   const suggested = ai?.tags.filter((tag) => !tags.includes(tag) && !current.includes(tag)) ?? [];
   return <>
-    <label>Tags (comma separated)<input name="value" value={draft} onChange={(event) => setDraft(event.target.value)} autoFocus /></label>
+    <label>Tags (comma separated)<input name="value" disabled={busy} value={draft} onChange={(event) => setDraft(event.target.value)} autoFocus /></label>
     {ai && <div className="tag-suggestions">
-      <button type="button" className="button" disabled={!!ai.pending} onClick={() => void ai.generate('tags')}>Suggest tags</button>
+      <button type="button" className="button" disabled={busy || !!ai.pending} onClick={() => void ai.generate('tags')}>Suggest tags</button>
       {(ai.pending === 'tags' || ai.pending === 'load' || (ai.automatic && !ai.tags.length)) && <p role="status">Finding tags...</p>}
       <ErrorMessage message={ai.error('tags')} />
       {suggested.length > 0 && <>
         <ul className="chips" aria-label="Suggested tags">{suggested.map((tag) => <li key={tag}>{tag}</li>)}</ul>
-        <button type="button" className="quiet-button" onClick={() => setDraft([...current, ...suggested].join(', '))}>Apply suggested tags</button>
+        <button type="button" className="quiet-button" disabled={busy} onClick={() => setDraft([...current, ...suggested].join(', '))}>Apply suggested tags</button>
       </>}
     </div>}
   </>;
