@@ -409,6 +409,42 @@ test('Feed and RSS source bulk read honor their scopes, refresh unread badges, a
 
 const background = (locator) => locator.evaluate((el) => getComputedStyle(el).backgroundColor);
 
+test('long Inbox stays within the viewport and scrolls inside each pane', async (t) => {
+  const extraSources = Array.from({ length: 30 }, (_, i) => ({ ...rssSource, id: 'rss-' + i, title: '科技週報 ' + i }));
+  const extraItems = Array.from({ length: 45 }, (_, i) => ({
+    ...rssArticle, id: 'article-' + i, sourceId: extraSources[i % extraSources.length].id, title: 'Reading notes 閱讀筆記 ' + i,
+  }));
+  const { page } = await fixture(t, { width: 1440, height: 900 }, { extraSources, extraItems });
+  await page.evaluate(() => localStorage.setItem('snatch:reader', JSON.stringify({ theme: 'Kami Dark' })));
+  await page.reload();
+  await page.getByText('科技週報 29', { exact: true }).first().waitFor();
+  await page.getByText('Reading notes 閱讀筆記 0', { exact: true }).waitFor();
+
+  for (const viewport of [{ width: 1440, height: 900 }, { width: 1024, height: 768 }, { width: 390, height: 844 }]) {
+    await page.setViewportSize(viewport);
+    const root = page.locator('html');
+    assert.equal(await root.evaluate((el) => el.scrollHeight), viewport.height);
+    assert.equal(await root.evaluate((el) => el.scrollWidth), viewport.width);
+    assert.equal(await background(root), 'rgb(43, 39, 35)');
+    assert.equal(await background(page.locator('body')), 'rgb(43, 39, 35)');
+    const openNav = page.getByRole('button', { name: 'Open navigation' });
+    const drawer = viewport.width < 1200;
+    for (const pane of ['.rows', '.sidebar']) {
+      if (drawer && pane === '.sidebar') await openNav.click();
+      assert.ok(await page.locator(pane).evaluate((el) => {
+        el.scrollTop = 0;
+        el.scrollTop = el.scrollHeight;
+        return el.scrollHeight > el.clientHeight && el.scrollTop > 0 &&
+          el.lastElementChild.getBoundingClientRect().bottom <= el.getBoundingClientRect().bottom;
+      }), pane);
+    }
+    if (drawer) {
+      await page.keyboard.press('Escape');
+      await page.locator('.sidebar').waitFor({ state: 'hidden' });
+    }
+  }
+});
+
 test('Kami is the whole workspace default and themes persist across desktop and mobile panes', async (t) => {
   const { page, fonts } = await fixture(t);
   const nav = page.getByRole('complementary', { name: 'Library navigation' });
@@ -440,7 +476,13 @@ test('Kami is the whole workspace default and themes persist across desktop and 
   assert.equal(await background(toolbar), 'rgb(239, 238, 229)');
   await reader.getByRole('button', { name: 'Reading settings' }).click();
   assert.equal(await reader.getByLabel('Theme').inputValue(), 'Kami');
-  await reader.getByLabel('Theme').selectOption('Kami Dark');
+  for (const theme of ['Dark', 'Light', 'Sepia', 'Kami', 'Kami Dark']) {
+    await reader.getByLabel('Theme').selectOption(theme);
+    const root = page.locator('html');
+    assert.equal(await background(root), await background(reader), theme);
+    assert.equal(await background(page.locator('body')), await background(reader), theme);
+    assert.equal(await root.evaluate((el) => getComputedStyle(el).colorScheme), theme.endsWith('Dark') ? 'dark' : 'light');
+  }
   await page.locator('.workspace.theme-kami-dark').waitFor();
   assert.equal(await background(reader), 'rgb(43, 39, 35)');
   await page.reload();
