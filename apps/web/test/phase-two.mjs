@@ -164,7 +164,7 @@ test('desktop source settings, OPML, alias rotation, incoming items and newslett
   await dialog.getByRole('button', { name: 'Regenerate address' }).click();
   await dialog.getByRole('button', { name: 'Regenerate', exact: true }).click();
   await dialog.locator('input[value="updated@example.invalid"]').waitFor();
-  assert.deepEqual(sources[1], { id: 'rss', kind: 'rss', address: 'https://example.invalid/feed.xml', title: 'Renamed feed', autoInbox: true });
+  assert.deepEqual(sources[1], { id: 'rss', kind: 'rss', address: 'https://example.invalid/feed.xml', title: 'Renamed feed', autoInbox: true, fetchFullContent: false });
   const file = '<opml version="2.0"><body/></opml>';
   const importing = page.waitForResponse((response) => response.url().endsWith('/feeds/opml') && response.request().method() === 'POST');
   await dialog.locator('input[type=file]').setInputFiles({ name: 'feeds.opml', mimeType: 'text/xml', buffer: Buffer.from(file) });
@@ -277,6 +277,93 @@ test('paging past auto-read rows does not skip the next unread article', async (
   await page.getByRole('button', { name: /Story 48/ }).waitFor();
   assert.equal(await page.getByRole('button', { name: /Story 49/ }).count(), 0);
 });
+
+for (const [device, width, height] of [['desktop', 1440, 900], ['mobile', 390, 844]]) {
+  test('RSS Full Content caches the article and retries with the browser on ' + device, async (t) => {
+    const article = { ...rssArticle, title: '沿著河岸散步', url: 'https://journal.example.org/walk', html: '<p>清晨的河岸，只有自行車與鳥鳴。這是本週的散步筆記。</p>' };
+    const web = { ...baseItem, id: 'web', kind: 'web', title: 'Field notes', url: 'https://example.org' };
+    const second = { ...article, id: 'second', title: '河畔日記', html: '<p>Next feed excerpt</p>', fullContentStatus: 'ready', fullHtml: '<p>Cached story</p>' };
+    const { page, items } = await fixture(t, { width, height }, { extraItems: [web, second, article], extraSources: [rssSource] });
+    const current = items.find((item) => item.id === article.id);
+    const calls = [];
+    await page.route('**/api/items/rss-article/full-content', (route) => {
+      calls.push(route.request().postDataJSON());
+      current.fullContentStatus = 'pending';
+      return route.fulfill({ status: 202, json: current });
+    });
+    const button = (name) => page.getByRole('button', { name, exact: true });
+    const toggle = button('Full Content');
+    const retry = button('Re-fetch with browser');
+    await page.getByRole('button', { name: /沿著河岸/ }).click();
+    await button('Reading settings').click();
+    await page.getByRole('main').getByLabel('Theme').selectOption('Kami Dark');
+    await button('Reading settings').click();
+    const capture = async (mode) => {
+      assert.ok(await page.locator('.reading-scroll').evaluate((el) => el.scrollWidth <= el.clientWidth));
+      if (process.env.SNATCH_SCREENSHOTS) await page.screenshot({ path: process.env.SNATCH_SCREENSHOTS + '/' + device + '-' + mode + '.png' });
+    };
+    await page.getByText(/清晨的河岸/).waitFor();
+    assert.equal(await toggle.getAttribute('aria-pressed'), 'false');
+    await capture('feed');
+    await toggle.press('Enter');
+    await page.getByText('Fetching full content...').waitFor();
+    current.fullHtml = '<p>天剛亮，我從橋下出發。穿過蘆葦叢，河面映著第一班列車的燈光。</p><h2>Morning light</h2><p>By the time I reached the bend, the mist had lifted. A heron stood perfectly still in the shallows.</p><button aria-label="Unsafe control"></button>';
+    current.fullContentStatus = 'ready';
+    await page.getByText('Morning light').waitFor();
+    assert.equal(await button('Unsafe control').count(), 0);
+    assert.equal(await toggle.getAttribute('aria-pressed'), 'true');
+    await capture('full');
+    await toggle.click();
+    await page.getByText(/清晨的河岸/).waitFor();
+    await toggle.click();
+    await page.getByText('Morning light').waitFor();
+    assert.deepEqual(calls, [{ browserOnly: false }]);
+    await retry.click();
+    await page.getByText('Fetching full content...').waitFor();
+    current.fullContentStatus = 'blocked';
+    await page.getByText(/Showing the last saved copy/).waitFor();
+    await page.getByText('Morning light').waitFor();
+    await toggle.click();
+    await page.getByText(/清晨的河岸/).waitFor();
+    await toggle.click();
+    await retry.click();
+    await page.getByText('Fetching full content...').waitFor();
+    assert.deepEqual(calls, [{ browserOnly: false }, { browserOnly: true }, { browserOnly: true }]);
+    if (device === 'mobile') await button('Back to list').click();
+    await page.getByRole('button', { name: /河畔日記/ }).click();
+    await page.getByText('Cached story').waitFor();
+    assert.equal(await toggle.getAttribute('aria-pressed'), 'true');
+    await toggle.click();
+    await page.getByText('Next feed excerpt').waitFor();
+    assert.equal(await toggle.getAttribute('aria-pressed'), 'false');
+    if (device === 'mobile') await button('Back to list').click();
+    await page.getByRole('button', { name: /Field notes/ }).click();
+    await retry.waitFor();
+    assert.equal(await toggle.count(), 0);
+    const request = page.waitForRequest('**/api/items/web/refetch');
+    await retry.click();
+    assert.equal((await request).method(), 'POST');
+  });
+
+  test('RSS Full Content settings apply only to RSS sources on ' + device, async (t) => {
+    const { page, sources } = await fixture(t, { width, height }, { extraSources: [{ ...rssSource, fetchFullContent: false }] });
+    await page.evaluate(() => localStorage.setItem('snatch:reader', JSON.stringify({ theme: 'Kami Dark' })));
+    await page.reload();
+    if (device === 'mobile') await page.getByRole('button', { name: 'Open navigation' }).press('Enter');
+    await page.getByRole('button', { name: 'Manage sources' }).click();
+    const dialog = page.getByRole('dialog');
+    const toggle = dialog.getByLabel('Full content');
+    assert.equal(await toggle.isChecked(), false);
+    await toggle.check();
+    const feed = dialog.locator('form.source-settings').filter({ has: page.getByLabel('Full content') });
+    await feed.getByRole('button', { name: 'Save settings' }).click();
+    await dialog.locator('input[name=fetchFullContent][checked]').waitFor();
+    assert.equal(sources[1].fetchFullContent, true);
+    assert.equal(sources[1].autoInbox, false);
+    await feed.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+    if (process.env.SNATCH_SCREENSHOTS) await page.screenshot({ path: process.env.SNATCH_SCREENSHOTS + '/' + device + '-sources.png' });
+  });
+}
 
 test('opening RSS marks it read once and keeps the Inbox reader open', async (t) => {
   const webArticle = { ...baseItem, id: 'web-article', kind: 'web', title: 'Saved web article', sourceId: null };

@@ -120,6 +120,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   const [panel, setPanel] = useState<Panel>('list');
   const [id, setId] = useState<string>();
   const [dialog, setDialog] = useState<Dialog>();
+  const [detailVersion, setDetailVersion] = useState(0);
   const [version, setVersion] = useState(0);
   const [tagsVersion, setTagsVersion] = useState(0);
   const [listVersion, setListVersion] = useState(0);
@@ -156,7 +157,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   const itemsPath = '/items?' + params;
   const [list, updateList] = useResource<ItemMetadata[]>(itemsPath, version + listVersion,
     !singlePane || panel === 'list' ? pendingPoll ? 2200 : 5000 : 0, ended, inbox ? listScope : undefined, inbox ? mergeInboxRows : undefined);
-  const [detail, updateDetail] = useResource<Item>(id ? itemPath(id) : null, version, pendingPoll ? 2200 : 0, ended);
+  const [detail, updateDetail] = useResource<Item>(id ? itemPath(id) : null, version + detailVersion, pendingPoll ? 2200 : 0, ended);
   const [tagList] = useResource<string[]>('/tags', version + tagsVersion, 0, ended);
   const [sourceList] = useResource<Source[]>('/feeds', version, 0, ended);
   const [alias] = useResource<EmailAlias>(dialog === 'sources' ? '/email/alias' : null, version, 0, ended);
@@ -197,7 +198,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
     if (drawerOpen) navClose.current?.focus();
   }, [drawerOpen]);
 
-  useEffect(() => { setPendingPoll(item?.status === 'pending' || !!items?.some((entry) => entry.status === 'pending')); }, [item, items]);
+  useEffect(() => { setPendingPoll(item?.fullContentStatus === 'pending' || item?.status === 'pending' || !!items?.some((entry) => entry.status === 'pending')); }, [item, items]);
 
   const refresh = useCallback(() => setVersion((value) => value + 1), []);
 
@@ -297,6 +298,14 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
       const count = updatedCount === 1 ? '1 item' : updatedCount + ' items';
       setNotice(updatedCount === 0 ? 'No unread items.' : count + ' marked as read.');
     });
+  }
+
+  function fetchFullContent(browserOnly: boolean) {
+    if (!item) return;
+    void run(async () => {
+      await write(itemPath(item.id) + '/full-content', 'POST', { browserOnly });
+      setDetailVersion((value) => value + 1);
+    }, false);
   }
 
   function patch(value: Triage) {
@@ -483,7 +492,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
         {pageOffsets.length > 1 && <button className="quiet-button" onClick={() => setPageOffsets((pages) => pages.slice(0, -1))}>Previous page</button>}
         {data(list)?.length === pageSize + 1 && <button className="quiet-button" onClick={() => setPageOffsets((pages) => [...pages, offset + (inbox ? unreadCount : pageSize)])}>Next page</button>}
       </section>
-      {item ? <Reader key={item.id} item={item} prefs={prefs} changePreferences={changePreferences} busy={busy} back={showList} patch={patch} tags={() => showDialog('tags')} paste={() => showDialog('paste')} movedFocus={panel === 'reader'} ended={ended} refetch={() => void run(async () => { await write(itemPath(item.id) + '/refetch', 'POST'); setNotice('Browser fetch requested.'); })} /> : <main className="reader placeholder" aria-label="Reader">
+      {item ? <Reader key={item.id} item={item} prefs={prefs} changePreferences={changePreferences} busy={busy} back={showList} patch={patch} fetchFullContent={fetchFullContent} tags={() => showDialog('tags')} paste={() => showDialog('paste')} movedFocus={panel === 'reader'} ended={ended} refetch={() => void run(async () => { await write(itemPath(item.id) + '/refetch', 'POST'); setNotice('Browser fetch requested.'); })} /> : <main className="reader placeholder" aria-label="Reader">
         {id && <button className="icon-button mobile-only reader-back" aria-label="Back to list" onClick={showList}><Icon name="left" /></button>}
         {detail && 'error' in detail ? <div><ErrorMessage message={detail.error} /><button className="button" onClick={refresh}>Try again</button></div> : id ? <p role="status">Opening item...</p> : <div className="reader-empty"><div className="book-ornament"><Icon name="book" size="hero" /></div><h2>Choose something to read</h2><p>Open an item from your list or add something new.</p><div className="actions"><button className="button" onClick={() => showDialog('save')}>Save a link</button><button className="button" onClick={() => showDialog('book')}>Add a book</button></div></div>}
       </main>}

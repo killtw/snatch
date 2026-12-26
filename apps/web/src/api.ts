@@ -7,6 +7,7 @@ export interface Source {
   address: string;
   title: string;
   autoInbox: boolean;
+  fetchFullContent: boolean;
 }
 
 export type EmailAlias = { address: string | null };
@@ -36,9 +37,12 @@ export interface Item {
   status: 'pending' | 'ready' | 'blocked';
   html: string;
   markdown: string;
+  fullContentStatus?: Item['status'] | null;
+  fullHtml?: string;
+  fullMarkdown?: string;
 }
 
-export type ItemMetadata = Omit<Item, 'html' | 'markdown'>;
+export type ItemMetadata = Omit<Item, 'html' | 'markdown' | 'fullHtml' | 'fullMarkdown' | 'fullContentStatus'>;
 export type Triage = Partial<Pick<Item, 'location' | 'isRead' | 'tags'>>;
 export type Session = { user: { email: string } | null; allowSignup: boolean };
 
