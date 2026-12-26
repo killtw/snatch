@@ -389,6 +389,15 @@ test('Kami is the whole workspace default and themes persist across desktop and 
   assert.equal(await background(toolbar), 'rgb(239, 238, 229)');
   await reader.getByRole('button', { name: 'Reading settings' }).click();
   assert.equal(await reader.getByLabel('Theme').inputValue(), 'Kami');
+  await reader.getByLabel('Theme').selectOption('Kami Dark');
+  await page.locator('.workspace.theme-kami-dark').waitFor();
+  assert.equal(await background(reader), 'rgb(43, 39, 35)');
+  await page.reload();
+  await list.getByRole('button', { name: /Newsletter example/ }).click();
+  assert.equal(await background(nav), 'rgb(25, 23, 21)');
+  assert.equal(await background(list), 'rgb(34, 31, 28)');
+  await reader.getByRole('button', { name: 'Reading settings' }).click();
+  assert.equal(await reader.getByLabel('Theme').inputValue(), 'Kami Dark');
   await reader.getByLabel('Theme').selectOption('Dark');
   assert.equal(await background(nav), 'rgb(53, 65, 55)');
   assert.equal(await background(list), 'rgb(41, 51, 44)');

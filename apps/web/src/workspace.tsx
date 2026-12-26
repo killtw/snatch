@@ -394,7 +394,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   }
   const shown = { save: 'Save a link', paste: 'Paste article text', tags: 'Edit tags' };
 
-  return <div className={'workspace theme-' + prefs.theme.toLowerCase() + (drawerOpen ? ' nav-open' : '')} data-panel={panel} onDragEnter={fileDrag} onDragOver={fileDrag} onDragLeave={fileDrag} onDrop={fileDrag}>
+  return <div className={'workspace theme-' + prefs.theme.toLowerCase().replaceAll(' ', '-') + (drawerOpen ? ' nav-open' : '')} data-panel={panel} onDragEnter={fileDrag} onDragOver={fileDrag} onDragLeave={fileDrag} onDrop={fileDrag}>
     <aside id="library-navigation" className="sidebar" aria-label="Library navigation" inert={drawerLayout && !drawerOpen}>
       <div className="sidebar-heading"><Brand /><button ref={navClose} className="icon-button drawer-only" aria-label="Back to list" onClick={closeDrawer}><Icon name="close" /></button></div>
       <div className="save-actions"><button className="button primary save" onClick={() => showDialog('save')}><Icon name="plus" />Save a link</button><button className="button save" onClick={() => showDialog('book')}><Icon name="book" />Add a book</button></div>
