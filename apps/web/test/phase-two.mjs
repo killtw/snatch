@@ -266,6 +266,18 @@ test('paging reaches older items and returns to the first page', async (t) => {
   assert.equal(listQueries.at(-1).get('offset'), '0');
 });
 
+test('paging past auto-read rows does not skip the next unread article', async (t) => {
+  const articles = Array.from({ length: 50 }, (_, i) => ({ ...rssArticle, id: String(i), title: 'Story ' + i }));
+  const { page } = await fixture(t, undefined, { extraItems: articles });
+  await page.getByRole('button', { name: /Story 49/ }).click();
+  await page.getByText('49 unread', { exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Next page' }).click();
+  await page.getByRole('button', { name: /Newsletter example/ }).waitFor();
+  await page.getByRole('button', { name: 'Previous page' }).click();
+  await page.getByRole('button', { name: /Story 48/ }).waitFor();
+  assert.equal(await page.getByRole('button', { name: /Story 49/ }).count(), 0);
+});
+
 test('opening RSS marks it read once and keeps the Inbox reader open', async (t) => {
   const webArticle = { ...baseItem, id: 'web-article', kind: 'web', title: 'Saved web article', sourceId: null };
   const article = { ...rssArticle, html: '<p>Full RSS text</p>' };
@@ -280,7 +292,10 @@ test('opening RSS marks it read once and keeps the Inbox reader open', async (t)
   assert.equal(listQueries.at(-1).get('fields'), 'summary');
   const start = requests.length;
   await rss.click();
-  await rss.waitFor({ state: 'detached' });
+  await markUnread.waitFor();
+  assert.equal(await rss.count(), 1);
+  assert.equal(await rss.getAttribute('aria-current'), 'true');
+  assert.doesNotMatch(await rss.textContent(), /Unread/);
   await reader.getByText('Full RSS text').waitFor();
   const paths = requests.slice(start).map((url) => new URL(url).pathname + new URL(url).search);
   assert.deepEqual(paths.filter((path) => /^\/api\/(items|tags|feeds)/.test(path)), [
@@ -306,6 +321,42 @@ test('opening RSS marks it read once and keeps the Inbox reader open', async (t)
   await markUnread.waitFor();
   await rss.getByText('Unread', { exact: true }).waitFor({ state: 'detached' });
   assert.deepEqual(patches, [{ id: 'rss-article', isRead: true }, { id: 'rss-article', isRead: false }, { id: 'rss-article', isRead: true }]);
+});
+
+test('Inbox keeps auto-read rows in order across navigation and polling until leaving the list', async (t) => {
+  const second = { ...rssArticle, id: 'second', title: '另一篇 RSS' };
+  const { page, items } = await fixture(t, { width: 1440, height: 900 }, {
+    extraItems: [second, rssArticle], extraSources: [rssSource],
+  });
+  const list = page.getByRole('region', { name: 'Reading list' });
+  const nav = page.getByRole('complementary', { name: 'Library navigation' });
+  const rows = list.getByRole('listitem');
+  const first = list.getByRole('button', { name: /RSS article/ });
+  await first.click();
+  await list.getByText('4 unread', { exact: true }).waitFor();
+  await page.keyboard.press('j');
+  await page.getByRole('heading', { name: second.title }).waitFor();
+  await list.getByText('3 unread', { exact: true }).waitFor();
+  await page.keyboard.press('k');
+  await page.getByRole('heading', { name: rssArticle.title }).waitFor();
+  items.find((item) => item.id === newsletter.id).title = 'Updated newsletter';
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole('button', { name: 'Back to list' }).click();
+  await list.getByText('Updated newsletter').waitFor();
+  await page.setViewportSize({ width: 1440, height: 900 });
+  assert.equal(await first.getAttribute('aria-current'), 'true');
+  assert.match(await rows.nth(0).textContent(), /RSS article/);
+  assert.match(await rows.nth(1).textContent(), /另一篇 RSS/);
+  assert.equal(await rows.getByText('Unread', { exact: true }).count(), 3);
+
+  await nav.getByRole('button', { name: 'Feed', exact: true }).click();
+  await list.getByRole('heading', { name: 'Feed' }).waitFor();
+  await first.waitFor();
+  assert.doesNotMatch(await first.textContent(), /Unread/);
+  await nav.getByRole('button', { name: 'Inbox' }).click();
+  await list.getByText('3 unread', { exact: true }).waitFor();
+  assert.equal(await rows.count(), 3);
+  assert.equal(await first.count(), 0);
 });
 
 test('Feed and RSS source bulk read honor their scopes, refresh unread badges, and hide during search', async (t) => {
