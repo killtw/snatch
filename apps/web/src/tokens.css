@@ -66,7 +66,7 @@
   --title: 3rem;
   --gutter: var(--space-12);
 }
-.theme-kami { color-scheme: light; }
+.theme-kami, .theme-light, .theme-sepia { color-scheme: light; }
 .theme-kami-dark { color-scheme: dark; --paper: #2b2723; --panel: #221f1c; --soft: #191715; --ink: #ede4d5; --muted: #bdb09e; --line: #7b7064; --accent: #f4c58e; --on-accent: #302014; --error: #ffa99a; --scrim: #100c09ad; }
 .theme-light { --ink: #252e29; --muted: #58635a; --paper: #f8f7f2; --panel: #f0f0e9; --soft: #e4ebe0; --line: #d9dcd3; --accent: #2b4338; --on-accent: #f4f6ed; }
 .theme-dark { color-scheme: dark; --scrim: #070907a6; --ink: #e8eae1; --muted: #b1bfb2; --paper: #202722; --panel: #29332c; --soft: #354137; --line: #49564b; --accent: #d3e7b6; --on-accent: #243121; --error: #ffb4a7; }
