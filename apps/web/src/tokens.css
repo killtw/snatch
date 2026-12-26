@@ -1,4 +1,6 @@
 :root {
+  --mono: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  --code-size: .875em;
   --serif: 'Source Han Serif TC', 'Noto Serif CJK TC', 'Songti TC', 'PMingLiU', Charter, Georgia, serif;
   --reading-leading: 1.55;
   --reading-tracking: .02em;
