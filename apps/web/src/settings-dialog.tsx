@@ -56,7 +56,7 @@ function SettingsResource<T>({ load, children, ended }: { load: (signal: AbortSi
   return children(result.data);
 }
 
-export type AiConfig = { baseUrl: string | null; chatModel: string | null; embeddingModel: string | null; keyConfigured: boolean; autoSummarize: boolean; autoTag: boolean };
+export type AiConfig = { baseUrl: string | null; chatModel: string | null; keyConfigured: boolean; autoSummarize: boolean; autoTag: boolean };
 const aiPath = '/ai/config';
 export const loadAiConfig = (signal: AbortSignal) => api<AiConfig>(aiPath, { signal, cache: 'no-store' });
 
@@ -67,7 +67,7 @@ function AiSettings({ initial, busy, run, onConfig }: { onConfig: (config: AiCon
   function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const clear = (event.nativeEvent as SubmitEvent).submitter?.getAttribute('name') === 'clear';
-    if (clear && !window.confirm('Clear the AI provider, models, API key and automatic actions?')) return;
+    if (clear && !window.confirm('Clear the AI provider, chat model, API key and automatic actions?')) return;
     const form = event.currentTarget;
     const fields = new FormData(form);
     const key = form.elements.namedItem('apiKey') as HTMLInputElement;
@@ -75,9 +75,9 @@ function AiSettings({ initial, busy, run, onConfig }: { onConfig: (config: AiCon
     setSaved(false);
     run(async () => {
       const next = await write<AiConfig>(aiPath, 'PUT', clear ? {
-        baseUrl: null, chatModel: null, embeddingModel: null, autoSummarize: false, autoTag: false,
+        baseUrl: null, chatModel: null, autoSummarize: false, autoTag: false,
       } : {
-        baseUrl: empty('baseUrl'), chatModel: empty('chatModel'), embeddingModel: empty('embeddingModel') || null,
+        baseUrl: empty('baseUrl'), chatModel: empty('chatModel'),
         ...(key.value.trim() ? { apiKey: key.value.trim() } : {}),
         autoSummarize: fields.has('autoSummarize'), autoTag: fields.has('autoTag'),
       });
@@ -85,7 +85,7 @@ function AiSettings({ initial, busy, run, onConfig }: { onConfig: (config: AiCon
       setConfig(next);
       onConfig(next);
       setSaved(true);
-    }, 'Could not save AI settings. Check the provider URL, models, and API key.');
+    }, 'Could not save AI settings. Check the provider URL, chat model, and API key.');
   }
   return <section className="source-section" aria-labelledby="provider-heading">
     <h3 id="provider-heading">OpenAI-compatible provider</h3>
@@ -93,7 +93,6 @@ function AiSettings({ initial, busy, run, onConfig }: { onConfig: (config: AiCon
       <fieldset disabled={busy}>
         <label>Provider base URL<input name="baseUrl" type="url" defaultValue={config.baseUrl ?? ''} placeholder="https://api.openai.com/v1" required /></label>
         <label>Chat model<input name="chatModel" defaultValue={config.chatModel ?? ''} required /></label>
-        <label>Embedding model (optional)<input name="embeddingModel" defaultValue={config.embeddingModel ?? ''} /></label>
         <label>API key<input name="apiKey" type="password" autoComplete="new-password" aria-describedby="api-key-help" /></label>
         <p id="api-key-help">{config.keyConfigured ? 'API key configured. Leave this field blank to keep it.' : 'No API key configured.'}</p>
         <label className="source-toggle"><input name="autoSummarize" type="checkbox" defaultChecked={config.autoSummarize} /> Automatically summarize new Inbox items</label>

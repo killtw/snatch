@@ -504,7 +504,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
         </div>
         {!list && <p className="list-state" role="status">Loading items...</p>}
         {list && 'error' in list && <div className="list-state"><ErrorMessage message={list.error} /><button className="button" onClick={refresh}>Try again</button></div>}
-        {items?.length === 0 && <div className="list-state empty-list"><Icon name={query ? 'search' : selectedSource ? 'feed' : section?.id || 'tag'} size="large" /><h2>{query ? 'No matching items' : 'No items here'}</h2><p>{query ? 'Try a different search term.' : selectedSource ? 'Items from this source will appear here.' : section?.empty || 'Items with this tag will appear here.'}</p></div>}
+        {items?.length === 0 && <div className="list-state empty-list"><Icon name={query ? 'search' : selectedSource ? 'feed' : section?.id || 'tag'} size="large" /><h2>{query ? 'No matching items' : 'No items here'}</h2><p>{query ? 'Try part of a title, URL, or book author name.' : selectedSource ? 'Items from this source will appear here.' : section?.empty || 'Items with this tag will appear here.'}</p></div>}
         {!!items?.length && <ul className="rows">
           {items.map((entry) => <li key={entry.id}>
             <button className="item-row" aria-current={id === entry.id ? 'true' : undefined} onClick={() => open(entry.id)}>

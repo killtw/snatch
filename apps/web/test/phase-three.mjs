@@ -7,7 +7,10 @@ const baseItem = { kind: 'web', url: '', location: 'inbox', isRead: false, progr
 const timestamp = '2026-12-17T14:00:00.000Z';
 
 async function fixture(t, viewport, configured = false, configFailures = []) {
-  const server = await createServer({ server: { host: '127.0.0.1', port: 0, proxy: {} } });
+  const server = await createServer({
+    configFile: false, envDir: false, cacheDir: 'node_modules/.vite-phase-three',
+    server: { host: '127.0.0.1', port: 0 },
+  });
   await server.listen();
   t.after(() => server.close());
   const browser = await chromium.launch();
@@ -15,7 +18,7 @@ async function fixture(t, viewport, configured = false, configFailures = []) {
   const page = await browser.newPage({ viewport });
   page.setDefaultTimeout(6000);
   const items = [{ ...baseItem, id: 'one', title: 'First article', tags: ['existing'] }, { ...baseItem, id: 'two', title: 'Second article', tags: [] }];
-  let config = { baseUrl: configured ? 'http://localhost:11434/v1' : null, chatModel: configured ? 'local' : null, embeddingModel: null, autoSummarize: false, autoTag: false, keyConfigured: false };
+  let config = { baseUrl: configured ? 'http://localhost:11434/v1' : null, chatModel: configured ? 'local' : null, autoSummarize: false, autoTag: false, keyConfigured: false };
   let token;
   let target;
   let deliveries = [];
@@ -99,20 +102,20 @@ test('BYOK sends write-only API key, keeps it on blank updates, and shows saved 
   const dialog = page.getByRole('dialog');
   await dialog.getByLabel('Provider base URL').fill('https://provider.example.invalid/v1');
   await dialog.getByLabel('Chat model').fill('chat-model');
-  await dialog.getByLabel('Embedding model (optional)').fill('embed-model');
   const key = dialog.getByLabel('API key', { exact: true });
-  await key.fill('fixture-only-api-key');
+  const fixtureKey = 'fixture-only-api-key';
+  await key.fill(fixtureKey);
   await dialog.getByLabel('Automatically summarize new Inbox items').check();
   await button(dialog, 'Save AI settings').click();
   await dialog.getByText('AI settings saved.').waitFor();
   assert.equal(await key.inputValue(), '');
-  assert.deepEqual(writes.at(-1), { path: '/api/ai/config', method: 'PUT', data: { baseUrl: 'https://provider.example.invalid/v1', chatModel: 'chat-model', embeddingModel: 'embed-model', apiKey: 'fixture-only-api-key', autoSummarize: true, autoTag: false } });
+  assert.deepEqual(writes.at(-1), { path: '/api/ai/config', method: 'PUT', data: { baseUrl: 'https://provider.example.invalid/v1', chatModel: 'chat-model', apiKey: fixtureKey, autoSummarize: true, autoTag: false } });
 
   await button(dialog, 'Close dialog').click();
   await button(page, 'Settings').click();
   await dialog.getByText('API key configured. Leave this field blank to keep it.').waitFor();
   assert.equal(await key.inputValue(), '');
-  assert.equal(await dialog.getByLabel('Embedding model (optional)').inputValue(), 'embed-model');
+  assert.equal(await dialog.getByLabel('Chat model').inputValue(), 'chat-model');
   await dialog.getByLabel('Automatically tag new Inbox items').check();
   await button(dialog, 'Save AI settings').click();
   await dialog.getByText('AI settings saved.').waitFor();
@@ -294,7 +297,7 @@ test('tag edits and suggestions are locked while saving', { timeout: 15000 }, as
 
 for (const theme of ['Kami', 'Kami Dark']) {
   test('reader AI follows keyless settings without reloading in ' + theme, async (t) => {
-    const { page } = await fixture(t, { width: 1440, height: 900 });
+    const { page, writes } = await fixture(t, { width: 1440, height: 900 });
     const requests = [];
     await page.route('**/api/ai/items/**', (route) => {
       const request = route.request();
@@ -352,6 +355,7 @@ for (const theme of ['Kami', 'Kami Dark']) {
     page.once('dialog', (confirmation) => confirmation.accept());
     await click('Clear AI settings');
     await dialog.getByText('AI settings saved.').waitFor();
+    assert.deepEqual(writes.at(-1), { path: '/api/ai/config', method: 'PUT', data: { baseUrl: null, chatModel: null, autoSummarize: false, autoTag: false } });
     await click('Close dialog');
     const afterClear = requests.length;
     await hidden(afterClear);

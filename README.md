@@ -1,15 +1,27 @@
 # snatch
 
-Save a URL to your inbox, read the article, and move it to Later or Archive. Search the stored text in English or Traditional Chinese. See [SPEC.md](SPEC.md) for the full roadmap.
+Save a URL to your inbox, read the article, and move it to Later or Archive. Filter by title, URL or book author. The web list, API `q` and MCP use case-insensitive literal substrings. Article bodies and tags are outside this filter. Use the tag filter for tags. See [SPEC.md](SPEC.md) for the full roadmap.
 
 ## Start the reader
 
 1. Copy the blank settings in `.env.example` to `.env`.
-2. Set `POSTGRES_PASSWORD` to a random URL-safe string. Set `ADMIN_EMAIL` and `ADMIN_PASSWORD` for the first account.
+2. Set `ADMIN_EMAIL` and `ADMIN_PASSWORD` for the first account.
 3. Run `docker compose up -d --build`. The first start creates the database schema and seeds the admin.
 4. Open <http://localhost:3000> and sign in. Save a URL to start reading.
 
-Compose binds the app to loopback. Put an HTTPS reverse proxy in front of it for remote access. The database and browser have separate internal networks. PostgreSQL stores articles, progress, sessions, tokens, and queued jobs in the `postgres-data` volume.
+Compose binds the app to loopback. Put an HTTPS reverse proxy in front of it for remote access. The browser runs on an internal network. The app stores SQLite at `/data/snatch.db` on the existing `book-data` volume. Use a local filesystem that supports WAL and a single app instance. Back up the whole volume with the app stopped. For online database backups, use SQLite's backup API to include committed WAL changes.
+
+## Move an existing installation from PostgreSQL
+
+Merging to `main` triggers Arcane on `machine`. Karl must approve the cutover after validating the import and before merging. Starting the app with an empty database creates a new installation.
+
+1. Rehearse on an isolated restore at PostgreSQL migration `013_ai_full_content`. Record the current app and browser image digests, Compose configuration and actual volume names. Confirm free space for backups, the SQLite file and its WAL.
+2. Schedule maintenance. Pause automatic updates, incoming traffic and email forwarding. Stop every old app instance and worker. Leave PostgreSQL available to the importer. Back up PostgreSQL and the entire `book-data` volume, verify the backups and retain the original encryption key separately.
+3. Before maintenance, build the importer on the Docker host from the reviewed revision with `docker build --target build -t snatch-import:reviewed .`. Identify the old Compose project's internal database network and create an empty, private staging directory. Run the importer container on that network using the service hostname `postgres` on port 5432. Supply `SOURCE_DATABASE_URL` through the operator's secret manager with read-only access. Set `OLD_DB_NETWORK` and `STAGING_DIR` to that network name and the absolute staging directory. Run `docker run --rm --network "$OLD_DB_NETWORK" -e SOURCE_DATABASE_URL -e TARGET_DATABASE_PATH=/stage/snatch.db -v "$STAGING_DIR:/stage" snatch-import:reviewed pnpm --filter @snatch/api exec tsx scripts/migrate-pg-to-sqlite.ts`. For a local rehearsal with direct database access, use Node 24, run `pnpm install --frozen-lockfile` and supply both variables to the same pnpm command. The importer uses the development dependency `pg`. The production image contains only the API runtime.
+4. Require a successful exit, matching counts for each retained table, and passing integrity and foreign-key checks. The importer excludes search indexes, vectors, embedding settings and embedding jobs. It copies pending deliveries and AI state with triggers suspended to avoid creating duplicate work. On failure keep traffic paused and retry with a fresh target after correcting the cause.
+5. Install the closed database as `snatch.db` at the root of the existing `book-data` volume alongside `books/`. Check for conflicting database or WAL files first. Give the image's `node` user read/write access to the file and directory. Preserve the volume mapping and `APP_ENCRYPTION_KEY`. Update the Arcane stack to the two-service Compose configuration. Keep the old PostgreSQL volume and backup for rollback.
+6. After approval, merge and allow one deployment of the reviewed images. Check the mounted database path, existing login and sessions, tenant counts, saved items, tags, book files, feeds, inbound mail, AI settings, MCP and webhook queue before reopening traffic. Resume forwarding and updates.
+7. For rollback, pause traffic and stop the new app. Archive its complete volume. Reconcile any writes and external deliveries since cutover before restarting the pinned old stack with the original PostgreSQL database and matching books. Verify access before reopening traffic.
 
 ## Run published images
 
@@ -44,25 +56,25 @@ Configure one email provider:
 
 ## Read books
 
-Upload or drop a PDF or EPUB, or import its HTTP(S) URL. Open the book from Inbox. The worker extracts searchable text, title, author and available cover. The reader restores the PDF page or EPUB CFI when you reopen it.
+Upload or drop a PDF or EPUB, or import its HTTP(S) URL. Open the book from Inbox. The worker extracts text for AI, title, author and available cover. The reader restores the PDF page or EPUB CFI when you reopen it.
 
-`MAX_UPLOAD_MB` defaults to 100 and applies to URL imports and uploads. Configure the same request size at your reverse proxy. Compose stores originals and covers in the `book-data` volume. Include it alongside PostgreSQL in backups. Outside Compose, set `STORAGE_DIR` to a directory writable by the API account and install Poppler's command-line tools.
+`MAX_UPLOAD_MB` defaults to 100 and applies to URL imports and uploads. Configure the same request size at your reverse proxy. Compose stores originals and covers in the `book-data` volume. Outside Compose, set `STORAGE_DIR` to a directory writable by the API account and install Poppler's command-line tools.
 
 ## Develop and verify
 
-Use Node.js 24 and pnpm 10.32.1. Run `pnpm install --frozen-lockfile`, then `pnpm typecheck`, `pnpm lint`, `pnpm test`, and `pnpm build`. Set `TEST_DATABASE_URL` to a disposable PostgreSQL database with permission to create schemas and the `pg_trgm` extension to run the database tests.
+Use Node.js 24 and pnpm 10.32.1. Run `pnpm install --frozen-lockfile`, then `pnpm typecheck`, `pnpm lint`, `pnpm test`, and `pnpm build`. Tests use isolated SQLite databases. Set `STORAGE_DIR` (default `/data`) to a writable directory for local runs. `DATABASE_PATH` defaults to `snatch.db` in that directory. The app uses `node:sqlite` on Node 24 to avoid native addon builds. Statements run synchronously, so keep transactions short and perform network work outside them.
 
-The CI workflow also builds the three Compose services and saves a JavaScript-rendered article through the HTTP API. It runs `scripts/smoke.mjs` inside the disposable app container so the worker can reach its loopback fixture. The smoke test uses multi-tenant signup and private fetching.
+The CI workflow also builds both Compose services and saves a JavaScript-rendered article through the HTTP API. It runs `scripts/smoke.mjs` inside the disposable app container so the worker can reach its loopback fixture. The smoke test uses multi-tenant signup and private fetching.
 
 For an HTTPS reverse proxy, preserve the public Host header and overwrite X-Forwarded-Proto with the scheme used by the client. The API uses it for secure cookies and origin checks.
 
 With signup disabled in multi-tenant mode, run `docker compose exec -T app node dist/create-user.js reader@example.org` with the new password on standard input. Signed-in users can create a PAT with `POST /api/tokens` and a JSON body containing `name` and `scope`. The response includes the token once. Use `GET /api/tokens` to list tokens and `DELETE /api/tokens/:id` to revoke one.
 
-## AI and semantic search
+## AI
 
-Set `APP_ENCRYPTION_KEY` to the base64 encoding of 32 random bytes before saving provider credentials or creating webhook targets. Keep this key with your deployment secrets and back it up separately from PostgreSQL. Changing it makes existing encrypted credentials unreadable.
+Set `APP_ENCRYPTION_KEY` to the base64 encoding of 32 random bytes before saving provider credentials or creating webhook targets. Keep this key with your deployment secrets and back it up separately from the data volume. Changing it makes existing encrypted credentials unreadable.
 
-In Settings, enter the provider's OpenAI-compatible base URL, chat model and API key. Use HTTPS when supplying a key. HTTP with a key is supported only on literal loopback with private fetch enabled. Open an item and expand its AI panel to summarize it, ask a question or request tags. These actions send item content to your configured provider. Enable the inbox automation settings to run summary or tag jobs when an item enters Inbox. An optional embedding model enables indexing and hybrid search for your tenant. PostgreSQL must have the vector extension available, including when you run the API outside Compose.
+In Settings, enter the provider's OpenAI-compatible base URL, chat model and API key. Use HTTPS when supplying a key. HTTP with a key is supported only on literal loopback with private fetch enabled. Open an item and expand its AI panel to summarize it, ask a question or request tags. These actions send item content to your configured provider. Enable the inbox automation settings to run summary or tag jobs when an item enters Inbox.
 
 ## Connect an MCP client
 

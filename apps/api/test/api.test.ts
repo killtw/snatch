@@ -2,16 +2,17 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import pg from 'pg';
 import { createApp } from '../src/app.js';
 import { createToken, seedAdmin } from '../src/auth.js';
-import { migrate } from '../src/db.js';
+import { Database, migrate } from '../src/db.js';
 import type { Item } from '../src/items.js';
 import { workOne } from '../src/worker.js';
 
-const connectionString = process.env.TEST_DATABASE_URL;
 const config = { singleUser: false, autoLogin: false, allowSignup: true };
 const password = 'fixture-password';
 const url = 'https://example.com/article';
@@ -63,29 +64,19 @@ async function ids(response: Response | Promise<Response>) {
   return (await result.json() as Item[]).map(({ id }) => id);
 }
 
-test('PostgreSQL API and ingestion worker', { timeout: 15_000, skip: connectionString ? false : 'set TEST_DATABASE_URL to a dedicated PostgreSQL database' }, async (t) => {
-  const control = new pg.Pool({ connectionString });
-  const schema = 'snatch_test_' + randomUUID().replaceAll('-', '');
-  const db = new pg.Pool({ connectionString, options: '-c search_path=' + schema + ',public' });
-  t.after(async () => {
-    await db.end();
-    try {
-      await control.query('DROP SCHEMA IF EXISTS ' + schema + ' CASCADE');
-    } finally {
-      await control.end();
-    }
-  });
-  await control.query('CREATE SCHEMA ' + schema);
+test('SQLite API and ingestion worker', { timeout: 15_000 }, async (t) => {
+  const db = new Database(':memory:');
+  t.after(() => db.end());
   await migrate(db);
   await migrate(db);
   const app = createApp(db, config);
 
   await t.test('migrations replace the creation-time index with the unread inbox index', async () => {
     const { rows } = await db.query(
-      `SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'items'
-       AND indexname IN ('items_tenant_created', 'items_inbox_unread')`,
+      `SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'items'
+       AND name IN ('items_tenant_created', 'items_inbox_unread')`,
     );
-    assert.deepEqual(rows, [{ indexname: 'items_inbox_unread' }]);
+    assert.deepEqual(rows, [{ name: 'items_inbox_unread' }]);
   });
 
   await t.test('signup, login, logout and the disabled-signup policy', async () => {
@@ -123,8 +114,8 @@ test('PostgreSQL API and ingestion worker', { timeout: 15_000, skip: connectionS
     const cookie = await register(app, email);
     const expired = await db.query(
       `INSERT INTO sessions (token_hash, tenant_id, user_id, expires_at)
-       SELECT $1, tenant_id, id, now() - interval '1 day' FROM users WHERE email = $2`,
-      [randomUUID(), email],
+       SELECT $1, tenant_id, id, $3 FROM users WHERE email = $2`,
+      [randomUUID(), email, new Date('2000-01-01T00:00:00.000Z')],
     );
     assert.equal(expired.rowCount, 1);
 
@@ -139,11 +130,18 @@ test('PostgreSQL API and ingestion worker', { timeout: 15_000, skip: connectionS
     assert.deepEqual(await (await request(app, '/auth/me', { cookie })).json(), { user: { email }, allowSignup: true });
   });
 
-  await t.test('operators can provision an account with signup disabled', async () => {
-    const closed = createApp(db, { ...config, allowSignup: false });
+  await t.test('operators can provision an account with signup disabled', async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), 'snatch-create-user-'));
+    const databasePath = join(directory, 'test.sqlite');
+    const provisionedDb = new Database(databasePath);
+    t.after(async () => {
+      await provisionedDb.end();
+      await rm(directory, { recursive: true, force: true });
+    });
+    const closed = createApp(provisionedDb, { ...config, allowSignup: false });
     const email = 'provisioned@example.com';
     const child = spawn(process.execPath, ['--import', 'tsx', 'src/create-user.ts', email], {
-      env: { DATABASE_URL: connectionString, PGOPTIONS: '-c search_path=' + schema + ',public', SINGLE_USER_MODE: 'false' },
+      env: { DATABASE_PATH: databasePath, SINGLE_USER_MODE: 'false' },
       stdio: ['pipe', 'ignore', 'pipe'],
     });
     let stderr = '';
@@ -171,14 +169,14 @@ test('PostgreSQL API and ingestion worker', { timeout: 15_000, skip: connectionS
     assert.equal((await request(multi, '/items')).status, 401);
   });
 
-  await t.test('reader changes, FTS and Chinese substring search stay within the tenant', async () => {
+  await t.test('reader changes and literal title and URL search stay within the tenant', async () => {
     const a = await register(app, 'reader-a@example.com');
     const b = await register(app, 'reader-b@example.com');
     assert.equal((await request(app, '/items', { method: 'POST', cookie: a, body: { url: 'file:///fixture' } })).status, 400);
     assert.equal((await request(app, '/items', { method: 'POST', cookie: a, body: { url: 'https://user@example.com/' } })).status, 400);
     const first = await save(app, a);
     const other = await save(app, b);
-    assert.deepEqual(await readItem(app, a, first), {
+    assert.deepEqual(await readItem(app, a, first.toUpperCase()), {
       id: first, kind: 'web', sourceId: null, url, title: url, publishedAt: null, status: 'pending', location: 'inbox', isRead: false, progress: 0, tags: [], html: '', markdown: '',
     });
     const path = '/items/' + first;
@@ -198,12 +196,17 @@ test('PostgreSQL API and ingestion worker', { timeout: 15_000, skip: connectionS
     assert.deepEqual([item.location, item.isRead, item.tags, item.progress, item.status], ['later', true, ['news'], 0.5, 'ready']);
     assert.equal(item.html, '<p>Expert guidance on PostgreSQL and Unicode<br>A &lt;b&gt;literal&lt;/b&gt; &amp; \u81fa\u7063\u6b63\u9ad4\u4e2d\u6587</p>');
     assert.ok(item.markdown.includes('\\<b\\>'));
-    assert.deepEqual(await ids(request(app, '/items?location=later&tag=news&q=unicode%20postgresql', { cookie: a })), [first]);
-    assert.deepEqual(await ids(request(app, '/items?q=' + encodeURIComponent('\u6b63\u9ad4'), { cookie: a })), [first]);
-    assert.deepEqual(await ids(request(app, '/items?q=postgreql', { cookie: a })), [first]);
-    assert.deepEqual(await ids(request(app, '/items?q=unicode', { cookie: b })), []);
+    await db.query('UPDATE items SET title = $3 WHERE id IN ($1, $2)', [first, other, 'Caf\u00e9 100%_\u81fa\u7063\u6b63\u9ad4 ΟΣ']);
+    const search = (q: string, cookie = a) => ids(request(app, '/items?q=' + encodeURIComponent(q), { cookie }));
+    assert.deepEqual(await ids(request(app, '/items?location=later&tag=news&q=CAF%C3%89%20100%25_', { cookie: a })), [first]);
+    assert.deepEqual(await search('\u6b63\u9ad4'), [first]);
+    assert.deepEqual(await search('EXAMPLE.COM/ARTICLE'), [first]);
+    assert.deepEqual(await search('Σ'), [first]);
+    assert.deepEqual(await search('PostgreSQL'), []);
+    assert.deepEqual(await search('100__'), []);
+    assert.deepEqual(await search('100%%'), []);
+    assert.deepEqual(await search('CAF\u00c9', b), [other]);
     assert.deepEqual(await ids(request(app, '/items?q=&tag=&location=', { cookie: b })), [other]);
-    assert.deepEqual(await ids(request(app, '/items?q=%25%25', { cookie: a })), []);
     assert.equal((await request(app, '/items/' + other + '/paste', { method: 'POST', cookie: b, body: { text: 'done' } })).status, 200);
   });
 
@@ -216,11 +219,11 @@ test('PostgreSQL API and ingestion worker', { timeout: 15_000, skip: connectionS
     const sourceId = randomUUID();
     await db.query("INSERT INTO sources (tenant_id, id, kind, address, title) VALUES ($1, $2, 'rss', $3, 'Orbit')", [tenant, sourceId, url]);
     async function add(suffix: string, kind: string, title: string, location: string, isRead = false,
-      publication: string | null = null, createdAt = '2025-04-02T12:00:00Z', tenantId = tenant) {
+      publication: string | null = null, createdAt = '2025-04-02T12:00:00.000Z', tenantId = tenant) {
       const id = '00000000-0000-4000-8000-00000000000' + suffix;
       await db.query('INSERT INTO items (tenant_id, id, kind, source_id, url, title, location, is_read, published_at, created_at, tags) ' +
-        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, ARRAY['space'])",
-      [tenantId, id, kind, kind === 'rss' ? sourceId : null, url, title, location, isRead, publication, createdAt]);
+        'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)',
+      [tenantId, id, kind, kind === 'rss' ? sourceId : null, url, title, location, isRead, publication, createdAt, ['space']]);
       return id;
     }
     const rss = await add('1', 'rss', 'orbit', 'feed', false, publishedAt);
@@ -258,7 +261,8 @@ test('PostgreSQL API and ingestion worker', { timeout: 15_000, skip: connectionS
     assert.deepEqual(await ids(list('location=feed')), [readFeed, rss]);
     assert.deepEqual(await ids(list('location=later')), [later, email]);
     assert.deepEqual(await ids(list('location=archive')), [archived, web]);
-    await db.query("INSERT INTO items (tenant_id, id, url, title, html, markdown) SELECT $1, gen_random_uuid(), $2, 'Page', '<p>Body</p>', 'Body' FROM generate_series(1, 101)", [tenant, url]);
+    await db.query("WITH RECURSIVE pages(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM pages WHERE n < 101) " +
+      "INSERT INTO items (tenant_id, id, url, title, html, markdown) SELECT $1, random_uuid(), $2, 'Page', '<p>Body</p>', 'Body' FROM pages", [tenant, url]);
     assert.equal((await ids(list(''))).length, 100);
     assert.equal((await ids(list('offset=1'))).length, 25);
     const summaries = await (await list('fields=summary&location=inbox')).json() as Omit<Item, 'html' | 'markdown'>[];

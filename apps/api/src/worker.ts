@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { Pool } from 'pg';
 import { transaction } from './db.js';
+import type { Database } from './db.js';
 
 type FetchResult = { status: 'ready' | 'blocked'; title: string; html: string; markdown: string };
 export type Ingest = (url: string, browserOnly: boolean) => Promise<FetchResult>;
@@ -9,20 +9,23 @@ type Job = { tenantId: string; itemId: string; kind: string; url: string; browse
 const maxAttempts = 3;
 const defaultLeaseMs = 90_000;
 
-export async function workOne(db: Pool, ingest: Ingest, leaseMs = defaultLeaseMs): Promise<boolean> {
+export async function workOne(db: Database, ingest: Ingest, leaseMs = defaultLeaseMs): Promise<boolean> {
   const token = randomUUID();
-  const { rows: [job] } = await db.query<Job>(
-    'WITH candidate AS (SELECT tenant_id, item_id FROM ingestion_jobs ' +
-    'WHERE available_at <= now() AND (lease_until IS NULL OR lease_until <= now()) ' +
-    'ORDER BY available_at, tenant_id, item_id LIMIT 1 FOR UPDATE SKIP LOCKED), ' +
-    'claimed AS (UPDATE ingestion_jobs j SET lease_token = $1, ' +
-    "lease_until = now() + $2 * interval '1 millisecond', attempts = j.attempts + 1 " +
-    'FROM candidate c WHERE j.tenant_id = c.tenant_id AND j.item_id = c.item_id ' +
-    'RETURNING j.tenant_id, j.item_id, j.browser_only, j.attempts) ' +
-    'SELECT c.tenant_id AS "tenantId", c.item_id AS "itemId", i.kind, i.url, c.browser_only AS "browserOnly", c.attempts ' +
-    'FROM claimed c JOIN items i ON i.tenant_id = c.tenant_id AND i.id = c.item_id',
-    [token, leaseMs],
-  );
+  const job = await transaction(db, async (client) => {
+    const { rows: [candidate] } = await client.query<Job>(
+      'SELECT j.tenant_id AS "tenantId", j.item_id AS "itemId", i.kind, i.url, j.browser_only AS "browserOnly", j.attempts + 1 AS attempts ' +
+      'FROM ingestion_jobs j JOIN items i ON i.tenant_id = j.tenant_id AND i.id = j.item_id ' +
+      'WHERE j.available_at <= now() AND (j.lease_until IS NULL OR j.lease_until <= now()) ' +
+      'ORDER BY j.available_at, j.tenant_id, j.item_id LIMIT 1',
+    );
+    if (!candidate) return;
+    await client.query(
+      "UPDATE ingestion_jobs SET lease_token = $3, lease_until = strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', $4), attempts = $5 " +
+      'WHERE tenant_id = $1 AND item_id = $2',
+      [candidate.tenantId, candidate.itemId, token, leaseMs / 1_000 + ' seconds', candidate.attempts],
+    );
+    return candidate;
+  });
   if (!job) return false;
 
   const result = job.attempts <= maxAttempts
@@ -33,14 +36,13 @@ export async function workOne(db: Pool, ingest: Ingest, leaseMs = defaultLeaseMs
   if (!result && job.attempts < maxAttempts) {
     await db.query(
       'UPDATE ingestion_jobs SET lease_token = NULL, lease_until = NULL, ' +
-      "available_at = now() + $4 * interval '1 second' WHERE tenant_id = $1 AND item_id = $2 AND lease_token = $3",
-      [...claim, 2 ** job.attempts],
+      "available_at = strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', $4) WHERE tenant_id = $1 AND item_id = $2 AND lease_token = $3",
+      [...claim, 2 ** job.attempts + ' seconds'],
     );
     return true;
   }
 
   await transaction(db, async (client) => {
-    await client.query('SELECT id FROM items WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE', claim.slice(0, 2));
     const { rowCount } = await client.query(
       'DELETE FROM ingestion_jobs WHERE tenant_id = $1 AND item_id = $2 AND lease_token = $3',
       claim,
@@ -76,14 +78,14 @@ async function runQueue(signal: AbortSignal, nextJob: Queue, initialMs: number, 
         continue;
       }
     } catch {
-      console.error('Worker could not process a PostgreSQL job');
+      console.error('Worker could not process a SQLite job');
     }
     await delay(idleMs, undefined, { signal }).catch(() => undefined);
     idleMs = Math.min(maxMs, idleMs * 2);
   }
 }
 
-export function startWorker(db: Pool, ingest: Ingest, queues: { interactive: Queue[]; maintenance: Queue[] }) {
+export function startWorker(db: Database, ingest: Ingest, queues: { interactive: Queue[]; maintenance: Queue[] }) {
   const stop = new AbortController();
   const interactive = [() => workOne(db, ingest), ...queues.interactive];
   const finished = Promise.all([

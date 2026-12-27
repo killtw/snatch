@@ -3,7 +3,6 @@ import { ReadableStream } from 'node:stream/web';
 import { fetchResource } from '@snatch/ingest';
 import { Hono } from 'hono';
 import type { Context } from 'hono';
-import type { Pool } from 'pg';
 import { z } from 'zod';
 import type { ApiEnv } from './app.js';
 import { extractBook, InvalidBook, validateBook } from './book-format.js';
@@ -12,8 +11,9 @@ import { BookTooLarge, streamFile, uploadLimit, withStagedBook } from './book-st
 import { bookStorage } from './book-storage.js';
 import type { BookFile, StorageAdapter } from './book-storage.js';
 import { transaction } from './db.js';
+import type { Database } from './db.js';
 
-const idSchema = z.uuid();
+const idSchema = z.uuid().transform((id) => id.toLowerCase());
 const urlSchema = z.strictObject({
   url: z.string().trim().max(8192).pipe(z.url({ protocol: /^https?$/ })).transform((value) => new URL(value))
     .refine((url) => !url.username && !url.password),
@@ -52,7 +52,7 @@ function attachment(name: string, kind: BookKind) {
   return 'attachment; filename="book.' + kind + '"; filename*=UTF-8\'\'' + encoded;
 }
 
-async function addBook(db: Pool, storage: StorageAdapter, tenantId: string, sourceUrl: string, name: string,
+async function addBook(db: Database, storage: StorageAdapter, tenantId: string, sourceUrl: string, name: string,
   body: ReadableStream<Uint8Array> | Buffer, limit: number) {
   const id = randomUUID();
   await withStagedBook(body, limit, async (path, size) => {
@@ -81,7 +81,7 @@ type BookRow = {
   page: number | null; cfi: string | null; pageCount: number | null; coverType: Cover['type'] | null;
 };
 
-async function book(db: Pool, tenantId: string, id: string) {
+async function book(db: Database, tenantId: string, id: string) {
   const { rows: [row] } = await db.query<BookRow>(
     'SELECT i.id, i.kind, i.title, b.filename, b.author, b.page, b.cfi, b.page_count AS "pageCount", b.cover_type AS "coverType" ' +
     'FROM ebooks b JOIN items i ON i.tenant_id = b.tenant_id AND i.id = b.item_id WHERE b.tenant_id = $1 AND b.item_id = $2',
@@ -112,7 +112,7 @@ function saveError(c: Context<ApiEnv>, error: unknown) {
   throw error;
 }
 
-export function bookRoutes(db: Pool, storage: StorageAdapter = bookStorage) {
+export function bookRoutes(db: Database, storage: StorageAdapter = bookStorage) {
   const routes = new Hono<ApiEnv>();
   routes.use('*', async (c, next) => {
     if (c.req.method !== 'POST') return next();
@@ -219,18 +219,23 @@ export function bookRoutes(db: Pool, storage: StorageAdapter = bookStorage) {
 type Job = { tenantId: string; itemId: string; attempts: number; byteLength: number } & BookFormat;
 const maxAttempts = 3;
 
-export async function extractOne(db: Pool, storage: StorageAdapter = bookStorage): Promise<boolean> {
+export async function extractOne(db: Database, storage: StorageAdapter = bookStorage): Promise<boolean> {
   const token = randomUUID();
-  const { rows: [job] } = await db.query<Job>(
-    'WITH candidate AS (SELECT tenant_id, item_id FROM ebook_jobs ' +
-    'WHERE available_at <= now() AND (lease_until IS NULL OR lease_until <= now()) ' +
-    'ORDER BY available_at, tenant_id, item_id LIMIT 1 FOR UPDATE SKIP LOCKED), ' +
-    'claimed AS (UPDATE ebook_jobs j SET lease_token = $1, lease_until = now() + interval \'90 seconds\', attempts = j.attempts + 1 ' +
-    'FROM candidate c WHERE j.tenant_id = c.tenant_id AND j.item_id = c.item_id RETURNING j.tenant_id, j.item_id, j.attempts) ' +
-    'SELECT c.tenant_id AS "tenantId", c.item_id AS "itemId", c.attempts, i.kind, b.page_count AS "pageCount", ' +
-    'b.byte_length AS "byteLength" FROM claimed c ' +
-    'JOIN ebooks b ON b.tenant_id = c.tenant_id AND b.item_id = c.item_id ' +
-    'JOIN items i ON i.tenant_id = c.tenant_id AND i.id = c.item_id', [token]);
+  const job = await transaction(db, async (client) => {
+    const { rows: [candidate] } = await client.query<Job>(
+      'SELECT j.tenant_id AS "tenantId", j.item_id AS "itemId", j.attempts + 1 AS attempts, ' +
+      'i.kind, b.page_count AS "pageCount", b.byte_length AS "byteLength" FROM ebook_jobs j ' +
+      'JOIN ebooks b ON b.tenant_id = j.tenant_id AND b.item_id = j.item_id ' +
+      'JOIN items i ON i.tenant_id = j.tenant_id AND i.id = j.item_id ' +
+      'WHERE j.available_at <= now() AND (j.lease_until IS NULL OR j.lease_until <= now()) ' +
+      'ORDER BY j.available_at, j.tenant_id, j.item_id LIMIT 1');
+    if (!candidate) return;
+    await client.query(
+      "UPDATE ebook_jobs SET lease_token = $3, lease_until = strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', '+90 seconds'), " +
+      'attempts = $4 WHERE tenant_id = $1 AND item_id = $2',
+      [candidate.tenantId, candidate.itemId, token, candidate.attempts]);
+    return candidate;
+  });
   if (!job) return false;
 
   const claim = [job.tenantId, job.itemId, token];
@@ -244,14 +249,12 @@ export async function extractOne(db: Pool, storage: StorageAdapter = bookStorage
   })().catch(() => null) : null;
   if (!result && job.attempts < maxAttempts) {
     await db.query(
-      'UPDATE ebook_jobs SET lease_token = NULL, lease_until = NULL, available_at = now() + $4 * interval \'1 second\' ' +
+      "UPDATE ebook_jobs SET lease_token = NULL, lease_until = NULL, available_at = strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', $4 || ' seconds') " +
       'WHERE tenant_id = $1 AND item_id = $2 AND lease_token = $3', [...claim, 2 ** job.attempts]);
     return true;
   }
 
   await transaction(db, async (client) => {
-    await client.query('SELECT id FROM items WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE', claim.slice(0, 2));
-    await client.query('SELECT item_id FROM ebooks WHERE tenant_id = $1 AND item_id = $2 FOR UPDATE', claim.slice(0, 2));
     const { rowCount } = await client.query('DELETE FROM ebook_jobs WHERE tenant_id = $1 AND item_id = $2 AND lease_token = $3', claim);
     if (!rowCount) return;
     if (result?.cover) {

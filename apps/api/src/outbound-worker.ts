@@ -1,6 +1,7 @@
 import { createHmac, randomUUID } from 'node:crypto';
 import { postResource } from '@snatch/ingest';
-import type { Pool } from 'pg';
+import { transaction } from './db.js';
+import type { Database } from './db.js';
 import { openSecret } from './secrets.js';
 
 const maxAttempts = 4;
@@ -12,14 +13,13 @@ type Delivery = {
   event: string;
   body: string;
   attempts: number;
-  canSend: boolean;
 };
 
 export function signingContext(tenantId: string, targetId: string): string {
   return 'outbound:' + tenantId + ':' + targetId;
 }
 
-async function postDelivery(db: Pool, delivery: Delivery, leaseToken: string): Promise<boolean> {
+async function postDelivery(db: Database, delivery: Delivery, leaseToken: string): Promise<boolean> {
   const { rows: [target] } = await db.query<{ id: string; url: string; ciphertext: string }>(
     'SELECT t.id, t.url, t.signing_secret AS ciphertext FROM outbound_deliveries d ' +
     'JOIN outbound_targets t ON t.tenant_id = d.tenant_id AND t.id = d.target_id ' +
@@ -50,25 +50,30 @@ async function postDelivery(db: Pool, delivery: Delivery, leaseToken: string): P
   }
 }
 
-export async function deliverOne(db: Pool): Promise<boolean> {
+export async function deliverOne(db: Database): Promise<boolean> {
   const leaseToken = randomUUID();
-  const { rows: [delivery] } = await db.query<Delivery>(
-    'WITH candidate AS (SELECT tenant_id, id, attempts FROM outbound_deliveries ' +
-    "WHERE status = 'pending' AND available_at <= now() AND (lease_until IS NULL OR lease_until <= now()) " +
-    'ORDER BY available_at, tenant_id, id LIMIT 1 FOR UPDATE SKIP LOCKED) ' +
-    'UPDATE outbound_deliveries d SET lease_token = $1, ' +
-    "lease_until = now() + $2 * interval '1 second', attempts = LEAST(c.attempts + 1, $3) " +
-    'FROM candidate c WHERE d.tenant_id = c.tenant_id AND d.id = c.id ' +
-    'RETURNING d.tenant_id AS "tenantId", d.id, d.event, d.payload::text AS body, d.attempts, c.attempts < $3 AS "canSend"',
-    [leaseToken, leaseSeconds, maxAttempts],
-  );
+  const delivery = await transaction(db, async (client) => {
+    const { rows: [candidate] } = await client.query<Delivery>(
+      'SELECT tenant_id AS "tenantId", id, event, CAST(payload AS TEXT) AS body, attempts FROM outbound_deliveries ' +
+      "WHERE status = 'pending' AND available_at <= now() AND (lease_until IS NULL OR lease_until <= now()) " +
+      'ORDER BY available_at, tenant_id, id LIMIT 1');
+    if (!candidate) return;
+    const canSend = candidate.attempts < maxAttempts;
+    const attempts = Math.min(candidate.attempts + 1, maxAttempts);
+    await client.query(
+      'UPDATE outbound_deliveries SET lease_token = $3, ' +
+      "lease_until = strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', $4 || ' seconds'), attempts = $5 " +
+      'WHERE tenant_id = $1 AND id = $2',
+      [candidate.tenantId, candidate.id, leaseToken, leaseSeconds, attempts]);
+    return { ...candidate, canSend, attempts };
+  });
   if (!delivery) return false;
 
   const delivered = delivery.canSend && await postDelivery(db, delivery, leaseToken);
   const status = delivered ? 'delivered' : delivery.attempts >= maxAttempts ? 'failed' : 'pending';
   await db.query(
     'UPDATE outbound_deliveries SET status = $4, lease_token = NULL, lease_until = NULL, ' +
-    "available_at = now() + $5 * interval '1 second' WHERE tenant_id = $1 AND id = $2 AND lease_token = $3",
+    "available_at = strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', $5 || ' seconds') WHERE tenant_id = $1 AND id = $2 AND lease_token = $3",
     [delivery.tenantId, delivery.id, leaseToken, status, status === 'pending' ? 2 ** delivery.attempts : 0],
   );
   return true;

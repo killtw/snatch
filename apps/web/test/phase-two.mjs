@@ -5,14 +5,18 @@ import { chromium } from 'playwright-core';
 import { epub, pdf } from './book-fixtures.mjs';
 
 const baseItem = { url: '', location: 'inbox', isRead: false, tags: [], progress: 0, status: 'ready', html: '', markdown: '' };
-const paper = { ...baseItem, id: 'pdf', kind: 'pdf', title: 'PDF Test Book', sourceId: null };
-const novel = { ...baseItem, id: 'epub', kind: 'epub', title: 'EPUB Test Book', sourceId: null };
+const paper = { ...baseItem, id: 'pdf', kind: 'pdf', title: 'PDF Test Book', author: 'Test Author', sourceId: null };
+const novel = { ...baseItem, id: 'epub', kind: 'epub', title: 'EPUB Test Book', author: 'Test Author', sourceId: null };
 const newsletter = { ...baseItem, id: 'email', kind: 'email', title: 'Newsletter example', sourceId: 'email', location: 'feed', html: '<table><tbody><tr><td>Newsletter layout</td></tr></tbody></table><img src="https://example.invalid/newsletter.png"><a href="https://example.invalid/confirm">Confirm subscription</a>' };
 const rssArticle = { ...baseItem, id: 'rss-article', kind: 'rss', title: 'RSS article', sourceId: 'rss', location: 'feed' };
 const rssSource = { id: 'rss', kind: 'rss', address: 'https://example.invalid/feed.xml', title: 'RSS source', autoInbox: false };
 
 async function fixture(t, viewport, { extraItems = [], extraSources = [], beforeMarkAll, ai = false } = {}) {
-  const server = await createServer({ server: { host: '127.0.0.1', port: 0, proxy: {} } });
+  const server = await createServer({
+    configFile: false, envDir: false, cacheDir: 'node_modules/.vite-phase-two',
+    optimizeDeps: { include: ['pdfjs-dist', 'foliate-js/epubcfi.js', 'foliate-js/epub.js', 'foliate-js/vendor/zip.js'] },
+    server: { host: '127.0.0.1', port: 0 },
+  });
   await server.listen();
   t.after(() => server.close());
   const browser = await chromium.launch();
@@ -46,10 +50,11 @@ async function fixture(t, viewport, { extraItems = [], extraSources = [], before
     if (path === '/api/items') {
       listQueries.push(query);
       const location = query.get('location');
+      const q = query.get('q')?.toLowerCase();
       const entries = items.filter((item) => (!location || (location === 'inbox'
         ? ['inbox', 'feed'].includes(item.location) && !item.isRead : location === item.location)) &&
         (!query.has('sourceId') || item.sourceId === query.get('sourceId') && item.location !== 'archive') &&
-        (!query.has('q') || item.title.toLowerCase().includes(query.get('q').toLowerCase())));
+        (!q || [item.title, item.url, item.author].some((field) => field?.toLowerCase().includes(q))));
       if (query.get('sort') === 'title') entries.sort((a, b) => a.title.localeCompare(b.title));
       else if (query.get('sort') !== 'oldest') entries.reverse();
       const offset = Number(query.get('offset'));
@@ -103,7 +108,7 @@ async function fixture(t, viewport, { extraItems = [], extraSources = [], before
     const item = items.find((entry) => entry.id === id);
     if (action === 'file') return route.fulfill({ body: id === 'pdf' ? pdf() : epub() });
     if (action === 'progress') { progress.set(id, req.postDataJSON()); return json(progress.get(id)); }
-    if (item) return json({ ...item, author: 'Test Author', filename: 'book.' + item.kind, hasCover: false, ...progress.get(id) });
+    if (item) return json({ ...item, filename: 'book.' + item.kind, hasCover: false, ...progress.get(id) });
     return route.fulfill({ status: 404 });
   });
   await page.goto(base);
@@ -303,14 +308,33 @@ for (const [device, width, height] of [['desktop', 1440, 900], ['mobile', 390, 8
       if (current.fullContentStatus !== 'ready') return route.fulfill({ json: { summary: 'Feed summary', tags: ['excerpt'] } });
       return route.fulfill(responses.shift() ?? { json: { summary: 'Full story summary', tags: ['river'] } });
     });
-    await page.getByRole('button', { name: /沿著河岸/ }).click();
-    await button('Reading settings').click();
-    await page.getByRole('main').getByLabel('Theme').selectOption('Kami Dark');
-    await button('Reading settings').click();
     const capture = async (mode) => {
-      assert.ok(await page.locator('.reading-scroll').evaluate((el) => el.scrollWidth <= el.clientWidth));
       if (process.env.SNATCH_SCREENSHOTS) await page.screenshot({ path: process.env.SNATCH_SCREENSHOTS + '/' + device + '-' + mode + '.png' });
     };
+    const search = page.getByRole('searchbox', { name: 'Search your library' });
+    const theme = page.getByRole('dialog').getByLabel('Theme');
+    const articleRow = page.getByRole('button', { name: /沿著河岸/ });
+    for (const [appearance, mode] of [['Kami', 'light'], ['Kami Dark', 'dark']]) {
+      if (device === 'mobile') await button('Open navigation').press('Enter');
+      await button('Settings').press('Enter');
+      await theme.selectOption(appearance);
+      const dialog = page.getByRole('dialog', { name: 'Settings' });
+      await dialog.getByLabel('Chat model').waitFor();
+      assert.ok(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth));
+      await capture(mode + '-settings-ai');
+      await page.keyboard.press('Escape');
+      if (device === 'mobile') await page.keyboard.press('Escape');
+      await page.keyboard.press('/');
+      await search.waitFor();
+      await page.waitForFunction(() => document.activeElement?.matches('input[type=search]:focus-visible'));
+      await articleRow.waitFor();
+      await capture(mode + '-list');
+      await articleRow.click();
+      await page.getByText(/清晨的河岸/).waitFor();
+      assert.ok(await page.locator('.reading-scroll').evaluate((el) => el.scrollWidth <= el.clientWidth));
+      await capture(mode + '-reader');
+      if (device === 'mobile' && mode === 'light') await button('Back to list').click();
+    }
     await page.getByText(/清晨的河岸/).waitFor();
     assert.equal(await toggle.getAttribute('aria-pressed'), 'false');
     await capture('feed');
@@ -482,6 +506,35 @@ test('Inbox keeps auto-read rows in order across navigation and polling until le
   await list.getByText('3 unread', { exact: true }).waitFor();
   assert.equal(await rows.count(), 3);
   assert.equal(await first.count(), 0);
+});
+
+test('search sends a literal substring and displays title, URL and book author matches', async (t) => {
+  const { page } = await fixture(t, undefined, { extraItems: [
+    { ...baseItem, id: 'web', kind: 'web', title: 'Field notes', url: 'https://example.invalid/path%20_name' },
+    { ...baseItem, id: 'other', kind: 'web', title: 'Unrelated', url: 'https://example.invalid/pathX20Yname', markdown: '/path%20_name' },
+  ] });
+  const search = page.getByRole('searchbox', { name: 'Search your library' });
+  const list = page.getByRole('region', { name: 'Reading list' });
+  const names = list.getByRole('listitem').locator('strong');
+  await names.first().waitFor();
+  await page.keyboard.press('/');
+  await page.waitForFunction(() => document.activeElement?.matches('input[type=search]:focus-visible'));
+  for (const [q, expected] of [
+    ['EST BOOK', ['EPUB Test Book', 'PDF Test Book']],
+    ['/PATH%20_N', ['Field notes']],
+    ['st auth', ['EPUB Test Book', 'PDF Test Book']],
+    ['Unrelated text', []],
+  ]) {
+    const response = page.waitForResponse((result) => {
+      const url = new URL(result.url());
+      return url.pathname === '/api/items' && url.searchParams.get('q') === q;
+    });
+    await search.fill(q);
+    await response;
+    if (expected.length) await names.first().waitFor();
+    else await list.getByText('Try part of a title, URL, or book author name.').waitFor();
+    assert.deepEqual(await names.allTextContents(), expected);
+  }
 });
 
 test('Feed and RSS source bulk read honor their scopes, refresh unread badges, and hide during search', async (t) => {

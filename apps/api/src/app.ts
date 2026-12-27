@@ -4,7 +4,7 @@ import { bodyLimit } from 'hono/body-limit';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { createMiddleware } from 'hono/factory';
 import { z } from 'zod';
-import type { Pool } from 'pg';
+import type { Database } from './db.js';
 import {
   authenticate, credentials, createSession, createToken, listTokens, login, revokeSession,
   revokeToken, sessionLifetime, signup, signupEnabled,
@@ -24,9 +24,9 @@ import { outboundRoutes } from './outbound.js';
 
 const sessionCookie = 'snatch_session';
 const scopes = z.enum(['read_only', 'read_write']);
-const idSchema = z.uuid();
+const idSchema = z.uuid().toLowerCase();
 const querySchema = z.object({
-  sourceId: z.uuid().optional(),
+  sourceId: z.uuid().toLowerCase().optional(),
   location: z.preprocess((value) => value === '' ? undefined : value, location.optional()),
   tag: z.preprocess((value) => value === '' ? undefined : value, tag.optional()),
   q: z.string().trim().max(400).refine(nonNul).optional(),
@@ -72,7 +72,7 @@ function sameOrigin(c: Context): boolean {
   return !origin || origin === url.origin;
 }
 
-export function createApp(db: Pool, config: AuthConfig) {
+export function createApp(db: Database, config: AuthConfig) {
   const app = new Hono<ApiEnv>();
   const api = new Hono<ApiEnv>();
   api.use('*', async (c, next) => {

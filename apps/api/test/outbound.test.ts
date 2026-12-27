@@ -4,36 +4,23 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import type { IncomingHttpHeaders } from 'node:http';
 import { test } from 'node:test';
-import pg from 'pg';
 import { createApp } from '../src/app.js';
-import { migrate, transaction } from '../src/db.js';
+import { Database, migrate, transaction } from '../src/db.js';
 import { deliverOne } from '../src/outbound.js';
 
-const connectionString = process.env.TEST_DATABASE_URL;
-const skip = connectionString ? false : 'set TEST_DATABASE_URL to a dedicated PostgreSQL database';
 const allEvents = ['item.created', 'item.updated', 'item.archived'];
 
 type CreatedTarget = { id: string; secret: string };
 type Delivery = { id: string; event: string; status: string; attempts: number; targetId: string; createdAt: string };
 type Received = { body: string; method?: string; url?: string; headers: IncomingHttpHeaders };
 
-test('outbound webhooks use PostgreSQL and deliver signed HTTP requests', { timeout: 20_000, skip }, async (t) => {
+test('outbound webhooks use SQLite and deliver signed HTTP requests', { timeout: 20_000 }, async (t) => {
   process.env.APP_ENCRYPTION_KEY = randomBytes(32).toString('base64');
   delete process.env.ALLOW_PRIVATE_WEBHOOKS;
   process.env.ALLOW_PRIVATE_FETCH = 'true';
 
-  const schema = 'snatch_outbound_test_' + randomUUID().replaceAll('-', '');
-  const control = new pg.Pool({ connectionString });
-  const db = new pg.Pool({ connectionString, options: '-c search_path=' + schema + ',public' });
-  t.after(async () => {
-    await db.end();
-    try {
-      await control.query('DROP SCHEMA IF EXISTS ' + schema + ' CASCADE');
-    } finally {
-      await control.end();
-    }
-  });
-  await control.query('CREATE SCHEMA ' + schema);
+  const db = new Database(':memory:');
+  t.after(() => db.end());
   await migrate(db);
   const app = createApp(db, { singleUser: false, autoLogin: false, allowSignup: true });
 
@@ -83,7 +70,7 @@ test('outbound webhooks use PostgreSQL and deliver signed HTTP requests', { time
     assert.match(target.secret, /^[a-zA-Z0-9_-]{43}$/);
     return target;
   }
-  async function insertItem(tenantId: string, kind: string, options: { location?: string; tags?: string[] } = {}, client: Pick<pg.Pool, 'query'> = db) {
+  async function insertItem(tenantId: string, kind: string, options: { location?: string; tags?: string[] } = {}, client = db) {
     const id = randomUUID();
     await client.query(
       'INSERT INTO items (tenant_id, id, kind, url, title, tags, location, markdown, html) ' +
@@ -98,7 +85,7 @@ test('outbound webhooks use PostgreSQL and deliver signed HTTP requests', { time
     return await response.json() as Delivery[];
   }
   async function dueNow(id: string) {
-    await db.query("UPDATE outbound_deliveries SET available_at = now() - interval '1 second' WHERE id = $1", [id]);
+    await db.query('UPDATE outbound_deliveries SET available_at = $2 WHERE id = $1', [id, new Date(Date.now() - 1_000)]);
   }
   function assertSigned(received: Received, id: string, event: string, secret: string) {
     assert.equal(received.method, 'POST');
@@ -142,7 +129,7 @@ test('outbound webhooks use PostgreSQL and deliver signed HTTP requests', { time
     assert.equal((await request(path, 'PATCH', { enabled: false }, other.cookie)).status, 404);
     assert.equal((await request(path, 'DELETE', undefined, other.cookie)).status, 404);
     assert.equal((await request(path + '/rotate', 'POST', undefined, other.cookie)).status, 404);
-    const patch = await request(path, 'PATCH', { tag: null, enabled: false });
+    const patch = await request('/targets/' + target.id.toUpperCase(), 'PATCH', { tag: null, enabled: false });
     assert.equal(patch.status, 200);
     assert.deepEqual(await patch.json(), {
       id: target.id, url: origin + '/accept', events: allEvents, enabled: false, location: 'later', sourceType: 'rss', tag: null,
@@ -157,9 +144,9 @@ test('outbound webhooks use PostgreSQL and deliver signed HTTP requests', { time
     const abort = new Error('roll back fixture');
     await assert.rejects(transaction(db, async (client) => {
       await insertItem(first.tenantId, 'rss', matching, client);
-      assert.deepEqual(await deliveries(), []);
       throw abort;
     }), abort);
+    assert.deepEqual(await deliveries(), []);
     await insertItem(other.tenantId, 'rss', matching);
     await insertItem(first.tenantId, 'web', matching);
     await insertItem(first.tenantId, 'rss', { ...matching, location: 'inbox' });
@@ -223,11 +210,11 @@ test('outbound webhooks use PostgreSQL and deliver signed HTTP requests', { time
     const queued = (await deliveries()).find(({ targetId }) => targetId === target.id)!;
     const started = requests.length;
     await db.query(
-      "UPDATE outbound_deliveries SET lease_token = $2, lease_until = now() + interval '1 minute', attempts = 1 WHERE id = $1",
-      [queued.id, randomUUID()],
+      'UPDATE outbound_deliveries SET lease_token = $2, lease_until = $3, attempts = 1 WHERE id = $1',
+      [queued.id, randomUUID(), new Date(Date.now() + 60_000)],
     );
     assert.equal(await deliverOne(db), false);
-    await db.query("UPDATE outbound_deliveries SET lease_until = now() - interval '1 second' WHERE id = $1", [queued.id]);
+    await db.query('UPDATE outbound_deliveries SET lease_until = $2 WHERE id = $1', [queued.id, new Date(Date.now() - 1_000)]);
     assert.equal(await deliverOne(db), true);
     assert.equal(requests.length, started + 1);
     assertSigned(requests[started]!, queued.id, 'item.created', target.secret);
@@ -236,8 +223,8 @@ test('outbound webhooks use PostgreSQL and deliver signed HTTP requests', { time
     await insertItem(first.tenantId, 'web');
     const exhausted = (await deliveries()).find(({ targetId, status }) => targetId === target.id && status === 'pending')!;
     await db.query(
-      "UPDATE outbound_deliveries SET lease_token = $2, lease_until = now() - interval '1 second', attempts = 4 WHERE id = $1",
-      [exhausted.id, randomUUID()],
+      'UPDATE outbound_deliveries SET lease_token = $2, lease_until = $3, attempts = 4 WHERE id = $1',
+      [exhausted.id, randomUUID(), new Date(Date.now() - 1_000)],
     );
     assert.equal(await deliverOne(db), true);
     assert.equal(requests.length, started + 1);
