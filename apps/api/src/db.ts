@@ -35,11 +35,20 @@ export class Database {
   constructor(path = process.env.DATABASE_PATH || join(process.env.STORAGE_DIR || '/data', 'snatch.db')) {
     if (path !== ':memory:') {
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-      // SQLite derives WAL and shared-memory permissions from the database file.
-      closeSync(openSync(path, 'a', 0o600));
+      // Closing a separate descriptor for an existing file releases SQLite's POSIX locks.
+      try {
+        closeSync(openSync(path, 'wx', 0o600));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      }
     }
     this.sqlite = new DatabaseSync(path);
-    this.sqlite.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL');
+    try {
+      this.sqlite.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL');
+    } catch (error) {
+      this.sqlite.close();
+      throw error;
+    }
     this.sqlite.function('lower', { deterministic: true }, value => value === null ? null : String(value).toLowerCase().replaceAll('ς', 'σ'));
     this.sqlite.function('now', () => new Date().toISOString().replace('Z', '000Z'));
     this.sqlite.function('random_uuid', () => randomUUID());

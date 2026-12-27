@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,6 +18,34 @@ test('new databases and their WAL files are private to the owner', { skip: proce
     for (const path of [file, file + '-wal', file + '-shm']) {
       assert.equal((await stat(path)).mode & 0o777, 0o600, path);
     }
+  } finally {
+    await db.end();
+  }
+});
+
+test('a failed reopen preserves the active writer lock across processes', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'snatch-lock-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'snatch.db');
+  const db = new Database(path);
+  const probe = () => execFileSync(process.execPath, ['-e', `
+    const { DatabaseSync } = require('node:sqlite');
+    const db = new DatabaseSync(process.argv[1]);
+    try {
+      db.exec('BEGIN IMMEDIATE; ROLLBACK');
+      process.stdout.write('available');
+    } catch (error) {
+      if (error.errcode !== 5) throw error;
+      process.stdout.write('busy');
+    }
+    db.close();
+  `, path], { encoding: 'utf8' });
+  try {
+    db.sqlite.exec('PRAGMA journal_mode = DELETE; BEGIN IMMEDIATE');
+    assert.throws(() => new Database(path), /locked/);
+    assert.equal(probe(), 'busy');
+    db.sqlite.exec('ROLLBACK');
+    assert.equal(probe(), 'available');
   } finally {
     await db.end();
   }
