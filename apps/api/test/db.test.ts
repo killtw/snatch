@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, rm, stat, symlink } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, stat, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -41,6 +41,29 @@ test('database links must resolve to an existing file', { skip: process.platform
   const reopened = new Database(link);
   try {
     assert.deepEqual((await reopened.query('SELECT * FROM entries')).rows, [{ id: 1 }]);
+  } finally {
+    await reopened.end();
+  }
+});
+
+test('parent segments follow directory links when creating and reopening a database', { skip: process.platform === 'win32' }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'snatch-parent-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await mkdir(join(dir, 'target', 'sub'), { recursive: true });
+  await symlink('target/sub', join(dir, 'link'));
+  const path = join(dir, 'link') + '/../snatch.db';
+  for (const [file, id] of [[join(dir, 'snatch.db'), 1], [path, 2]] as const) {
+    const db = new Database(file);
+    try {
+      await db.query('CREATE TABLE entries (id INTEGER PRIMARY KEY)');
+      await db.query('INSERT INTO entries VALUES ($1)', [id]);
+    } finally {
+      await db.end();
+    }
+  }
+  const reopened = new Database(path);
+  try {
+    assert.deepEqual((await reopened.query('SELECT * FROM entries')).rows, [{ id: 2 }]);
   } finally {
     await reopened.end();
   }
