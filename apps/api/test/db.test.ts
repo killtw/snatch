@@ -1,9 +1,26 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { Database, transaction } from '../src/db.js';
+
+test('new databases and their WAL files are private to the owner', { skip: process.platform === 'win32' }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'snatch-private-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dir = join(root, 'storage');
+  const file = join(dir, 'snatch.db');
+  const db = new Database(file);
+  try {
+    await db.query('CREATE TABLE entries (id INTEGER PRIMARY KEY)');
+    assert.equal((await stat(dir)).mode & 0o777, 0o700);
+    for (const path of [file, file + '-wal', file + '-shm']) {
+      assert.equal((await stat(path)).mode & 0o777, 0o600, path);
+    }
+  } finally {
+    await db.end();
+  }
+});
 
 test('file databases enforce foreign keys and reopen with WAL and committed rows', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'snatch-db-'));
