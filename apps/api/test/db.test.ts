@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { mkdtemp, rm, stat, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -20,6 +20,29 @@ test('new databases and their WAL files are private to the owner', { skip: proce
     }
   } finally {
     await db.end();
+  }
+});
+
+test('database links must resolve to an existing file', { skip: process.platform === 'win32' }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'snatch-link-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, 'snatch.db');
+  const link = join(dir, 'link.db');
+  await symlink(file, link);
+  assert.throws(() => new Database(link), { code: 'ENOENT' });
+  await assert.rejects(stat(file), { code: 'ENOENT' });
+  const db = new Database(file);
+  try {
+    await db.query('CREATE TABLE entries (id INTEGER PRIMARY KEY)');
+    await db.query('INSERT INTO entries VALUES (1)');
+  } finally {
+    await db.end();
+  }
+  const reopened = new Database(link);
+  try {
+    assert.deepEqual((await reopened.query('SELECT * FROM entries')).rows, [{ id: 1 }]);
+  } finally {
+    await reopened.end();
   }
 });
 
