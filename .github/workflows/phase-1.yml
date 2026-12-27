@@ -12,13 +12,6 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: pgvector/pgvector:pg17
-        env:
-          POSTGRES_HOST_AUTH_METHOD: trust
-        ports: ["5432:5432"]
-        options: --health-cmd pg_isready --health-interval 3s --health-timeout 3s --health-retries 20
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -29,8 +22,6 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: sudo apt-get update && sudo apt-get install -y poppler-utils
       - run: pnpm verify
-        env:
-          TEST_DATABASE_URL: postgresql://postgres@127.0.0.1/postgres
       - uses: docker/setup-buildx-action@v3
       - uses: docker/build-push-action@v6
         with:
@@ -48,7 +39,7 @@ jobs:
           load: true
           cache-from: type=gha,scope=browser-amd64
           cache-to: type=gha,mode=max,scope=browser-amd64
-      - name: Run the three-service reading loop
+      - name: Run the two-service reading loop
         env:
           COMPOSE_PROJECT_NAME: snatch
           SINGLE_USER_MODE: 'false'
@@ -56,7 +47,6 @@ jobs:
           ALLOW_PRIVATE_FETCH: 'true'
           ALLOW_PRIVATE_WEBHOOKS: 'true'
         run: |
-          export POSTGRES_PASSWORD="$(openssl rand -hex 20)"
           export APP_ENCRYPTION_KEY="$(openssl rand -base64 32)"
           docker compose up -d --wait --no-build
           for service in app browser; do

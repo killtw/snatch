@@ -2,17 +2,17 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { validateDestination } from '@snatch/ingest';
 import { Hono } from 'hono';
 import type { Context } from 'hono';
-import type { Pool, PoolClient } from 'pg';
 import { z } from 'zod';
 import type { ApiEnv } from './app.js';
 import { transaction } from './db.js';
+import type { Database } from './db.js';
 import { location, nonNul, tag } from './items.js';
 import { signingContext } from './outbound-worker.js';
 import { sealSecret } from './secrets.js';
 
 export { deliverOne } from './outbound-worker.js';
 
-const idSchema = z.uuid();
+const idSchema = z.uuid().transform((id) => id.toLowerCase());
 const event = z.enum(['item.created', 'item.updated', 'item.archived']);
 const sourceType = z.enum(['web', 'rss', 'email', 'pdf', 'epub']);
 const targetInput = z.strictObject({
@@ -64,7 +64,7 @@ function sealSigningSecret(secret: string, tenantId: string, id: string) {
   }
 }
 
-async function cancelDeliveries(client: PoolClient, tenantId: string, id: string) {
+async function cancelDeliveries(client: Database, tenantId: string, id: string) {
   await client.query(
     "UPDATE outbound_deliveries SET status = 'canceled', lease_token = NULL, lease_until = NULL " +
     "WHERE tenant_id = $1 AND target_id = $2 AND status = 'pending'",
@@ -72,7 +72,7 @@ async function cancelDeliveries(client: PoolClient, tenantId: string, id: string
   );
 }
 
-export function outboundRoutes(db: Pool): Hono<ApiEnv> {
+export function outboundRoutes(db: Database): Hono<ApiEnv> {
   const routes = new Hono<ApiEnv>();
   routes.use('*', async (c, next) => {
     const actor = c.get('actor');
@@ -118,7 +118,7 @@ export function outboundRoutes(db: Pool): Hono<ApiEnv> {
     const tenantId = c.var.actor.tenantId;
     const target = await transaction(db, async (client) => {
       const { rows: [previous] } = await client.query<{ url: string }>(
-        'SELECT url FROM outbound_targets WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL FOR UPDATE',
+        'SELECT url FROM outbound_targets WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL',
         [tenantId, id.data],
       );
       if (!previous) return undefined;

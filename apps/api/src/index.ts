@@ -1,10 +1,9 @@
 import { serve } from '@hono/node-server';
 import { fileURLToPath } from 'node:url';
-import pg from 'pg';
 import { ingest } from '@snatch/ingest';
 import { createApp } from './app.js';
 import { seedAdmin } from './auth.js';
-import { migrate } from './db.js';
+import { Database, migrate } from './db.js';
 import { createHttpApp } from './http.js';
 import { startWorker } from './worker.js';
 
@@ -15,15 +14,12 @@ import { workAi } from './ai.js';
 import { deliverOne } from './outbound.js';
 
 async function main() {
-  const connectionString = process.env.DATABASE_URL;
-  if (!connectionString) throw new Error('Set DATABASE_URL before starting Snatch');
   const config = {
     singleUser: (process.env.SINGLE_USER_MODE ?? 'true') !== 'false',
     allowSignup: process.env.ALLOW_SIGNUP === 'true',
     autoLogin: process.env.AUTO_LOGIN_SINGLE_USER === 'true',
   };
-  const db = new pg.Pool({ connectionString });
-  db.on('error', () => console.error('An idle PostgreSQL connection failed'));
+  const db = new Database();
   try {
     await migrate(db);
     if (config.singleUser) await seedAdmin(db, { email: process.env.ADMIN_EMAIL, password: process.env.ADMIN_PASSWORD });

@@ -1,8 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import type { Pool } from 'pg';
 import { z } from 'zod';
-import { queryEmbedding } from './ai-provider.js';
 import { transaction } from './db.js';
+import type { Database } from './db.js';
 
 export const location = z.enum(['inbox', 'later', 'archive', 'feed']);
 export const itemSort = z.enum(['newest', 'oldest', 'title']);
@@ -19,7 +18,7 @@ export const itemPatch = z.strictObject({
 });
 export const markAllReadScope = z.union([
   z.strictObject({ location: z.literal('feed') }),
-  z.strictObject({ sourceId: z.uuid() }),
+  z.strictObject({ sourceId: z.uuid().toLowerCase() }),
 ]);
 
 export type Item = {
@@ -56,52 +55,34 @@ const orderBy: Record<ItemSort, string> = {
   title: 'lower(title) ASC, id ASC',
 };
 
-const keywordMatch = "search_document @@ plainto_tsquery('simple'::regconfig, $4) " +
-  'OR lower(title) LIKE lower($5) OR lower(markdown) LIKE lower($5) ' +
-  'OR (length($4) >= 3 AND (lower($4) OPERATOR(public.<%) lower(title) ' +
-  'OR lower($4) OPERATOR(public.<%) lower(markdown)))';
-
 const sourceItems = (parameter: number, includeArchived = false) =>
   'source_id = $' + parameter + (includeArchived ? '' : " AND location <> 'archive'");
 
-async function findItems<T extends ItemMetadata>(db: Pool, tenantId: string, filters: ItemFilters, projection: string, page: ItemPage) {
-  const { q, sort } = filters;
-  const pattern = q ? '%' + q.replace(/[\\%_]/g, '\\$&') + '%' : null;
-  const semantic = q && filters.location !== 'feed' ? await queryEmbedding(db, tenantId, q) : null;
-  const filtersSql = "WHERE tenant_id = $1 AND ($2::text IS NULL OR CASE WHEN $2 = 'inbox' " +
+async function findItems<T extends ItemMetadata>(db: Database, tenantId: string, filters: ItemFilters, projection: string, page: ItemPage) {
+  const sql = 'SELECT ' + projection + ' FROM items ' +
+    "WHERE tenant_id = $1 AND ($2 IS NULL OR CASE WHEN $2 = 'inbox' " +
     "THEN location IN ('inbox', 'feed') AND NOT is_read ELSE location = $2 END) " +
-    'AND ($3::text IS NULL OR tags @> ARRAY[$3]) AND ($6::uuid IS NULL OR (' + sourceItems(6, filters.location === 'archive') + ')) ';
-  const values: Array<string | number | null> = [tenantId, filters.location ?? null, filters.tag ?? null, q || null, pattern, filters.sourceId ?? null];
-  const ordering = orderBy[sort ?? 'newest'];
-  let sql = 'SELECT ' + projection + ' FROM items ' + filtersSql +
-    'AND ($4::text IS NULL OR ' + keywordMatch + ') ORDER BY ' + ordering;
-  if (semantic) {
-    values.push(semantic.revision, semantic.vector);
-    sql = 'WITH matched AS (SELECT i.id AS item_id, (' + keywordMatch + ') AS lexical, ' +
-      "CASE WHEN i.status = 'ready' AND i.location <> 'feed' AND public.vector_dims(r.embedding) = public.vector_dims($8::public.vector) " +
-      'THEN 1 - (r.embedding OPERATOR(public.<=>) $8::public.vector) END AS similarity ' +
-      'FROM (SELECT id, search_document, title, markdown, status, location FROM items ' + filtersSql + ') i ' +
-      'LEFT JOIN ai_item_results r ON r.tenant_id = $1 AND r.item_id = i.id AND r.embedding_revision = $7 ' +
-      'AND EXISTS (SELECT FROM ai_configs c WHERE c.tenant_id = $1 AND c.embedding_revision = $7)) ' +
-      'SELECT ' + projection + ' FROM items JOIN matched ON items.id = matched.item_id ' +
-      'WHERE tenant_id = $1 AND (lexical OR similarity >= 0.35) ' +
-      'ORDER BY ' + (sort ? '' : 'lexical::int + GREATEST(similarity, 0) DESC, ') + ordering;
-  }
-  sql += ' LIMIT $' + (values.length + 1) + ' OFFSET $' + (values.length + 2);
-  values.push(page.limit, page.offset);
-  const { rows } = await db.query<T>(sql, values);
+    'AND ($3 IS NULL OR EXISTS (SELECT 1 FROM json_each(items.tags) WHERE value = $3)) ' +
+    'AND ($4 IS NULL OR instr(lower(title), lower($4)) > 0 OR instr(lower(url), lower($4)) > 0 OR EXISTS (' +
+    'SELECT 1 FROM ebooks WHERE ebooks.tenant_id = items.tenant_id AND ebooks.item_id = items.id ' +
+    'AND instr(lower(ebooks.author), lower($4)) > 0)) ' +
+    'AND ($5 IS NULL OR (' + sourceItems(5, filters.location === 'archive') + ')) ' +
+    'ORDER BY ' + orderBy[filters.sort ?? 'newest'] + ' LIMIT $6 OFFSET $7';
+  const { rows } = await db.query<T>(sql, [
+    tenantId, filters.location ?? null, filters.tag ?? null, filters.q || null, filters.sourceId ?? null, page.limit, page.offset,
+  ]);
   return rows;
 }
 
-export function listItems(db: Pool, tenantId: string, filters: ItemFilters, page: ItemPage, summary: boolean) {
+export function listItems(db: Database, tenantId: string, filters: ItemFilters, page: ItemPage, summary: boolean) {
   return findItems<ItemMetadata>(db, tenantId, filters, summary ? itemMetadataFields : fields, page);
 }
 
-export function listItemSummaries(db: Pool, tenantId: string, filters: ItemFilters, page: ItemPage): Promise<ItemSummary[]> {
-  return findItems<ItemSummary>(db, tenantId, filters, itemMetadataFields + ', left(markdown, 400) AS excerpt', page);
+export function listItemSummaries(db: Database, tenantId: string, filters: ItemFilters, page: ItemPage): Promise<ItemSummary[]> {
+  return findItems<ItemSummary>(db, tenantId, filters, itemMetadataFields + ', substr(markdown, 1, 400) AS excerpt', page);
 }
 
-export async function getItem(db: Pool, tenantId: string, id: string): Promise<Item | ItemDetail | null> {
+export async function getItem(db: Database, tenantId: string, id: string): Promise<Item | ItemDetail | null> {
   const { rows: [item] } = await db.query<ItemDetail>('SELECT ' + detailFields + ' FROM items WHERE tenant_id = $1 AND id = $2', [tenantId, id]);
   if (!item) return null;
   if (item.kind === 'rss') return item;
@@ -109,7 +90,7 @@ export async function getItem(db: Pool, tenantId: string, id: string): Promise<I
   return original;
 }
 
-export async function createItem(db: Pool, tenantId: string, url: string): Promise<string> {
+export async function createItem(db: Database, tenantId: string, url: string): Promise<string> {
   const id = randomUUID();
   await transaction(db, async (client) => {
     await client.query('INSERT INTO items (tenant_id, id, url, title) VALUES ($1, $2, $3, $3)', [tenantId, id, url]);
@@ -118,7 +99,7 @@ export async function createItem(db: Pool, tenantId: string, url: string): Promi
   return id;
 }
 
-export async function updateItem(db: Pool, tenantId: string, id: string, patch: z.infer<typeof itemPatch>, summary: boolean) {
+export async function updateItem(db: Database, tenantId: string, id: string, patch: z.infer<typeof itemPatch>, summary: boolean) {
   const { rows: [item] } = await db.query<ItemMetadata>(
     'UPDATE items SET location = COALESCE($3, location), is_read = COALESCE($4, is_read), ' +
     'tags = COALESCE($5, tags), progress = COALESCE($6, progress) WHERE tenant_id = $1 AND id = $2 RETURNING ' + (summary ? itemMetadataFields : fields),
@@ -127,7 +108,7 @@ export async function updateItem(db: Pool, tenantId: string, id: string, patch: 
   return item ?? null;
 }
 
-export async function markAllRead(db: Pool, tenantId: string, scope: z.infer<typeof markAllReadScope>): Promise<number> {
+export async function markAllRead(db: Database, tenantId: string, scope: z.infer<typeof markAllReadScope>): Promise<number> {
   const prefix = 'UPDATE items SET is_read = true WHERE tenant_id = $1 AND NOT is_read AND ';
   const result = 'sourceId' in scope
     ? await db.query(prefix + sourceItems(2), [tenantId, scope.sourceId])
@@ -135,19 +116,19 @@ export async function markAllRead(db: Pool, tenantId: string, scope: z.infer<typ
   return result.rowCount ?? 0;
 }
 
-export async function listTags(db: Pool, tenantId: string): Promise<string[]> {
+export async function listTags(db: Database, tenantId: string, limit = -1, offset = 0): Promise<string[]> {
   const { rows } = await db.query<{ tag: string }>(
-    'SELECT DISTINCT unnest(tags) AS tag FROM items WHERE tenant_id = $1 ORDER BY tag',
-    [tenantId],
+    'SELECT DISTINCT tag.value AS tag FROM items CROSS JOIN json_each(items.tags) AS tag ' +
+    'WHERE tenant_id = $1 ORDER BY tag LIMIT $2 OFFSET $3',
+    [tenantId, limit, offset],
   );
   return rows.map(({ tag }) => tag);
 }
 
-// Worker completion takes the same item-then-job lock order as manual writes.
-export async function fetchFullContent(db: Pool, tenantId: string, id: string, browserOnly: boolean) {
+export async function fetchFullContent(db: Database, tenantId: string, id: string, browserOnly: boolean) {
   return transaction(db, async (client) => {
     const { rows: [item] } = await client.query<ItemDetail>(
-      'SELECT ' + detailFields + " FROM items WHERE tenant_id = $1 AND id = $2 AND kind = 'rss' FOR NO KEY UPDATE",
+      'SELECT ' + detailFields + " FROM items WHERE tenant_id = $1 AND id = $2 AND kind = 'rss'",
       [tenantId, id],
     );
     if (!item || !URL.canParse(item.url)) return null;
@@ -160,7 +141,7 @@ export async function fetchFullContent(db: Pool, tenantId: string, id: string, b
   });
 }
 
-export async function refetchItem(db: Pool, tenantId: string, id: string): Promise<Item | null> {
+export async function refetchItem(db: Database, tenantId: string, id: string): Promise<Item | null> {
   return transaction(db, async (client) => {
     const { rows: [item] } = await client.query<Item>(
       "UPDATE items SET status = 'pending' WHERE tenant_id = $1 AND id = $2 AND kind = 'web' RETURNING " + fields,
@@ -179,7 +160,7 @@ export async function refetchItem(db: Pool, tenantId: string, id: string): Promi
 
 const escapeHtml = (text: string) => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 
-export async function pasteItem(db: Pool, tenantId: string, id: string, text: string): Promise<Item | null> {
+export async function pasteItem(db: Database, tenantId: string, id: string, text: string): Promise<Item | null> {
   const normalized = text.replace(/\r\n?/g, '\n');
   const html = escapeHtml(normalized).split(/\n(?:[ \t]*\n)+/).map((paragraph) => '<p>' + paragraph.replaceAll('\n', '<br>') + '</p>').join('\n');
   const markdown = normalized.replace(/[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]/g, '\\$&');

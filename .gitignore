@@ -22,6 +22,9 @@ pnpm-debug.log*
 # local data
 data/
 storage/
+*.db
+*.db-shm
+*.db-wal
 *.local
 
 # editors / OS

@@ -2,13 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { validateDestination } from '@snatch/ingest';
 import { Hono } from 'hono';
 import type { Context } from 'hono';
-import type { Pool } from 'pg';
 import { z } from 'zod';
 import type { ApiEnv } from './app.js';
 import { askAi, manualAi, readAi, readConfig } from './ai-jobs.js';
 import { AiError, configFields, keyContext, requireSecureKeyTransport } from './ai-provider.js';
 import type { AiConfig } from './ai-provider.js';
-import { transaction } from './db.js';
+import { transaction, type Database } from './db.js';
 import { sealSecret } from './secrets.js';
 
 export { workAi } from './ai-jobs.js';
@@ -27,12 +26,11 @@ const url = text(2_048).transform((input, ctx) => {
 const settingsSchema = z.strictObject({
   baseUrl: url.nullable().transform((value) => value ?? ''),
   chatModel: text(200).nullable().transform((value) => value ?? ''),
-  embeddingModel: text(200).nullish().transform((value) => value ?? ''),
   apiKey: z.string().trim().max(4_096).regex(/^[!-~]*$/).nullish(),
   autoSummarize: z.boolean(),
   autoTag: z.boolean(),
-}).refine(({ baseUrl, chatModel, embeddingModel, apiKey, autoSummarize, autoTag }) =>
-  baseUrl ? !!chatModel : !chatModel && !embeddingModel && !apiKey && !autoSummarize && !autoTag);
+}).refine(({ baseUrl, chatModel, apiKey, autoSummarize, autoTag }) =>
+  baseUrl ? !!chatModel : !chatModel && !apiKey && !autoSummarize && !autoTag);
 const askSchema = z.strictObject({ question: text(2_000).refine(Boolean) });
 
 async function readJson<T>(c: Context, schema: z.ZodType<T>) {
@@ -45,14 +43,13 @@ function publicConfig(config?: AiConfig) {
   return {
     baseUrl: config?.baseUrl ?? '',
     chatModel: config?.chatModel ?? '',
-    embeddingModel: config?.embeddingModel ?? '',
     keyConfigured: !!config?.keyCiphertext,
     autoSummarize: config?.autoSummarize ?? false,
     autoTag: config?.autoTag ?? false,
   };
 }
 
-async function saveConfig(db: Pool, tenantId: string, input: z.output<typeof settingsSchema>) {
+async function saveConfig(db: Database, tenantId: string, input: z.output<typeof settingsSchema>) {
   if (input.baseUrl) {
     try {
       await validateDestination(input.baseUrl, 'fetch');
@@ -61,7 +58,6 @@ async function saveConfig(db: Pool, tenantId: string, input: z.output<typeof set
     }
   }
   return transaction(db, async (client) => {
-    await client.query('SELECT 1 FROM tenants WHERE tenant_id = $1 FOR NO KEY UPDATE', [tenantId]);
     const previous = await readConfig(client, tenantId);
     let keyCiphertext = previous?.keyCiphertext ?? null;
     if (!input.baseUrl || input.apiKey === null || input.apiKey === '') {
@@ -76,35 +72,22 @@ async function saveConfig(db: Pool, tenantId: string, input: z.output<typeof set
       throw new AiError('Provide a new API key or clear the existing key when changing provider origin', 409);
     }
     if (keyCiphertext) requireSecureKeyTransport(input.baseUrl);
-    const providerChanged = !previous || input.baseUrl !== previous.baseUrl || keyCiphertext !== previous.keyCiphertext;
-    const embeddingChanged = providerChanged || input.embeddingModel !== previous?.embeddingModel;
-    if (previous && !embeddingChanged && input.chatModel === previous.chatModel &&
+    if (previous && input.baseUrl === previous.baseUrl && keyCiphertext === previous.keyCiphertext && input.chatModel === previous.chatModel &&
       input.autoSummarize === previous.autoSummarize && input.autoTag === previous.autoTag) return previous;
-    const embeddingRevision = embeddingChanged ? randomUUID() : previous!.embeddingRevision;
     const revision = randomUUID();
     const { rows: [config] } = await client.query<AiConfig>(
-      'INSERT INTO ai_configs (tenant_id, base_url, chat_model, embedding_model, key_ciphertext, auto_summarize, auto_tag, revision, embedding_revision) ' +
-      'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (tenant_id) DO UPDATE SET ' +
-      'base_url = EXCLUDED.base_url, chat_model = EXCLUDED.chat_model, embedding_model = EXCLUDED.embedding_model, ' +
+      'INSERT INTO ai_configs (tenant_id, base_url, chat_model, key_ciphertext, auto_summarize, auto_tag, revision) ' +
+      'VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (tenant_id) DO UPDATE SET ' +
+      'base_url = EXCLUDED.base_url, chat_model = EXCLUDED.chat_model, ' +
       'key_ciphertext = EXCLUDED.key_ciphertext, auto_summarize = EXCLUDED.auto_summarize, auto_tag = EXCLUDED.auto_tag, ' +
-      'revision = EXCLUDED.revision, embedding_revision = EXCLUDED.embedding_revision RETURNING ' + configFields,
-      [tenantId, input.baseUrl, input.chatModel, input.embeddingModel, keyCiphertext, input.autoSummarize, input.autoTag, revision, embeddingRevision],
+      'revision = EXCLUDED.revision RETURNING ' + configFields,
+      [tenantId, input.baseUrl, input.chatModel, keyCiphertext, input.autoSummarize, input.autoTag, revision],
     );
-    if (embeddingChanged && input.embeddingModel) {
-      await client.query(
-        'INSERT INTO ai_jobs (tenant_id, item_id, kind) ' +
-        "SELECT tenant_id, id, 'embedding' FROM items WHERE tenant_id = $1 AND status = 'ready' AND location <> 'feed' " +
-        "AND (full_content_status IS DISTINCT FROM 'pending' OR full_markdown !~ '[^[:space:]]') " +
-        "AND ai_markdown(items) ~ '[^[:space:]]' FOR KEY SHARE SKIP LOCKED " +
-        'ON CONFLICT (tenant_id, item_id, kind) DO UPDATE SET attempts = 0, available_at = now(), lease_token = NULL, lease_until = NULL',
-        [tenantId],
-      );
-    }
     return config!;
   });
 }
 
-export function aiRoutes(db: Pool) {
+export function aiRoutes(db: Database) {
   const routes = new Hono<ApiEnv>();
   routes.onError((error, c) => {
     if (error instanceof AiError) return c.json({ error: error.message }, error.status);
@@ -121,21 +104,21 @@ export function aiRoutes(db: Pool) {
     return c.json(publicConfig(await saveConfig(db, c.var.actor.tenantId, input)));
   });
   routes.get('/items/:id', async (c) => {
-    const id = z.uuid().safeParse(c.req.param('id'));
+    const id = z.uuid().toLowerCase().safeParse(c.req.param('id'));
     if (!id.success) return c.json({ error: 'Item not found' }, 404);
     const result = await readAi(db, c.var.actor.tenantId, id.data);
     return result ? c.json(result) : c.json({ error: 'Item not found' }, 404);
   });
   for (const kind of ['summary', 'tags'] as const) {
     routes.post('/items/:id/' + kind, async (c) => {
-      const id = z.uuid().safeParse(c.req.param('id'));
+      const id = z.uuid().toLowerCase().safeParse(c.req.param('id'));
       if (!id.success) return c.json({ error: 'Item not found' }, 404);
       const force = kind === 'summary' && (await c.req.json<{ force?: boolean }>().catch(() => null))?.force === true;
       return c.json(await manualAi(db, c.var.actor.tenantId, id.data, kind, force));
     });
   }
   routes.post('/items/:id/ask', async (c) => {
-    const id = z.uuid().safeParse(c.req.param('id'));
+    const id = z.uuid().toLowerCase().safeParse(c.req.param('id'));
     if (!id.success) return c.json({ error: 'Item not found' }, 404);
     const body = await readJson(c, askSchema);
     if (!body) return c.json({ error: 'Enter a question' }, 400);

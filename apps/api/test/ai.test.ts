@@ -2,19 +2,13 @@ import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
-import pg from 'pg';
 import { workAi } from '../src/ai.js';
 import { createApp } from '../src/app.js';
 import { createSession, createToken } from '../src/auth.js';
-import { migrate } from '../src/db.js';
-import { listItemSummaries } from '../src/items.js';
+import { Database, migrate } from '../src/db.js';
 import { workOne } from '../src/worker.js';
 
-const connectionString = process.env.TEST_DATABASE_URL;
-
-test('BYOK with PostgreSQL, pgvector and an OpenAI-compatible HTTP provider', {
-  skip: !connectionString && 'set TEST_DATABASE_URL to a dedicated PostgreSQL database with pgvector', timeout: 20_000,
-}, async (t) => {
+test('BYOK with SQLite and an OpenAI-compatible HTTP provider', { timeout: 20_000 }, async (t) => {
   const previousAllowPrivate = process.env.ALLOW_PRIVATE_FETCH;
   const previousMasterKey = process.env.APP_ENCRYPTION_KEY;
   const masterKey = randomBytes(32).toString('base64');
@@ -25,19 +19,12 @@ test('BYOK with PostgreSQL, pgvector and an OpenAI-compatible HTTP provider', {
     if (previousMasterKey === undefined) delete process.env.APP_ENCRYPTION_KEY;
     else process.env.APP_ENCRYPTION_KEY = previousMasterKey;
   });
-  const schema = 'snatch_ai_' + randomUUID().replaceAll('-', '');
-  const control = new pg.Pool({ connectionString });
-  const db = new pg.Pool({ connectionString, options: '-c search_path=' + schema + ',public' });
-  t.after(async () => {
-    await db.end();
-    try { await control.query('DROP SCHEMA IF EXISTS ' + schema + ' CASCADE'); }
-    finally { await control.end(); }
-  });
-  await control.query('CREATE SCHEMA ' + schema);
+  const db = new Database(':memory:');
+  t.after(() => db.end());
   await migrate(db);
 
   type Call = { url: string; authorization?: string; body: {
-    model: string; input?: string; messages?: [{ content: string }, { content: string }];
+    model: string; messages: [{ content: string }, { content: string }];
   } };
   const calls: Call[] = [];
   const requests: Array<(call: Call) => Promise<unknown> | unknown> = [];
@@ -53,13 +40,7 @@ test('BYOK with PostgreSQL, pgvector and an OpenAI-compatible HTTP provider', {
       res.end(JSON.stringify(value));
       return;
     }
-    if (call.url.endsWith('/embeddings')) {
-      const input = call.body.input ?? '';
-      const embedding = input.includes('orthogonal') ? [0, 1] : input.includes('dimension') ? [1, 0, 0] : [1, 0];
-      res.end(JSON.stringify({ data: [{ embedding }] }));
-      return;
-    }
-    const instructions = call.body.messages?.[0].content ?? '';
+    const instructions = call.body.messages[0].content;
     res.end(JSON.stringify({ choices: [{ message: { content: instructions.startsWith('Suggest') ? '["topic", "topic", "reading"]'
       : instructions.startsWith('Answer') ? 'A fixture answer' : 'A fixture summary' } }] }));
   });
@@ -95,17 +76,16 @@ test('BYOK with PostgreSQL, pgvector and an OpenAI-compatible HTTP provider', {
     assert.equal(res.status, status, JSON.stringify(payload));
     return payload as T;
   }
-  async function item(markdown: string, opts: { tenantId?: string; location?: string; sourceId?: string; tag?: string; title?: string; pending?: boolean } = {}) {
+  async function item(markdown: string, opts: { tenantId?: string; location?: string; pending?: boolean } = {}) {
     const id = randomUUID();
     await db.query(
-      'INSERT INTO items (tenant_id, id, url, title, markdown, location, status, source_id, tags) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)',
-      [opts.tenantId ?? a.tenantId, id, 'https://notes.example.test', opts.title ?? 'Notes', markdown, opts.location ?? 'inbox',
-        opts.pending ? 'pending' : 'ready', opts.sourceId ?? null, opts.tag ? [opts.tag] : []],
+      'INSERT INTO items (tenant_id, id, url, title, markdown, location, status) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+      [opts.tenantId ?? a.tenantId, id, 'https://notes.example.test', 'Notes', markdown, opts.location ?? 'inbox', opts.pending ? 'pending' : 'ready'],
     );
     return id;
   }
   const key = 'test-fixture-' + randomUUID();
-  const settings = { baseUrl, chatModel: 'test-chat', embeddingModel: null, autoSummarize: false, autoTag: false };
+  const settings = { baseUrl, chatModel: 'test-chat', autoSummarize: false, autoTag: false };
   const configPath = '/ai/config';
   const itemPath = (id: string) => '/ai/items/' + id;
 
@@ -114,7 +94,7 @@ test('BYOK with PostgreSQL, pgvector and an OpenAI-compatible HTTP provider', {
     for (const method of ['GET', 'PUT']) {
       await json(app.request('/api' + configPath, { method, headers: { Authorization: 'Bearer ' + token } }), 403);
     }
-    assert.deepEqual(await json(request(configPath)), { baseUrl: '', chatModel: '', embeddingModel: '', autoSummarize: false, autoTag: false, keyConfigured: false });
+    assert.deepEqual(await json(request(configPath)), { baseUrl: '', chatModel: '', autoSummarize: false, autoTag: false, keyConfigured: false });
     process.env.ALLOW_PRIVATE_FETCH = 'false';
     await json(request(configPath, 'PUT', { ...settings, apiKey: key }), 400);
     process.env.ALLOW_PRIVATE_FETCH = 'true';
@@ -122,15 +102,15 @@ test('BYOK with PostgreSQL, pgvector and an OpenAI-compatible HTTP provider', {
     process.env.APP_ENCRYPTION_KEY = '';
     await json(request(configPath, 'PUT', { ...settings, apiKey: key }), 503);
     process.env.APP_ENCRYPTION_KEY = masterKey;
-    const saved = { ...settings, embeddingModel: '', keyConfigured: true };
+    const saved = { ...settings, keyConfigured: true };
     assert.deepEqual(await json(request(configPath, 'PUT', { ...settings, baseUrl: baseUrl + '/', apiKey: key })), saved);
     const stored = await db.query<{ key_ciphertext: string }>('SELECT key_ciphertext FROM ai_configs WHERE tenant_id = $1', [a.tenantId]);
     assert.ok(stored.rows[0]?.key_ciphertext);
     assert.equal(stored.rows[0].key_ciphertext.includes(key), false);
     await json(request(configPath, 'PUT', { ...settings, baseUrl: baseUrl.replace('127.0.0.1', 'localhost') }), 409);
     assert.deepEqual(await json(request(configPath)), saved);
-    const cleared = { baseUrl: null, chatModel: null, embeddingModel: null, autoSummarize: false, autoTag: false };
-    const empty = { ...cleared, baseUrl: '', chatModel: '', embeddingModel: '', keyConfigured: false };
+    const cleared = { baseUrl: null, chatModel: null, autoSummarize: false, autoTag: false };
+    const empty = { ...cleared, baseUrl: '', chatModel: '', keyConfigured: false };
     assert.deepEqual(await json(request(configPath, 'PUT', cleared)), empty);
     assert.deepEqual(await json(request(configPath)), empty);
     assert.deepEqual(await json(request(configPath, 'PUT', settings)), { ...saved, keyConfigured: false });
@@ -162,12 +142,12 @@ test('BYOK with PostgreSQL, pgvector and an OpenAI-compatible HTTP provider', {
     assert.equal(calls.length, 1);
     assert.equal(calls[0]?.authorization === 'Bearer ' + key, true);
     assert.equal(calls[0]?.url, '/v1/chat/completions');
-    const context = JSON.parse(calls[0]!.body.messages![1].content);
+    const context = JSON.parse(calls[0]!.body.messages[1].content);
     assert.equal(context.article, 'Selected article ' + 'x'.repeat(15_983));
     const question = 'What is the takeaway?';
     await json(request(path + '/ask', 'POST', { question: ' ' }), 400);
     assert.deepEqual(await json(request(path + '/ask', 'POST', { question })), { answer: 'A fixture answer' });
-    assert.equal(JSON.parse(calls.at(-1)!.body.messages![1].content).question, question);
+    assert.equal(JSON.parse(calls.at(-1)!.body.messages[1].content).question, question);
     assert.deepEqual(await json(request(path + '/tags', 'POST')), { tags: ['topic', 'reading'] });
     assert.deepEqual(await json(request(path)), { summary: 'A fixture summary', tags: ['topic', 'reading'] });
     assert.equal(calls.length, 3);
@@ -251,42 +231,29 @@ test('BYOK with PostgreSQL, pgvector and an OpenAI-compatible HTTP provider', {
     await invalidate(() => json(request(configPath, 'PUT', { ...settings, chatModel: 'new-chat-model' })));
     assert.deepEqual(await json(request(path + '/summary', 'POST')), { summary: 'A fixture summary' });
     assert.equal(calls.at(-1)?.body.model, 'new-chat-model');
-    assert.equal(JSON.parse(calls.at(-1)!.body.messages![1].content).article, 'Full article');
+    assert.equal(JSON.parse(calls.at(-1)!.body.messages[1].content).article, 'Full article');
   });
 
-  await t.test('embedding backfill enables ranked results with all filters and lexical fallback', async () => {
-    const sourceId = randomUUID();
-    await db.query("INSERT INTO sources (tenant_id, id, kind, address, title) VALUES ($1, $2, 'rss', 'https://feeds.example.test/rss', 'Fixture')", [a.tenantId, sourceId]);
-    const opts = { sourceId, tag: 'travel', location: 'archive' };
-    const both = await item('exoplanet orbit', opts);
-    const semantic = await item('Remote world ' + 'z'.repeat(500), opts);
-    const lexical = await item('exoplanet orthogonal', opts);
-    await item('dimension', opts);
-    await item('exoplanet feed', { ...opts, location: 'feed' });
-    await item('other source', { ...opts, sourceId: undefined });
-    await item('other tag', { ...opts, tag: 'other' });
-    await item('exoplanet', { ...opts, sourceId: undefined, tenantId: b.tenantId });
-    const query = '/items?location=archive&tag=travel&sourceId=' + sourceId + '&q=exoplanet';
-    const ids = async () => (await json(request(query)) as Array<{ id: string }>).map(({ id }) => id);
-    assert.deepEqual(await ids(), [lexical, both]);
+  await t.test('retryable provider errors delay automatic work and stop after three attempts', async () => {
+    await json(request(configPath, 'PUT', { ...settings, autoSummarize: true }));
+    const id = await item('Article to retry');
+    const path = itemPath(id);
     const before = calls.length;
-    await json(request(configPath, 'PUT', { ...settings, embeddingModel: 'test-embedding' }));
-    let count = 0;
-    while (await workAi(db)) assert.ok(++count < 30);
-    assert.ok(calls.slice(before).every(({ url, body }) => url === '/v1/embeddings' && !body.input?.includes('exoplanet feed')));
-    assert.deepEqual(await ids(), [both, lexical, semantic]);
-    const [entry] = await listItemSummaries(db, a.tenantId, { ...opts, q: 'exoplanet', location: 'archive' }, { limit: 1, offset: 2 });
-    assert.equal(entry?.id, semantic);
-    assert.equal(entry.excerpt.length, 400);
-    requests.push(() => 502);
-    assert.deepEqual(await ids(), [lexical, both]);
-    await json(request(configPath, 'PUT', { ...settings, embeddingModel: 'another-model' }));
-    assert.deepEqual(await ids(), [lexical, both]);
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      requests.push(() => 429);
+      assert.equal(await workAi(db), true);
+      assert.equal(calls.length, before + attempt);
+      assert.equal(await workAi(db), false);
+      if (attempt < 3) {
+        assert.deepEqual(await json(request(path)), { summary: null, tags: [], pending: true });
+        await db.query('UPDATE ai_jobs SET available_at = now() WHERE tenant_id = $1 AND item_id = $2', [a.tenantId, id]);
+      }
+    }
+    assert.deepEqual(await json(request(path)), { summary: null, tags: [] });
     await json(request(configPath, 'PUT', settings));
-    assert.deepEqual(await ids(), [lexical, both]);
   });
 
-  await t.test('RSS AI follows the available text through fetch, retry and embedding backfill', async () => {
+  await t.test('RSS AI follows the available text through fetch and refetch', async () => {
     const id = await item('Feed excerpt');
     await db.query("UPDATE items SET kind = 'rss' WHERE id = $1", [id]);
     const path = itemPath(id);
@@ -296,7 +263,7 @@ test('BYOK with PostgreSQL, pgvector and an OpenAI-compatible HTTP provider', {
       await json(request(path + '/summary', 'POST'));
       await json(request(path + '/tags', 'POST'));
       await json(request(path + '/ask', 'POST', { question: 'What happened?' }));
-      assert.deepEqual(calls.slice(before).map(({ body }) => JSON.parse(body.messages![1].content).article),
+      assert.deepEqual(calls.slice(before).map(({ body }) => JSON.parse(body.messages[1].content).article),
         [expected, expected, expected]);
     }
     await checkChat('Feed excerpt');
@@ -315,22 +282,16 @@ test('BYOK with PostgreSQL, pgvector and an OpenAI-compatible HTTP provider', {
     assert.ok(await workOne(db, async () => ({ status: 'blocked', title: '', html: '', markdown: '' })));
     await checkChat('Feed excerpt');
 
-    const fullOnly = await item('');
-    await db.query("UPDATE items SET kind = 'rss', full_content_status = 'ready', full_markdown = 'Only text' WHERE id = $1", [fullOnly]);
-    await json(request(configPath, 'PUT', { ...settings, embeddingModel: 'test-embedding', autoSummarize: true, autoTag: true }));
-    const before = calls.length;
-    while (await workAi(db)) assert.ok(calls.length - before < 50);
-    const inputs = calls.slice(before).map(({ body }) => body.input);
-    assert.ok(inputs.includes('Notes\n\nOnly text'));
-    assert.ok(inputs.includes('Notes\n\nFeed excerpt'));
-
+    await json(request(configPath, 'PUT', { ...settings, autoSummarize: true, autoTag: true }));
     await json(request(fetchPath, 'POST', { browserOnly: true }), 202);
     assert.ok(await workOne(db, async () => ({ status: 'ready', title: '', html: '', markdown: 'Revised story' })));
     assert.deepEqual(await json(request(path)), { summary: null, tags: [], pending: true });
     const start = calls.length;
-    for (let i = 0; i < 3; i++) assert.ok(await workAi(db));
-    const generated = calls.slice(start).map(({ body }) => body.input ?? JSON.parse(body.messages![1].content).article);
-    assert.deepEqual(generated.sort(), ['Notes\n\nRevised story', 'Revised story', 'Revised story']);
+    assert.ok(await workAi(db));
+    assert.ok(await workAi(db));
+    assert.equal(await workAi(db), false);
+    const generated = calls.slice(start).map(({ body }) => JSON.parse(body.messages[1].content).article);
+    assert.deepEqual(generated, ['Revised story', 'Revised story']);
     const saved = await json(request(path));
     assert.deepEqual(saved, { summary: 'A fixture summary', tags: ['topic', 'reading'] });
     await json(request(fetchPath, 'POST', { browserOnly: true }), 202);
@@ -338,57 +299,6 @@ test('BYOK with PostgreSQL, pgvector and an OpenAI-compatible HTTP provider', {
     assert.ok(await workOne(db, async () => ({ status: 'ready', title: '', html: '', markdown: 'Revised story' })));
     assert.equal(await workAi(db), false);
     assert.deepEqual(await json(request(path)), saved);
-    assert.equal(calls.length, start + 3);
-  });
-
-  await t.test('embedding backfill includes an unchanged article while its fetch waits on settings', async () => {
-    const user = await member();
-    const save = (embeddingModel: string) => json(request(configPath, 'PUT', { ...settings, embeddingModel }, user.cookie));
-    await save('old-model');
-    const id = await item('Unchanged excerpt', { tenantId: user.tenantId });
-    await db.query("UPDATE items SET kind = 'rss' WHERE id = $1", [id]);
-    await json(request('/items/' + id + '/full-content', 'POST', {}, user.cookie), 202);
-    assert.ok(await workAi(db));
-    const blocker = await db.connect();
-    async function waitForWaiter(pid: number) {
-      for (let attempt = 0; attempt < 100; attempt++) {
-        const { rows } = await db.query<{ pid: number }>('SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))', [pid]);
-        if (rows[0]) return rows[0].pid;
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
-      assert.fail('expected a blocked transaction');
-    }
-    try {
-      await blocker.query('BEGIN');
-      const lock = await blocker.query('SELECT pg_backend_pid() AS pid FROM ai_configs WHERE tenant_id = $1 FOR UPDATE', [user.tenantId]);
-      const saving = save('replacement-model');
-      const writer = await waitForWaiter(lock.rows[0].pid);
-      const fetching = workOne(db, async () => ({ status: 'blocked', title: '', html: '', markdown: '' }));
-      await waitForWaiter(writer);
-      await blocker.query('COMMIT');
-      await Promise.all([saving, fetching]);
-    } finally {
-      await blocker.query('ROLLBACK');
-      blocker.release();
-    }
-    assert.ok(await workAi(db));
-    assert.equal(calls.at(-1)?.body.model, 'replacement-model');
-    assert.equal(calls.at(-1)?.body.input, 'Notes\n\nUnchanged excerpt');
-  });
-
-  await t.test('changing embedding model during a refetch embeds only the final full article', async () => {
-    const user = await member();
-    const id = await item('Short excerpt', { tenantId: user.tenantId });
-    const save = (embeddingModel: string) => json(request(configPath, 'PUT', { ...settings, embeddingModel }, user.cookie));
-    await db.query("UPDATE items SET kind = 'rss', full_content_status = 'ready', full_markdown = 'Full story' WHERE id = $1", [id]);
-    await save('old-model');
-    assert.ok(await workAi(db));
-    const before = calls.length;
-    await json(request('/items/' + id + '/full-content', 'POST', { browserOnly: true }, user.cookie), 202);
-    await save('new-model');
-    await workAi(db);
-    assert.ok(await workOne(db, async () => ({ status: 'ready', title: '', html: '', markdown: 'Full story' })));
-    assert.ok(await workAi(db));
-    assert.deepEqual(calls.slice(before).map(({ body }) => [body.model, body.input]), [['new-model', 'Notes\n\nFull story']]);
+    assert.equal(calls.length, start + 2);
   });
 });

@@ -10,14 +10,11 @@ This document is authoritative. Decisions below are locked; change them only by 
   - Frontend: React + Vite.
   - Backend: Hono on Node.js.
   - MCP: `@modelcontextprotocol/sdk`.
-- Database: PostgreSQL.
-  - Full-text search (`tsvector`) plus `pg_trgm` for CJK / Traditional Chinese substring and fuzzy search.
-  - `pgvector` optional, used only when a tenant configures an embedding model (Phase 3).
+- Database: SQLite in WAL mode.
   - Background jobs run on a DB-backed queue (`pg-boss` or a transactional job table). No Redis.
 - File storage: a storage adapter interface. V1 implementation is the local filesystem on a Docker volume; the interface must allow an S3/R2 adapter later.
-- Docker Compose runs exactly three services:
+- Docker Compose runs two services:
   - `app` — API, web UI, MCP, workers.
-  - `postgres` — with `pg_trgm` (and `pgvector` available).
   - `browser` — headless Chromium sidecar on the internal network only (e.g. `browserless/chromium` or a Playwright browser server). Not exposed to the host.
 
 ## 2. Multi-tenancy and auth
@@ -37,7 +34,7 @@ This document is authoritative. Decisions below are locked; change them only by 
 - The Inbox view lists unread items from both `inbox` and `feed`. Opening an RSS article marks it read and keeps it in the reader. Other item types are marked read manually.
 - Feed and RSS source views offer **Mark all read**. Feed covers all items in `feed`. A source view covers that source's items in Feed, Inbox, and Later.
 - Lists can sort by publication time (falling back to save time), newest or oldest first, or by title. The web app remembers the selection.
-- Tags on items; full-text search across items.
+- Tags on items; metadata filters.
 - Desktop: three panes — left nav (locations, tags, feeds), middle item list, right reader with a collapsible AI panel. Keyboard shortcuts at minimum: `j`/`k` next / previous, `e` archive, `l` later, `/` search.
 - Mobile: responsive single-pane layout plus PWA manifest (works when added to the iPhone Safari home screen).
 - Reader controls: font size, line width, and Kami / Light / Dark / Sepia themes; reading progress persisted per item. Kami is the default workspace theme and uses system serif fonts.
@@ -77,13 +74,13 @@ Highlights, notes, spaced repetition, MOBI / AZW3, YouTube transcripts, X thread
 - Drag-and-drop upload and import by URL. Keep the original file for download.
 - Extract cover, title, author and metadata.
 - Persist reading progress (page for PDF, CFI for EPUB).
-- Background plain-text extraction into Postgres for search and AI.
+- Background plain-text extraction into SQLite for AI.
 - Max upload size 100 MB by default (`MAX_UPLOAD_MB`).
 
 ## 5. Search and BYOK AI
 
-- Search: Postgres FTS + `pg_trgm` by default. Hybrid semantic search with `pgvector` turns on only when the tenant sets an embedding model.
-- BYOK: per-tenant OpenAI-compatible provider config — `base_url`, chat model, optional embedding model, API key encrypted at rest with AES-256-GCM using `APP_ENCRYPTION_KEY`. Works with OpenAI, OpenRouter, Magpie / LiteLLM, self-hosted models, or compatible agent endpoints.
+- The list and MCP filter titles, URLs and book authors by literal substring.
+- BYOK: per-tenant OpenAI-compatible provider config — `base_url`, chat model, API key encrypted at rest with AES-256-GCM using `APP_ENCRYPTION_KEY`. Works with OpenAI, OpenRouter, Magpie / LiteLLM, self-hosted models, or compatible agent endpoints.
 - Features: article summary, single-article Q&A, auto-tag suggestions.
 - Triggering: manual by default. Optional per-tenant toggle to auto-summarize / auto-tag items entering Library `inbox`. Never auto-run on Feed items.
 
@@ -108,7 +105,7 @@ Highlights, notes, spaced repetition, MOBI / AZW3, YouTube transcripts, X thread
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `DATABASE_URL` | — | Postgres connection |
+| `DATABASE_PATH` | `STORAGE_DIR/snatch.db` | SQLite file |
 | `APP_ENCRYPTION_KEY` | — | AES-256-GCM key for BYOK secrets |
 | `SINGLE_USER_MODE` | `true` | Single-user vs multi-tenant |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | — | Seeded admin in single-user mode |
@@ -129,12 +126,12 @@ Each phase ships as its own PR against `main` with passing typecheck, lint, test
 
 ### Phase 1 — skeleton and core reading loop
 
-- Monorepo scaffold; Docker Compose with `app` + `postgres` + `browser`.
-- Postgres schema and migrations: all core tables with `tenant_id`, `pg_trgm` enabled, job queue.
+- Monorepo scaffold; Docker Compose with `app` + `browser`.
+- SQLite schema and migrations with tenant isolation and job queues.
 - Auth: single-user mode, multi-tenant mode, sessions, PATs.
 - Web URL ingestion: HTTP + Readability, Chromium sidecar fallback, manual browser re-fetch, SSRF protection.
 - Library (`inbox`/`later`/`archive`) and Feed triage; tags.
-- FTS + `pg_trgm` search.
+- Filter by title, URL and book author.
 - Desktop three-pane and mobile PWA reader UI: typography controls, Light / Dark / Sepia, keyboard shortcuts, reading progress.
 - Automated tests plus build / typecheck verification.
 
@@ -146,7 +143,7 @@ Each phase ships as its own PR against `main` with passing typecheck, lint, test
 
 ### Phase 3 — AI, agents, end-to-end
 
-- BYOK AI: encrypted provider config, summary, single-article Q&A, auto-tag, optional `pgvector`.
+- BYOK AI: encrypted provider config, summary, single-article Q&A, auto-tag.
 - Streamable HTTP `/mcp` with the 10 tools and chunked reading.
 - Outbound webhooks.
 - End-to-end Docker Compose verification.

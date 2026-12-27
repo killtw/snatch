@@ -1,28 +1,16 @@
 import assert from 'node:assert/strict';
-import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import { test } from 'node:test';
-import pg from 'pg';
 import { createApp } from '../src/app.js';
-import { migrate } from '../src/db.js';
+import { Database, migrate } from '../src/db.js';
 import type { Source } from '../src/feeds.js';
 import type { Item } from '../src/items.js';
 
-const connectionString = process.env.TEST_DATABASE_URL;
 const authConfig = { singleUser: false, autoLogin: false, allowSignup: true };
 
-test('PostgreSQL inbound email API', { timeout: 15_000, skip: !connectionString }, async (t) => {
-  const control = new pg.Pool({ connectionString });
-  const schema = 'snatch_email_test_' + randomUUID().replaceAll('-', '');
-  const db = new pg.Pool({ connectionString, options: '-c search_path=' + schema + ',public' });
-  t.after(async () => {
-    await db.end();
-    try {
-      await control.query('DROP SCHEMA IF EXISTS ' + schema + ' CASCADE');
-    } finally {
-      await control.end();
-    }
-  });
-  await control.query('CREATE SCHEMA ' + schema);
+test('SQLite inbound email API', { timeout: 15_000 }, async (t) => {
+  const db = new Database(':memory:');
+  t.after(() => db.end());
   await migrate(db);
 
   const cloudflareSecret = randomBytes(32).toString('hex');
@@ -178,11 +166,12 @@ test('PostgreSQL inbound email API', { timeout: 15_000, skip: !connectionString 
 
   await t.test('rolls back the Mailgun receipt when the item write fails', async () => {
     const form = { ...signedMailgunFields(), sender: newsletter.sender, recipient: current, subject: 'Retry after rollback', 'body-plain': 'Retried message' };
-    await db.query("ALTER TABLE items ADD CONSTRAINT test_reject_email CHECK (title <> 'Retry after rollback')");
+    await db.query(`CREATE TEMP TRIGGER test_reject_email BEFORE INSERT ON items
+      WHEN NEW.title = 'Retry after rollback' BEGIN SELECT RAISE(ABORT, 'Reject test email'); END`);
     try {
       assert.equal((await mailgun(form)).status, 500);
     } finally {
-      await db.query('ALTER TABLE items DROP CONSTRAINT test_reject_email');
+      await db.query('DROP TRIGGER test_reject_email');
     }
     assert.equal((await mailgun(form)).status, 200);
     assert.ok((await items(a, 'inbox')).some((item) => item.title === form.subject));

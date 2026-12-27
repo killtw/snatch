@@ -3,16 +3,16 @@ import type { ToolCallback } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { Hono } from 'hono';
-import type { Pool } from 'pg';
 import { z } from 'zod';
 import { authenticate } from './auth.js';
 import type { AuthConfig, Scope } from './auth.js';
+import type { Database } from './db.js';
 import { httpUrl } from './feed-xml.js';
 import { FeedSubscriptionError, listSources, subscribeFeed, subscribeInput, unsubscribeFeed } from './feeds.js';
-import { createItem, itemPageLimit, itemPageOffset, itemSort, listItemSummaries, location, maxItemOffset, nonNul, tag } from './items.js';
-import { deleteItem, listItemTags, patchItem, readItemChunk } from './mcp-items.js';
+import { createItem, itemPageLimit, itemPageOffset, itemSort, listItemSummaries, listTags, location, maxItemOffset, nonNul, tag } from './items.js';
+import { deleteItem, patchItem, readItemChunk } from './mcp-items.js';
 
-const id = z.uuid();
+const id = z.uuid().toLowerCase();
 const page = { offset: itemPageOffset.default(0), limit: itemPageLimit.default(25) };
 const filters = {
   location: location.optional().describe('Inbox contains unread items from inbox and feed. Feed contains all items in feed.'),
@@ -43,7 +43,7 @@ function paginated<T>(rows: T[], limit: number, offset: number) {
   return { items: rows.slice(0, limit), nextOffset: rows.length > limit && end <= maxItemOffset ? end : null };
 }
 
-function toolServer(db: Pool, tenantId: string, scope: Scope) {
+function toolServer(db: Database, tenantId: string, scope: Scope) {
   const server = new McpServer({ name: 'snatch', version: '0.1.0' });
 
   function register<S extends z.ZodObject>(name: string, description: string, inputSchema: S, destructive: boolean | undefined,
@@ -60,7 +60,7 @@ function toolServer(db: Pool, tenantId: string, scope: Scope) {
     server.registerTool<never, S>(name, { description, inputSchema, annotations }, callback as ToolCallback<S>);
   }
 
-  register('search_items', 'Search saved items by title or text, with optional filters.', z.strictObject({
+  register('search_items', 'Search saved items by a case-insensitive substring of the title, URL, or ebook author, with optional filters.', z.strictObject({
     q: z.string().trim().min(1).max(400).refine(nonNul), ...filters, ...page,
   }), undefined, async ({ limit, offset, ...filters }) => result(paginated(
     await listItemSummaries(db, tenantId, filters, { limit: limit + 1, offset }), limit, offset,
@@ -77,7 +77,7 @@ function toolServer(db: Pool, tenantId: string, scope: Scope) {
       return item ? result(item) : toolError('Item not found');
     });
   register('list_tags', 'List saved item tags in alphabetical order.', z.strictObject(page), undefined, async ({ limit, offset }) => {
-    const page = paginated(await listItemTags(db, tenantId, limit + 1, offset), limit, offset);
+    const page = paginated(await listTags(db, tenantId, limit + 1, offset), limit, offset);
     return result({ tags: page.items, nextOffset: page.nextOffset });
   });
   register('list_feeds', 'List RSS subscriptions in title order.', z.strictObject(page), undefined, async ({ limit, offset }) => {
@@ -115,7 +115,7 @@ function toolServer(db: Pool, tenantId: string, scope: Scope) {
   return server;
 }
 
-export function mcpRoutes(db: Pool, config: AuthConfig): Hono {
+export function mcpRoutes(db: Database, config: AuthConfig): Hono {
   const routes = new Hono();
   routes.use('/', async (c, next) => {
     await next();

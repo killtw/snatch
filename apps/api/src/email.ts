@@ -2,11 +2,11 @@ import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from
 import { domainToASCII } from 'node:url';
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
-import type { Pool } from 'pg';
 import { z } from 'zod';
 import { sanitizeContent } from '@snatch/ingest';
 import type { ApiEnv } from './app.js';
 import { transaction } from './db.js';
+import type { Database } from './db.js';
 
 const requestLimit = 1_250_000;
 const clockSkewSeconds = 300;
@@ -108,23 +108,23 @@ function messageIdFromHeaders(value: string | undefined): string | undefined {
   }
 }
 
-async function storeEmail(db: Pool, email: Email, delivery?: Delivery): Promise<'accepted' | 'unknown-recipient' | 'expired'> {
+async function storeEmail(db: Database, email: Email, delivery?: Delivery): Promise<'accepted' | 'unknown-recipient' | 'expired'> {
   return transaction(db, async (client) => {
     const { rows: [alias] } = await client.query<{ tenant_id: string }>(
-      'SELECT tenant_id FROM inbound_email_aliases WHERE local_part = $1 FOR SHARE', [email.localPart],
+      'SELECT tenant_id FROM inbound_email_aliases WHERE local_part = $1', [email.localPart],
     );
     if (!alias) return 'unknown-recipient';
     if (delivery) {
-      await client.query('DELETE FROM mailgun_deliveries WHERE expires_at < clock_timestamp()');
-      const { rows: [receipt] } = await client.query<{ fresh: boolean; claimed: boolean }>(
-        'WITH delivery AS (SELECT $3::timestamptz >= clock_timestamp() AS fresh), receipt AS (' +
-        'INSERT INTO mailgun_deliveries (token_hash, tenant_id, expires_at) SELECT $1, $2, $3::timestamptz ' +
-        'FROM delivery WHERE fresh ON CONFLICT DO NOTHING RETURNING 1) ' +
-        'SELECT fresh, EXISTS (SELECT 1 FROM receipt) AS claimed FROM delivery',
+      await client.query('DELETE FROM mailgun_deliveries WHERE expires_at < now()');
+      const { rowCount } = await client.query(
+        'INSERT INTO mailgun_deliveries (token_hash, tenant_id, expires_at) SELECT $1, $2, $3 WHERE $3 >= now() ' +
+        'ON CONFLICT (token_hash) DO NOTHING',
         [delivery.tokenHash, alias.tenant_id, delivery.expiresAt],
       );
-      if (!receipt?.fresh) return 'expired';
-      if (!receipt.claimed) return 'accepted';
+      if (!rowCount) {
+        const { rows: [receipt] } = await client.query<{ fresh: 0 | 1 }>('SELECT $1 >= now() AS fresh', [delivery.expiresAt]);
+        return receipt?.fresh ? 'accepted' : 'expired';
+      }
     }
     const { rows: [source] } = await client.query<{ id: string; auto_inbox: boolean }>(
       "INSERT INTO sources (tenant_id, id, kind, address, title) VALUES ($1, $2, 'email', $3, $3) " +
@@ -142,7 +142,7 @@ async function storeEmail(db: Pool, email: Email, delivery?: Delivery): Promise<
   });
 }
 
-export function aliasRoutes(db: Pool, domain = process.env.INBOUND_EMAIL_DOMAIN) {
+export function aliasRoutes(db: Database, domain = process.env.INBOUND_EMAIL_DOMAIN) {
   const app = new Hono<ApiEnv>();
   const host = configuredDomain(domain);
   const generate = () => 'snatch-' + randomBytes(18).toString('hex');
@@ -164,7 +164,7 @@ export function aliasRoutes(db: Pool, domain = process.env.INBOUND_EMAIL_DOMAIN)
   return app;
 }
 
-export function emailWebhooks(db: Pool, config: EmailConfig = {
+export function emailWebhooks(db: Database, config: EmailConfig = {
   domain: process.env.INBOUND_EMAIL_DOMAIN,
   cloudflareSecret: process.env.CLOUDFLARE_EMAIL_WEBHOOK_SECRET,
   mailgunKey: process.env.MAILGUN_SIGNING_KEY,

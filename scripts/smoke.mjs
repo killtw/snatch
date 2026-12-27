@@ -60,7 +60,8 @@ try {
   assert.ok(item.html.includes(paragraph));
   assert.ok(item.markdown.includes(paragraph));
   await api('/items/' + item.id, 'PATCH', {location:'later', progress:0.5, tags:['coast']});
-  const matches = await api('/items?' + new URLSearchParams({location:'later', q:'海岸', tag:'coast'}));
+  const matches = await api('/items?' + new URLSearchParams({location:'later', q:'fixture', tag:'coast'}));
+  assert.deepEqual(await api('/items?' + new URLSearchParams({ location: 'later', q: '北海岸' })), []);
   assert.ok(matches.some(match => match.id === item.id));
   assert.equal((await api('/items/' + item.id)).progress, 0.5);
   const origin = 'http://127.0.0.1:' + fixture.address().port;
@@ -85,7 +86,7 @@ try {
   assert.ok(!(await api(inbox)).some(row => row.id === entry.id));
   assert.ok((await api('/items?location=feed')).some(row => row.id === entry.id));
   const syntheticKey = randomUUID();
-  await api('/ai/config', 'PUT', { baseUrl: origin + '/v1', apiKey: syntheticKey, chatModel: 'fixture', embeddingModel: '', autoTag: false, autoSummarize: false });
+  await api('/ai/config', 'PUT', { baseUrl: origin + '/v1', apiKey: syntheticKey, chatModel: 'fixture', autoTag: false, autoSummarize: false });
   const config = await api('/ai/config');
   assert.equal(config.keyConfigured, true);
   assert.ok(!JSON.stringify(config).includes(syntheticKey));

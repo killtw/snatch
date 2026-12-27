@@ -5,17 +5,14 @@ import { createServer } from 'node:http';
 import type { RequestListener } from 'node:http';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
-import pg from 'pg';
 import { createApp } from '../src/app.js';
 import { createToken } from '../src/auth.js';
-import { migrate } from '../src/db.js';
+import { Database, migrate } from '../src/db.js';
 import { workOne } from '../src/worker.js';
 import { pollOne } from '../src/feeds.js';
 import type { Source } from '../src/feeds.js';
 import type { Item } from '../src/items.js';
 
-const connectionString = process.env.TEST_DATABASE_URL;
-const skip = connectionString ? false : 'set TEST_DATABASE_URL to a dedicated PostgreSQL database';
 const lastModified = 'Wed, 21 Oct 2015 07:28:00 GMT';
 
 async function fixture(t: TestContext, listener: RequestListener) {
@@ -34,19 +31,9 @@ async function fixture(t: TestContext, listener: RequestListener) {
   return 'http://127.0.0.1:' + listen.port;
 }
 
-test('RSS sources, OPML and polling use PostgreSQL', { timeout: 20_000, skip }, async (t) => {
-  const control = new pg.Pool({ connectionString });
-  const schema = 'snatch_rss_test_' + randomUUID().replaceAll('-', '');
-  const db = new pg.Pool({ connectionString, options: '-c search_path=' + schema + ',public' });
-  t.after(async () => {
-    await db.end();
-    try {
-      await control.query('DROP SCHEMA IF EXISTS ' + schema + ' CASCADE');
-    } finally {
-      await control.end();
-    }
-  });
-  await control.query('CREATE SCHEMA ' + schema);
+test('RSS sources, OPML and polling use SQLite', { timeout: 20_000 }, async (t) => {
+  const db = new Database(':memory:');
+  t.after(() => db.end());
   await migrate(db);
   const app = createApp(db, { singleUser: false, autoLogin: false, allowSignup: false });
   const tenantId = randomUUID();
@@ -67,7 +54,7 @@ test('RSS sources, OPML and polling use PostgreSQL', { timeout: 20_000, skip }, 
     return await result.json() as Source;
   }
   async function schedule(id: string) {
-    await db.query("UPDATE rss_polls SET available_at = now() - interval '1 second' WHERE tenant_id = $1 AND source_id = $2", [tenantId, id]);
+    await db.query('UPDATE rss_polls SET available_at = $3 WHERE tenant_id = $1 AND source_id = $2', [tenantId, id, new Date(0)]);
   }
   async function items(sourceId: string) {
     const response = await request('/items?sourceId=' + sourceId);
@@ -274,12 +261,12 @@ test('RSS sources, OPML and polling use PostgreSQL', { timeout: 20_000, skip }, 
     });
     assert.equal(await pollOne(db), false);
     const secondsUntilPoll = async () => {
-      const { rows: [row] } = await db.query<{ seconds: number }>(
-        'SELECT EXTRACT(EPOCH FROM available_at - now())::float AS seconds FROM rss_polls WHERE tenant_id = $1 AND source_id = $2',
+      const { rows: [row] } = await db.query<{ available_at: Date }>(
+        'SELECT available_at FROM rss_polls WHERE tenant_id = $1 AND source_id = $2',
         [tenantId, source.id],
       );
       assert.ok(row);
-      return row.seconds;
+      return (row.available_at.getTime() - Date.now()) / 1000;
     };
     assert.ok(await secondsUntilPoll() > 1_795);
 
@@ -311,8 +298,8 @@ test('RSS sources, OPML and polling use PostgreSQL', { timeout: 20_000, skip }, 
     mode = 'atom';
     await schedule(source.id);
     await db.query(
-      "UPDATE rss_polls SET lease_token = gen_random_uuid(), lease_until = now() - interval '1 second' WHERE source_id = $1",
-      [source.id],
+      'UPDATE rss_polls SET lease_token = $2, lease_until = $3 WHERE source_id = $1',
+      [source.id, randomUUID(), new Date(0)],
     );
     assert.equal(await pollOne(db), true);
     assert.deepEqual(requests.splice(0), [['/redirect', undefined, undefined], ['/atom', undefined, undefined]]);
@@ -362,7 +349,7 @@ test('RSS sources, OPML and polling use PostgreSQL', { timeout: 20_000, skip }, 
     await started.promise;
     try {
       assert.equal(await pollOne(db), false);
-      await db.query("UPDATE rss_polls SET lease_until = now() - interval '1 second' WHERE source_id = $1", [source.id]);
+      await db.query('UPDATE rss_polls SET lease_until = $2 WHERE source_id = $1', [source.id, new Date(0)]);
       handleRss = undefined;
       mode = 'atom';
       assert.equal(await pollOne(db), true);

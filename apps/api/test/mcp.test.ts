@@ -9,13 +9,11 @@ import type { AddressInfo } from 'node:net';
 import { serve } from '@hono/node-server';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import pg from 'pg';
 import { createApp } from '../src/app.js';
 import { createSession, createToken, revokeToken, seedAdmin, signup } from '../src/auth.js';
 import { cleanDeletedBook } from '../src/mcp-items.js';
-import { migrate } from '../src/db.js';
+import { Database, migrate } from '../src/db.js';
 
-const connectionString = process.env.TEST_DATABASE_URL;
 const config = { singleUser: false, autoLogin: false, allowSignup: true };
 const password = 'synthetic-mcp-test-password';
 const readTools = ['get_item', 'list_feeds', 'list_items', 'list_tags', 'search_items'];
@@ -38,21 +36,9 @@ async function failure(client: Client, name: string, args: Args, message: RegExp
   assert.match(JSON.stringify(response.content), message);
 }
 
-const coverage = { timeout: 15_000, skip: connectionString ? false : 'set TEST_DATABASE_URL to a dedicated PostgreSQL database' };
-
-test('MCP Streamable HTTP against PostgreSQL', coverage, async (t) => {
-  const control = new pg.Pool({ connectionString });
-  const schema = 'snatch_mcp_' + randomUUID().replaceAll('-', '');
-  const db = new pg.Pool({ connectionString, options: '-c search_path=' + schema + ',public' });
-  t.after(async () => {
-    await db.end();
-    try {
-      await control.query('DROP SCHEMA IF EXISTS ' + schema + ' CASCADE');
-    } finally {
-      await control.end();
-    }
-  });
-  await control.query('CREATE SCHEMA ' + schema);
+test('MCP Streamable HTTP against SQLite', { timeout: 15_000 }, async (t) => {
+  const db = new Database(':memory:');
+  t.after(() => db.end());
   await migrate(db);
   const storage = await mkdtemp(join(tmpdir(), 'snatch-mcp-'));
   const previousStorage = process.env.STORAGE_DIR;
@@ -167,7 +153,10 @@ test('MCP Streamable HTTP against PostgreSQL', coverage, async (t) => {
     await failure(reader, 'get_item', { id: itemId, limit: 16_001 }, /invalid/i);
     await failure(reader, 'get_item', { id: otherItemId }, /Item not found/);
     await failure(reader, 'list_items', { limit: 101 }, /invalid/i);
-    const { items } = await success<{ items: Identified[] }>(reader, 'search_items', { q: '\u95b1\u8b80' });
+    const search = (q: string) => success<{ items: Identified[] }>(reader, 'search_items', { q });
+    const { items } = await search('EXAMPLE.COM/BIRCH');
+    assert.deepEqual((await search('\u95b1\u8b80')).items, []);
+    assert.deepEqual((await search('%_')).items, []);
     assert.deepEqual(items.map(({ id }) => id), [itemId]);
     assert.equal('markdown' in items[0]!, false);
     assert.equal('html' in items[0]!, false);
@@ -214,8 +203,8 @@ test('MCP Streamable HTTP against PostgreSQL', coverage, async (t) => {
     async function add(suffix: string, tenantId: string, kind: string, title: string, location: string, publication: string | null, isRead = false) {
       const id = '00000000-0000-4000-8000-00000000000' + suffix;
       await db.query('INSERT INTO items (tenant_id, id, kind, url, title, location, published_at, created_at, is_read, tags) ' +
-        "VALUES ($1, $2, $3, $4, $5, $6, $7, '2025-04-02T12:00:00Z', $8, ARRAY['inbox-fixture'])",
-      [tenantId, id, kind, articleUrl, title, location, publication, isRead]);
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, '2025-04-02T12:00:00.000Z', $8, $9)",
+      [tenantId, id, kind, articleUrl, title, location, publication, isRead, ['inbox-fixture']]);
       return id;
     }
     const rss = await add('1', primary.tenantId, 'rss', 'birch', 'feed', publishedAt);
@@ -259,12 +248,15 @@ test('MCP Streamable HTTP against PostgreSQL', coverage, async (t) => {
       for (const { tenantId } of [primary, other]) {
         await db.query('INSERT INTO items (tenant_id, id, kind, url, title, markdown, status) VALUES ($1, $2, $3, $4, $5, $6, $7)',
           [tenantId, id, kind, '', kind + ' fixture', 'First section\n\nSecond section', 'ready']);
-        await db.query('INSERT INTO ebooks (tenant_id, item_id, filename, byte_length) VALUES ($1, $2, $3, 1)',
-          [tenantId, id, 'fixture.' + kind]);
+        await db.query('INSERT INTO ebooks (tenant_id, item_id, filename, byte_length, author) VALUES ($1, $2, $3, 1, $4)',
+          [tenantId, id, 'fixture.' + kind, tenantId === primary.tenantId ? '\u00c9lodie Writer' : 'Other Author']);
         await mkdir(directoryFor(tenantId), { recursive: true });
         await writeFile(join(directoryFor(tenantId), 'original'), 'stored original');
         await writeFile(join(directoryFor(tenantId), 'cover'), 'stored cover');
       }
+      const search = (q: string) => success<{ items: Identified[] }>(reader, 'search_items', { q });
+      assert.deepEqual((await search('\u00e9LODIE')).items.map(({ id }) => id), [id]);
+      assert.deepEqual((await search('Other Author')).items, []);
       const first = await success(reader, 'get_item', { id, limit: 15 });
       assert.equal(first.kind, kind);
       assert.equal(first.markdown, 'First section\n\n');

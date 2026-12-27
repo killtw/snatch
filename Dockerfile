@@ -22,7 +22,7 @@ USER node
 CMD ["node", "browser.mjs"]
 
 FROM node:24-bookworm-slim AS app
-ENV NODE_ENV=production
+ENV NODE_ENV=production STORAGE_DIR=/data
 RUN apt-get update && apt-get install -y --no-install-recommends poppler-utils util-linux \
  && rm -rf /var/lib/apt/lists/* && install -d -o node -g node /data
 WORKDIR /opt/snatch/apps/api

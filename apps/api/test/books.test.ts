@@ -8,11 +8,10 @@ import { join } from 'node:path';
 import { ReadableStream } from 'node:stream/web';
 import { test } from 'node:test';
 import { crc32, deflateRawSync } from 'node:zlib';
-import pg from 'pg';
 import { createApp } from '../src/app.js';
 import { createToken } from '../src/auth.js';
 import { extractOne } from '../src/books.js';
-import { migrate } from '../src/db.js';
+import { Database, migrate } from '../src/db.js';
 
 const cover = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aCpoAAAAASUVORK5CYII=', 'base64');
 const zipFiles = new Map<string, string | Buffer>([
@@ -100,24 +99,9 @@ function pdf() {
   return Buffer.from(document);
 }
 
-const connectionString = process.env.TEST_DATABASE_URL;
-
-test('Ebook upload, index, import, download and progress with PostgreSQL', {
-  timeout: 25_000, skip: connectionString ? false : 'set TEST_DATABASE_URL to a dedicated PostgreSQL database',
-}, async (t) => {
-  const schema = 'snatch_ebooks_' + randomUUID().replaceAll('-', '');
-  const pgTimeouts = { connectionTimeoutMillis: 5_000, statement_timeout: 5_000 };
-  const control = new pg.Pool({ connectionString, ...pgTimeouts });
-  const db = new pg.Pool({ connectionString, ...pgTimeouts, options: '-c search_path=' + schema + ',public' });
-  t.after(async () => {
-    await db.end();
-    try {
-      await control.query('DROP SCHEMA IF EXISTS ' + schema + ' CASCADE');
-    } finally {
-      await control.end();
-    }
-  });
-  await control.query('CREATE SCHEMA ' + schema);
+test('Ebook upload, extraction, search, import, download and progress with SQLite', { timeout: 25_000 }, async (t) => {
+  const db = new Database(':memory:');
+  t.after(() => db.end());
   await migrate(db);
   const storage = await mkdtemp(join(tmpdir(), 'snatch-ebooks-'));
   t.after(() => rm(storage, { recursive: true, force: true }));
@@ -180,7 +164,7 @@ test('Ebook upload, index, import, download and progress with PostgreSQL', {
     assert.deepEqual(await readdir(storage), []);
   });
 
-  await t.test('PDF and EPUB keep originals, persist type-specific progress and index CJK from the body', async () => {
+  await t.test('PDF and EPUB keep originals and progress, and search matches titles and authors only', async () => {
     const originalPdf = pdf();
     const originalEpub = epub(new Map([...zipFiles, ['padding', randomBytes(1_300_000)]]));
     assert.ok(originalEpub.length > 1_250_000);
@@ -189,7 +173,7 @@ test('Ebook upload, index, import, download and progress with PostgreSQL', {
     const pdfPath = '/books/' + pdfId;
     const epubPath = '/books/' + epubId;
     const cfi = 'epubcfi(/6/2!/4/2/2:0)';
-    assert.deepEqual(await search('\u95b1\u8b80\u5668'), []);
+    assert.deepEqual(await search('test author'), []);
     assert.equal((await request(pdfPath + '/progress', token, { page: 3 })).status, 400);
     assert.equal((await request(pdfPath + '/progress', token, { cfi })).status, 400);
     assert.equal((await request(epubPath + '/progress', token, { page: 1 })).status, 400);
@@ -204,6 +188,7 @@ test('Ebook upload, index, import, download and progress with PostgreSQL', {
       id: pdfId, kind: 'pdf', title: 'PDF Test Book', filename: '\u95b1\u8b80.PDF', author: 'Test Author',
       page: 2, pageCount: 2, cfi: null, hasCover: true,
     });
+    assert.equal((await request('/books/' + pdfId.toUpperCase())).status, 200);
     assert.deepEqual(await json(request(epubPath, reader)), {
       id: epubId, kind: 'epub', title: '\u958b\u653e\u96fb\u5b50\u66f8', filename: '\u96fb\u5b50\u66f8.epub', author: '\u767d\u5c71',
       page: null, pageCount: null, cfi, hasCover: true,
@@ -230,11 +215,18 @@ test('Ebook upload, index, import, download and progress with PostgreSQL', {
       if (path === epubPath) assert.deepEqual(png, cover);
       for (const suffix of ['', '/file', '/cover']) assert.equal((await request(path + suffix, other)).status, 404);
     }
-    assert.deepEqual(await search('\u95b1'), [{ id: pdfId, location: 'inbox' }]);
-    assert.deepEqual(await search('\u95b1\u8b80\u5668'), [{ id: pdfId, location: 'inbox' }]);
-    assert.deepEqual(await search('\u6d77\u5cb8\u5c0e\u89bd'), [{ id: epubId, location: 'inbox' }]);
-    assert.deepEqual(await search('invisibleMarker'), []);
-    assert.deepEqual(await search('\u6d77\u5cb8\u5c0e\u89bd', other), []);
+    assert.deepEqual(await search('pdf test book'), [{ id: pdfId, location: 'inbox' }]);
+    assert.deepEqual(await search('test author'), [{ id: pdfId, location: 'inbox' }]);
+    assert.deepEqual(await search('\u958b\u653e\u96fb\u5b50\u66f8'), [{ id: epubId, location: 'inbox' }]);
+    assert.deepEqual(await search('\u767d\u5c71'), [{ id: epubId, location: 'inbox' }]);
+    assert.deepEqual(await search('\u767d\u5c71', other), []);
+    const pdfItem = await json(request('/items/' + pdfId)) as { markdown: string };
+    const epubItem = await json(request('/items/' + epubId)) as { markdown: string };
+    assert.match(pdfItem.markdown, /\u95b1\u8b80\u5668/);
+    assert.match(epubItem.markdown, /\u6d77\u5cb8\u5c0e\u89bd/);
+    assert.doesNotMatch(epubItem.markdown, /invisibleMarker/);
+    assert.deepEqual(await search('\u95b1\u8b80\u5668'), []);
+    assert.deepEqual(await search('\u6d77\u5cb8\u5c0e\u89bd'), []);
   });
 
   await t.test('URL import uses the guarded transport and stores the fetched original', async (subtest) => {

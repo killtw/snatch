@@ -1,8 +1,7 @@
 import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
-import type { Pool } from 'pg';
 import { z } from 'zod';
-import { transaction } from './db.js';
+import { type Database, transaction } from './db.js';
 
 export type AuthConfig = {
   singleUser: boolean;
@@ -46,12 +45,12 @@ async function verifyPassword(password: string, stored?: string): Promise<boolea
   return timingSafeEqual(actual, expected) && stored !== undefined;
 }
 
-async function insertAccount(client: Pick<Pool, 'query'>, email: string, hash: string): Promise<Member | null> {
+async function insertAccount(client: Pick<Database, 'query'>, email: string, hash: string): Promise<Member | null> {
   const tenantId = randomUUID();
   const userId = randomUUID();
+  await client.query('INSERT INTO tenants (tenant_id) VALUES ($1)', [tenantId]);
   const { rowCount } = await client.query(
-    'WITH tenant AS (INSERT INTO tenants (tenant_id) VALUES ($2) RETURNING tenant_id) ' +
-    'INSERT INTO users (id, tenant_id, email, password_hash) SELECT $1, tenant_id, $3, $4 FROM tenant ' +
+    'INSERT INTO users (id, tenant_id, email, password_hash) VALUES ($1, $2, $3, $4) ' +
     'ON CONFLICT (email) DO NOTHING',
     [userId, tenantId, email, hash],
   );
@@ -63,14 +62,13 @@ async function insertAccount(client: Pick<Pool, 'query'>, email: string, hash: s
   return { tenantId, userId, email };
 }
 
-export async function seedAdmin(db: Pool, input: { email?: string; password?: string }): Promise<void> {
+export async function seedAdmin(db: Database, input: { email?: string; password?: string }): Promise<void> {
   if ((await db.query('SELECT 1 FROM single_user_admin')).rowCount) return;
   const parsed = credentials.safeParse(input);
   if (!parsed.success) throw new Error('Set valid ADMIN_EMAIL and ADMIN_PASSWORD to seed the single-user account');
   const { email, password } = parsed.data;
   const hash = await passwordHash(password);
   await transaction(db, async (client) => {
-    await client.query('SELECT pg_advisory_xact_lock(270108807)');
     if ((await client.query('SELECT 1 FROM single_user_admin')).rowCount) return;
     const account = await insertAccount(client, email, hash);
     if (!account) throw new Error('ADMIN_EMAIL is already registered as a multi-tenant account');
@@ -78,7 +76,7 @@ export async function seedAdmin(db: Pool, input: { email?: string; password?: st
   });
 }
 
-export async function signup(db: Pool, { email, password }: Credentials): Promise<Member | null> {
+export async function signup(db: Database, { email, password }: Credentials): Promise<Member | null> {
   const hash = await passwordHash(password);
   return transaction(db, (client) => insertAccount(client, email, hash));
 }
@@ -86,7 +84,7 @@ export async function signup(db: Pool, { email, password }: Credentials): Promis
 const memberFields = 'm.tenant_id AS "tenantId", u.id AS "userId", u.email';
 const isAdmin = 'EXISTS (SELECT 1 FROM single_user_admin a WHERE a.tenant_id = m.tenant_id AND a.user_id = m.user_id)';
 
-export async function login(db: Pool, config: AuthConfig, { email, password }: Credentials): Promise<Member | null> {
+export async function login(db: Database, config: AuthConfig, { email, password }: Credentials): Promise<Member | null> {
   const { rows: [record] } = await db.query<Member & { passwordHash: string }>(
     'SELECT ' + memberFields + ', u.password_hash AS "passwordHash" ' +
     'FROM users u JOIN tenant_members m ON m.user_id = u.id AND m.tenant_id = u.tenant_id ' +
@@ -97,22 +95,22 @@ export async function login(db: Pool, config: AuthConfig, { email, password }: C
   return { tenantId: record.tenantId, userId: record.userId, email: record.email };
 }
 
-export async function createSession(db: Pool, { tenantId, userId }: Member): Promise<string> {
+export async function createSession(db: Database, { tenantId, userId }: Member): Promise<string> {
   const token = newSecret();
   await db.query('DELETE FROM sessions WHERE expires_at <= now()');
   await db.query(
-    "INSERT INTO sessions (token_hash, tenant_id, user_id, expires_at) VALUES ($1, $2, $3, now() + $4 * interval '1 second')",
-    [digest(token), tenantId, userId, sessionLifetime],
+    "INSERT INTO sessions (token_hash, tenant_id, user_id, expires_at) VALUES ($1, $2, $3, $4)",
+    [digest(token), tenantId, userId, new Date(Date.now() + sessionLifetime * 1000)],
   );
   return token;
 }
 
-export async function revokeSession(db: Pool, token?: string): Promise<void> {
+export async function revokeSession(db: Database, token?: string): Promise<void> {
   if (!token || !sessionPattern.test(token)) return;
   await db.query('DELETE FROM sessions WHERE token_hash = $1', [digest(token)]);
 }
 
-export async function authenticate(db: Pool, config: AuthConfig, authorization?: string, session?: string): Promise<Actor | null> {
+export async function authenticate(db: Database, config: AuthConfig, authorization?: string, session?: string): Promise<Actor | null> {
   if (authorization !== undefined) {
     const token = /^Bearer (\S+)$/i.exec(authorization)?.[1];
     if (!token || !patPattern.test(token)) return null;
@@ -145,7 +143,7 @@ export async function authenticate(db: Pool, config: AuthConfig, authorization?:
 
 const tokenFields = 'id, name, scope, created_at AS "createdAt"';
 
-export async function listTokens(db: Pool, tenantId: string): Promise<TokenSummary[]> {
+export async function listTokens(db: Database, tenantId: string): Promise<TokenSummary[]> {
   const { rows } = await db.query<TokenSummary>(
     'SELECT ' + tokenFields + ' FROM personal_access_tokens WHERE tenant_id = $1 ORDER BY created_at DESC, id DESC',
     [tenantId],
@@ -153,7 +151,7 @@ export async function listTokens(db: Pool, tenantId: string): Promise<TokenSumma
   return rows;
 }
 
-export async function createToken(db: Pool, tenantId: string, name: string, scope: Scope) {
+export async function createToken(db: Database, tenantId: string, name: string, scope: Scope) {
   const id = randomUUID();
   const token = 'snatch_' + newSecret();
   const { rows } = await db.query<TokenSummary>(
@@ -163,7 +161,7 @@ export async function createToken(db: Pool, tenantId: string, name: string, scop
   return { ...rows[0]!, token };
 }
 
-export async function revokeToken(db: Pool, tenantId: string, id: string): Promise<boolean> {
+export async function revokeToken(db: Database, tenantId: string, id: string): Promise<boolean> {
   const { rowCount } = await db.query('DELETE FROM personal_access_tokens WHERE tenant_id = $1 AND id = $2', [tenantId, id]);
   return rowCount === 1;
 }
