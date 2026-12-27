@@ -40,8 +40,8 @@ export class Database {
         closeSync(openSync(path, 'wx', 0o600));
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-        path = realpathSync(path);
       }
+      path = realpathSync.native(path);
     }
     this.sqlite = new DatabaseSync(path);
     try {
