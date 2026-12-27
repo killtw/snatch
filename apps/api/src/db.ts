@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
@@ -33,7 +33,11 @@ export class Database {
   private readonly owner = new AsyncLocalStorage<{ active: boolean }>();
 
   constructor(path = process.env.DATABASE_PATH || join(process.env.STORAGE_DIR || '/data', 'snatch.db')) {
-    if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
+    if (path !== ':memory:') {
+      mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+      // SQLite derives WAL and shared-memory permissions from the database file.
+      closeSync(openSync(path, 'a', 0o600));
+    }
     this.sqlite = new DatabaseSync(path);
     this.sqlite.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL');
     this.sqlite.function('lower', { deterministic: true }, value => value === null ? null : String(value).toLowerCase().replaceAll('ς', 'σ'));
