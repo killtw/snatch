@@ -52,7 +52,7 @@ Highlights, notes, spaced repetition, MOBI / AZW3, YouTube transcripts, X thread
 - Manual "Re-fetch with browser" action on any item.
 - If both fail: keep metadata (title, URL) and let the user paste the content manually.
 - SSRF protection on every outbound fetch (including the browser path): block private, loopback, link-local, CGNAT / Tailscale (`100.64.0.0/10`) and equivalent IPv6 ranges, checked after DNS resolution and on every redirect. `ALLOW_PRIVATE_FETCH=true` (default `false`) disables the block.
-- External images stay as original URLs rendered with `referrerpolicy="no-referrer"`; they are not downloaded. The volume holds only PDF / EPUB originals and covers.
+- The browser loads external images directly from their original URLs. Stored HTML uses `no-referrer`. The Reader keeps that policy for newsletters and overrides it with `strict-origin` for web and RSS articles, including saved items. Image hosts can receive the Reader origin without paths or queries. HTTPS-to-HTTP downgrades omit the referrer. The volume holds only PDF / EPUB originals and covers.
 
 ### RSS
 
