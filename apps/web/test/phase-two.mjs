@@ -115,6 +115,26 @@ async function fixture(t, viewport, { extraItems = [], extraSources = [], before
   return { page, items, sources, progress, requests, fonts, patches, markAll, listQueries, upload: () => upload, imported: () => imported, opml: () => opml };
 }
 
+test('saved article images send only the Reader origin', async (t) => {
+  const article = { ...baseItem, id: 'photo', kind: 'web', title: 'Photo story', url: 'https://example.org/story' };
+  const { page, items } = await fixture(t, undefined, { extraItems: [article] });
+  const origin = new URL(page.url()).origin;
+  const sources = ['https://images.example.invalid/photo.svg', origin + '/photo.svg'];
+  items.find((item) => item.id === article.id).html = sources.map((src) => '<img src="' + src + '" referrerpolicy="no-referrer">').join('');
+  await page.evaluate(() => history.replaceState(null, '', '/reader?item=photo'));
+  await page.route('**/photo.svg', (route) => route.fulfill({
+    contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="42" height="30"/>',
+  }));
+  const requests = sources.map((src) => page.waitForRequest(src));
+  await page.getByRole('button', { name: /Photo story/ }).click();
+  for (const request of await Promise.all(requests)) assert.equal(request.headers().referer, origin + '/');
+  const widths = await page.locator('.article-body img').evaluateAll((images) => Promise.all(images.map(async (img) => {
+    await img.decode();
+    return img.naturalWidth;
+  })));
+  assert.deepEqual(widths, [42, 42]);
+});
+
 test('PDF upload, page resume and EPUB import, rendering and in-paragraph resume', async (t) => {
   const { page, progress, requests, upload, imported } = await fixture(t);
   await page.getByRole('complementary').getByRole('button', { name: 'Add a book' }).click();
