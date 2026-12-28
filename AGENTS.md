@@ -26,8 +26,7 @@ Use the shared design tokens and inspect desktop and mobile Chromium screenshots
 
 - `packages/ingest` fetches pages and extracts articles. Tests live in `packages/ingest/test`.
 - `apps/api` serves HTTP requests and runs background jobs. See `apps/api/test` and `apps/api/migrations`.
-- `apps/web` contains the reader UI. Run `pnpm --filter @snatch/web test:browser` for
-  `apps/web/test/phase-two.mjs` and `apps/web/test/phase-three.mjs`.
+- `apps/web` contains the reader UI and Chromium tests in `apps/web/test`.
 - `scripts/smoke.mjs` checks article ingestion, metadata filtering, and feeds through HTTP inside the disposable app container.
 - `deploy/browser.mjs` launches the Playwright Chromium server for browser rendering.
 - `examples/cloudflare-email-worker` forwards newsletters to the email webhook. See `index.test.js` there.
