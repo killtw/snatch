@@ -6,7 +6,7 @@ import { AskPanel, Summary, type ArticleAi } from './ai-panel';
 import { widths, type Preferences } from './reading-preferences';
 import { ErrorMessage, Icon, ThemeSelect } from './ui';
 
-function cleanArticle(html: string) {
+function cleanArticle(html: string, kind: Item['kind']) {
   const article = DOMPurify.sanitize(html, {
     RETURN_DOM_FRAGMENT: true,
     USE_PROFILES: { html: true },
@@ -17,7 +17,7 @@ function cleanArticle(html: string) {
   article.querySelectorAll('img').forEach((img) => {
     const src = webUrl(img.getAttribute('src') ?? '');
     if (!src) { img.remove(); return; }
-    img.setAttribute('referrerpolicy', 'no-referrer');
+    img.setAttribute('referrerpolicy', kind === 'email' ? 'no-referrer' : 'strict-origin');
     img.setAttribute('loading', 'lazy');
   });
   article.querySelectorAll('a').forEach((link) => {
@@ -110,7 +110,7 @@ function ReadingContent({ item, size, width, children }: { item: Item; size: num
   const timer = useRef<number>(undefined);
   const saving = useRef(false);
   const mounted = useRef(true);
-  const html = useMemo(() => item.html ? cleanArticle(item.html) : '', [item.html]);
+  const html = useMemo(() => item.html ? cleanArticle(item.html, item.kind) : '', [item.html, item.kind]);
   const ready = item.status === 'ready';
 
   useLayoutEffect(() => {
