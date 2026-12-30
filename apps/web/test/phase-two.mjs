@@ -304,7 +304,95 @@ test('paging past auto-read rows does not skip the next unread article', async (
   assert.equal(await page.getByRole('button', { name: /Story 49/ }).count(), 0);
 });
 
+test('RSS stays readable if automatic Full Content is blocked', async (t) => {
+  const article = {
+    ...rssArticle, isRead: true, url: 'https://example.invalid/story',
+    html: '<p>Feed excerpt</p><img src="https://example.invalid/missing.png" alt="Missing image">',
+  };
+  const { page, items } = await fixture(t, { width: 1440, height: 900 }, { extraItems: [article], extraSources: [rssSource] });
+  const current = items.find(({ id }) => id === article.id);
+  const calls = [];
+  await page.route('**/api/items/rss-article/full-content', (route) => {
+    calls.push(route.request().postDataJSON());
+    current.fullContentStatus = 'pending';
+    return route.fulfill({ status: 202, json: current });
+  });
+
+  await page.getByRole('button', { name: 'Feed', exact: true }).click();
+  await page.getByRole('button', { name: /RSS article/ }).click();
+  const pending = page.getByText('Fetching full content...');
+  await pending.waitFor({ timeout: 5000 });
+  current.fullContentStatus = 'blocked';
+  await pending.waitFor({ state: 'hidden', timeout: 6000 });
+  assert.ok(await page.getByText('Feed excerpt').isVisible());
+  assert.equal(await page.getByRole('button', { name: 'Full Content', exact: true }).getAttribute('aria-pressed'), 'false');
+  assert.deepEqual(calls, [{ browserOnly: false }]);
+});
+
 for (const [device, width, height] of [['desktop', 1440, 900], ['mobile', 390, 844]]) {
+  test('RSS broken images automatically load Full Content on ' + device, async (t) => {
+    const site = 'https://example.invalid';
+    const picture = '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="45"><rect width="120" height="45" fill="teal"/></svg>';
+    const article = {
+      ...rssArticle, url: site + '/blog/river-walk/', title: '河岸散步 River walk',
+      html: '<p>清晨的河岸。A quiet morning along the river.</p>' +
+        '<p><a href="' + site + '/gallery"><img src="' + site + '/images/river.jpg" alt="清晨河景 Morning river"></a></p>' +
+        '<p><img src="' + site + '/images/bridge.jpg" alt="橋上步道 Bridge path"></p>',
+    };
+    const { page, items } = await fixture(t, { width, height }, { extraItems: [article], extraSources: [rssSource] });
+    let failures = 0;
+    await page.route(site + '/images/*.jpg', (route) => {
+      failures++;
+      return route.fulfill({ status: 404 });
+    });
+    await page.route(site + '/blog/river-walk/images/*.jpg', (route) => route.fulfill({ contentType: 'image/svg+xml', body: picture }));
+    const current = items.find((item) => item.id === article.id);
+    const calls = [];
+    let finishMarkRead;
+    const markingRead = new Promise((resolve) => { finishMarkRead = resolve; });
+    await page.route('**/api/items/rss-article?fields=summary', async (route) => {
+      await markingRead;
+      await route.fallback();
+    }, { times: 1 });
+    await page.route('**/api/items/rss-article/full-content', (route) => {
+      calls.push(route.request().postDataJSON());
+      current.fullContentStatus = 'pending';
+      return route.fulfill({ status: 202, json: current });
+    });
+
+    await page.getByRole('button', { name: /河岸散步/ }).click();
+    const body = page.locator('.article-body');
+    const failed = body.getByRole('img', { name: '清晨河景 Morning river' });
+    const toggle = page.getByRole('button', { name: 'Full Content', exact: true });
+    await failed.waitFor();
+    await page.waitForFunction(() => Array.from(document.querySelectorAll('.article-body img'))
+      .every((img) => img.complete && img.naturalWidth === 0));
+    assert.equal(failures, 2);
+    assert.ok(await toggle.isDisabled());
+    assert.deepEqual(calls, []);
+    finishMarkRead();
+
+    await page.getByText('Fetching full content...').waitFor({ timeout: 5000 });
+    assert.ok(await body.getByText('A quiet morning along the river.', { exact: false }).isVisible());
+    assert.equal(await toggle.getAttribute('aria-pressed'), 'false');
+    assert.equal(await body.getByRole('button', { name: 'Try Full Content' }).count(), 0);
+    if (process.env.SNATCH_SCREENSHOTS) await page.screenshot({ path: process.env.SNATCH_SCREENSHOTS + '/' + device + '-rss-broken-images.png' });
+
+    current.fullHtml = current.html.replaceAll(site + '/images/', article.url + 'images/');
+    current.fullContentStatus = 'ready';
+    await page.waitForFunction(() => document.querySelectorAll('.article-body img').length === 2 &&
+      Array.from(document.querySelectorAll('.article-body img')).every((img) => img.naturalWidth > 0), null, { timeout: 6000 });
+    assert.deepEqual(calls, [{ browserOnly: false }]);
+    assert.equal(await toggle.getAttribute('aria-pressed'), 'true');
+    if (process.env.SNATCH_SCREENSHOTS) await page.screenshot({ path: process.env.SNATCH_SCREENSHOTS + '/' + device + '-rss-recovered-images.png' });
+    await toggle.click();
+    await failed.waitFor();
+    await page.waitForFunction(() => Array.from(document.querySelectorAll('.article-body img'))
+      .every((img) => img.complete && img.naturalWidth === 0));
+    assert.equal(await toggle.getAttribute('aria-pressed'), 'false');
+    assert.deepEqual(calls, [{ browserOnly: false }]);
+  });
+
   test('RSS Full Content caches the article and retries with the browser on ' + device, async (t) => {
     const article = { ...rssArticle, title: '沿著河岸散步', url: 'https://journal.example.org/walk', html: '<p>清晨的河岸，只有自行車與鳥鳴。這是本週的散步筆記。</p>' };
     const web = { ...baseItem, id: 'web', kind: 'web', title: 'Field notes', url: 'https://example.org' };

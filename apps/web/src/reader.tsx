@@ -41,15 +41,24 @@ export function Reader({ item, busy, back, patch, tags, refetch, fetchFullConten
   const [showAi, setShowAi] = useState(false);
   const articleUrl = webUrl(item.url);
   const [selection, setSelection] = useState<boolean>();
-  const showFull = selection ?? (item.fullContentStatus === 'ready' || item.fullContentStatus === 'pending');
+  const [brokenImages, setBrokenImages] = useState(false);
+  const recoveryRequested = useRef(false);
+  const showFull = selection ?? item.fullContentStatus === 'ready';
   const canFetch = item.kind === 'rss' && articleUrl && !articleUrl.username && !articleUrl.password;
   const full = canFetch && showFull ? item.fullContentStatus : null;
+  const fetchingFull = full === 'pending' || (canFetch && selection === undefined && brokenImages && item.fullContentStatus === 'pending');
   const cached = full === 'blocked' && !!(item.fullHtml || item.fullMarkdown);
   const displayed: Item = full ? { ...item, status: cached ? 'ready' : full, html: item.fullHtml ?? '', markdown: item.fullMarkdown ?? '' } : item;
   const book = isBook(item.kind);
   const webArticle = !book && item.kind !== 'email' && item.kind !== 'rss';
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => { if (movedFocus) heading.current?.focus({ preventScroll: true }); }, [movedFocus]);
+  useEffect(() => {
+    if (!canFetch || !movedFocus || !brokenImages || busy || selection !== undefined || recoveryRequested.current ||
+        item.fullContentStatus === 'ready' || item.fullContentStatus === 'pending') return;
+    recoveryRequested.current = true;
+    fetchFullContent(false);
+  }, [canFetch, movedFocus, brokenImages, busy, selection, item.fullContentStatus, fetchFullContent]);
   return <main className="reader" aria-label="Reader">
     <header className="reader-toolbar">
       <button className="icon-button mobile-only" aria-label="Back to list" onClick={back}><Icon name="left" /></button>
@@ -75,7 +84,9 @@ export function Reader({ item, busy, back, patch, tags, refetch, fetchFullConten
       </>}
     </div>}
     {ai && showAi && <AskPanel ai={ai} />}
-    {book ? <BookReader id={item.id} heading={heading} movedFocus={movedFocus} status={item.status} tags={item.tags} {...prefs} /> : <ReadingContent key={item.id + item.status} item={displayed} width={prefs.width} size={prefs.size}>
+    {book ? <BookReader id={item.id} heading={heading} movedFocus={movedFocus} status={item.status} tags={item.tags} {...prefs} /> : <ReadingContent
+      key={item.id + item.status} item={displayed} width={prefs.width} size={prefs.size}
+      onImageError={canFetch && !full && !brokenImages ? () => setBrokenImages(true) : undefined}>
       <div className="article-metadata">
         <div className="article-actions">
           {articleUrl && <a className="source-link" href={articleUrl.href} target="_blank" rel="noopener noreferrer">{itemLabel(item)} <Icon name="external" size="small" /></a>}
@@ -90,7 +101,7 @@ export function Reader({ item, busy, back, patch, tags, refetch, fetchFullConten
         {item.tags.length > 0 && <ul className="chips" aria-label="Article tags">{item.tags.map((tag) => <li key={tag}>{tag}</li>)}</ul>}
       </div>
       {ai && <Summary ai={ai} />}
-      {full === 'pending' && <p className="reader-state" role="status"><span className="spinner" /> Fetching full content...</p>}
+      {fetchingFull && <p className="reader-state" role="status"><span className="spinner" /> Fetching full content...</p>}
       {full === 'blocked' && <p className="reader-state" role="status">Full content could not be fetched. {cached ? 'Showing the last saved copy.' : 'Turn off Full Content to read the feed or try the browser.'}</p>}
       {item.status === 'pending' && <p className="reader-state" role="status"><span className="spinner" /> Fetching this article...</p>}
       {item.status === 'blocked' && <section className="reader-state"><h2>Article could not be fetched</h2>{webArticle && <><p>Try the browser fetch or paste the article text.</p><div className="actions"><button className="button primary" onClick={refetch} disabled={busy}>Re-fetch with browser</button><button className="button" onClick={paste} disabled={busy}>Paste article text</button></div></>}</section>}
@@ -100,7 +111,9 @@ export function Reader({ item, busy, back, patch, tags, refetch, fetchFullConten
 
 const pendingProgress = new Map<string, number>();
 
-function ReadingContent({ item, size, width, children }: { item: Item; size: number; width: Preferences['width']; children: React.ReactNode }) {
+function ReadingContent({ item, size, width, onImageError, children }: {
+  item: Item; size: number; width: Preferences['width']; onImageError?: () => void; children: React.ReactNode;
+}) {
   const initialProgress = useRef(pendingProgress.get(item.id) ?? item.progress);
   const [progress, setProgress] = useState(initialProgress.current);
   const [error, setError] = useState('');
@@ -110,7 +123,7 @@ function ReadingContent({ item, size, width, children }: { item: Item; size: num
   const timer = useRef<number>(undefined);
   const saving = useRef(false);
   const mounted = useRef(true);
-  const html = useMemo(() => item.html ? cleanArticle(item.html, item.kind) : '', [item.html, item.kind]);
+  const markup = useMemo(() => ({ __html: item.html ? cleanArticle(item.html, item.kind) : '' }), [item.html, item.kind]);
   const ready = item.status === 'ready';
 
   useLayoutEffect(() => {
@@ -167,7 +180,9 @@ function ReadingContent({ item, size, width, children }: { item: Item; size: num
     <div className="reading-scroll" ref={scroller} onScroll={scroll} tabIndex={0} aria-label="Article content">
       <article className={'article width-' + width.toLowerCase()}>
         {children}
-        {ready && (html ? <div className={item.kind === 'email' ? 'article-body newsletter' : 'article-body'} style={{ fontSize: size }} dangerouslySetInnerHTML={{ __html: html }} /> : item.markdown ? <div className="article-body plain" style={{ fontSize: size }}>{item.markdown}</div> : <p className="reader-state">This article has no readable text.</p>)}
+        {ready && (markup.__html ? <div className={item.kind === 'email' ? 'article-body newsletter' : 'article-body'} style={{ fontSize: size }} onErrorCapture={(event) => {
+          if (event.target instanceof HTMLImageElement) onImageError?.();
+        }} dangerouslySetInnerHTML={markup} /> : item.markdown ? <div className="article-body plain" style={{ fontSize: size }}>{item.markdown}</div> : <p className="reader-state">This article has no readable text.</p>)}
       </article>
     </div>
   </>;
