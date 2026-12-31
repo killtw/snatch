@@ -78,7 +78,7 @@ The development entry point serves `GET /api/health`, static files, and Reader n
 
 Set `SNATCH_RUST_API_DATABASE_WRITE=true` with the database path to enable `POST /api/auth/signup`, `POST /api/auth/login`, and `POST /api/auth/logout`. Use a disposable development database. Node and Rust can both sign in to accounts and use or revoke sessions from that file.
 
-The same switch enables `POST /api/items`, `PATCH /api/items/:id`, and `POST /api/items/mark-all-read` for member sessions and read-write API tokens. Adding a URL queues an ingestion job in SQLite. Run the Node background workers to process queued work.
+The same switch enables `POST /api/items`, `PATCH /api/items/:id`, and `POST /api/items/mark-all-read` for member sessions and read-write API tokens. It also enables `POST` requests to `/api/items/:id/full-content`, `/api/items/:id/refetch`, and `/api/items/:id/paste`. Run the Node background workers to process ingestion jobs queued in SQLite.
 
 Match Node's auth settings. `SINGLE_USER_MODE` defaults to `true` and uses an admin account already seeded by Node. For multi-tenant mode, set `SINGLE_USER_MODE=false`. Set `ALLOW_SIGNUP=true` to allow signup in multi-tenant write mode. Set `AUTO_LOGIN_SINGLE_USER=true` to use the existing admin automatically in single-user mode.
 

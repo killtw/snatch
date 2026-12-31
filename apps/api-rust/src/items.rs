@@ -6,7 +6,7 @@ use std::{
 
 use percent_encoding::percent_decode_str;
 use regex::Regex;
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use unicode_segmentation::UnicodeSegmentation;
@@ -15,6 +15,7 @@ use url::Url;
 const METADATA: &str =
     "id, kind, source_id, url, title, published_at, location, is_read, tags, progress, status";
 const CONTENT: &str = "html, markdown";
+const FULL_CONTENT: &str = "full_html, full_markdown, full_content_status";
 const PREVIEW_LIMIT: usize = 160;
 static SUMMARY: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -141,11 +142,30 @@ fn valid_location(value: &str) -> bool {
 
 pub fn submitted_url(input: &Value) -> Option<Url> {
     let value = filter_text(input.get("url")?.as_str()?, 1, 8192)?;
+    article_url(value)
+}
+
+fn article_url(value: &str) -> Option<Url> {
     let url = Url::parse(value).ok()?;
     (matches!(url.scheme(), "http" | "https")
         && url.username().is_empty()
         && url.password().is_none())
     .then_some(url)
+}
+
+pub fn browser_only(input: &Value) -> Option<bool> {
+    let object = input.as_object()?;
+    if object.is_empty() {
+        Some(false)
+    } else if object.len() == 1 {
+        object.get("browserOnly")?.as_bool()
+    } else {
+        None
+    }
+}
+
+pub fn pasted_text(input: &Value) -> Option<&str> {
+    filter_text(input.get("text")?.as_str()?, 1, 200_000)
 }
 
 #[derive(Default)]
@@ -210,9 +230,12 @@ fn page_number(value: &str, min: u32, max: u32) -> Option<u32> {
 }
 
 fn filter_text(value: &str, min: usize, max: usize) -> Option<&str> {
-    let value =
-        value.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}');
+    let value = trim_text(value);
     (!value.contains('\0') && (min..=max).contains(&value.chars().count())).then_some(value)
+}
+
+fn trim_text(value: &str) -> &str {
+    value.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
 }
 
 pub fn list(conn: &Connection, tenant_id: &str, query: ItemQuery) -> rusqlite::Result<Vec<Value>> {
@@ -309,23 +332,136 @@ pub fn mark_all_read(
 pub fn get(conn: &Connection, tenant_id: &str, id: &str) -> rusqlite::Result<Option<Value>> {
     conn.query_row(
         &format!(
-            "SELECT {METADATA}, {CONTENT}, full_html, full_markdown, full_content_status
+            "SELECT {METADATA}, {CONTENT}, {FULL_CONTENT}
                   FROM items WHERE tenant_id = ?1 AND id = ?2"
         ),
         params![tenant_id, id],
-        |row| {
-            let mut item = metadata(row)?;
-            add_content(&mut item, row)?;
-            if item["kind"] == "rss" {
-                item["fullHtml"] = json!(row.get::<_, String>("full_html")?);
-                item["fullMarkdown"] = json!(row.get::<_, String>("full_markdown")?);
-                item["fullContentStatus"] =
-                    json!(row.get::<_, Option<String>>("full_content_status")?);
-            }
-            Ok(item)
-        },
+        detail_item,
     )
     .optional()
+}
+
+pub fn full_content(
+    conn: &mut Connection,
+    tenant_id: &str,
+    id: &str,
+    browser_only: bool,
+) -> rusqlite::Result<Option<Value>> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let item = tx
+        .query_row(
+            &format!(
+                "SELECT {METADATA}, {CONTENT}, {FULL_CONTENT}
+               FROM items WHERE tenant_id = ?1 AND id = ?2 AND kind = 'rss'"
+            ),
+            params![tenant_id, id],
+            detail_item,
+        )
+        .optional()?;
+    let Some(mut item) = item.filter(|item| item["url"].as_str().and_then(article_url).is_some())
+    else {
+        return Ok(None);
+    };
+    let status = &item["fullContentStatus"];
+    if status != "pending" && (browser_only || status != "ready") {
+        tx.execute(
+            "UPDATE items SET full_content_status = 'pending' WHERE tenant_id = ?1 AND id = ?2",
+            params![tenant_id, id],
+        )?;
+        tx.execute(
+            "INSERT INTO ingestion_jobs (tenant_id, item_id, browser_only) VALUES (?1, ?2, ?3)",
+            params![tenant_id, id, browser_only],
+        )?;
+        item["fullContentStatus"] = json!("pending");
+    }
+    tx.commit()?;
+    Ok(Some(item))
+}
+
+pub fn refetch(
+    conn: &mut Connection,
+    tenant_id: &str,
+    id: &str,
+) -> rusqlite::Result<Option<Value>> {
+    let tx = conn.transaction()?;
+    let item = tx
+        .query_row(
+            &format!(
+                "UPDATE items SET status = 'pending'
+              WHERE tenant_id = ?1 AND id = ?2 AND kind = 'web' RETURNING {METADATA}, {CONTENT}"
+            ),
+            params![tenant_id, id],
+            |row| projected_item(row, false),
+        )
+        .optional()?;
+    if item.is_some() {
+        tx.execute(
+            "INSERT INTO ingestion_jobs (tenant_id, item_id, browser_only) VALUES (?1, ?2, true)
+             ON CONFLICT (tenant_id, item_id) DO UPDATE SET browser_only = true,
+               available_at = strftime('%Y-%m-%dT%H:%M:%f000Z', 'now'),
+               attempts = 0, lease_token = NULL, lease_until = NULL",
+            params![tenant_id, id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(item)
+}
+
+pub fn paste(
+    conn: &mut Connection,
+    tenant_id: &str,
+    id: &str,
+    text: &str,
+) -> rusqlite::Result<Option<Value>> {
+    static PARAGRAPH_BREAK: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\n(?:[ \t]*\n)+").unwrap());
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let escaped = text
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let html = PARAGRAPH_BREAK
+        .split(&escaped)
+        .map(|paragraph| format!("<p>{}</p>", paragraph.replace('\n', "<br>")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut markdown = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_ascii_punctuation() {
+            markdown.push('\\');
+        }
+        markdown.push(ch);
+    }
+
+    let tx = conn.transaction()?;
+    let item = tx
+        .query_row(
+            &format!(
+                "UPDATE items SET status = 'ready', html = ?3, markdown = ?4
+              WHERE tenant_id = ?1 AND id = ?2 AND kind = 'web' RETURNING {METADATA}, {CONTENT}"
+            ),
+            params![tenant_id, id, html, markdown],
+            |row| projected_item(row, false),
+        )
+        .optional()?;
+    if item.is_some() {
+        tx.execute(
+            "DELETE FROM ingestion_jobs WHERE tenant_id = ?1 AND item_id = ?2",
+            params![tenant_id, id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(item)
+}
+
+fn detail_item(row: &Row<'_>) -> rusqlite::Result<Value> {
+    let mut item = projected_item(row, false)?;
+    if item["kind"] == "rss" {
+        item["fullHtml"] = json!(row.get::<_, String>("full_html")?);
+        item["fullMarkdown"] = json!(row.get::<_, String>("full_markdown")?);
+        item["fullContentStatus"] = json!(row.get::<_, Option<String>>("full_content_status")?);
+    }
+    Ok(item)
 }
 
 pub fn tags(conn: &Connection, tenant_id: &str) -> rusqlite::Result<Vec<Value>> {

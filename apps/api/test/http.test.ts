@@ -15,6 +15,7 @@ import { createApp } from '../src/app.js';
 import { createSession, createToken, revokeSession, revokeToken, seedAdmin, signup, type AuthConfig } from '../src/auth.js';
 import { Database, migrate } from '../src/db.js';
 import { createHttpApp } from '../src/http.js';
+import { workOne } from '../src/worker.js';
 
 const page = '<!doctype html><title>Snatch</title><main>' + 'Snatch '.repeat(300) + '</main>';
 const script = 'console.log("Snatch");\n'.repeat(100);
@@ -450,7 +451,7 @@ test('Rust and Node agree on tenant-scoped Reader queries and writes', { skip: !
   const send = (port: number, method: string, endpoint: string, body: string, headers: RequestOptions['headers'] = member) =>
     getResponse(port, '/api/items' + endpoint, { method, body, headers: { 'Content-Type': 'application/json', ...headers } });
   function jsonResponse(response: HttpResponse, status: number) {
-    assert.equal(response.status, status, response.body);
+    assert.equal(response.status, status, response.body.slice(0, 300));
     assert.equal(response.headers.get('Cache-Control'), 'no-store');
     assert.equal(response.headers.get('Content-Type')?.split(';')[0], 'application/json');
     return JSON.parse(response.body);
@@ -460,6 +461,9 @@ test('Rust and Node agree on tenant-scoped Reader queries and writes', { skip: !
     ['POST', '', '{"url":"http://127.0.0.1/article"}'],
     ['PATCH', '/' + web, '{"isRead":true}'],
     ['POST', '/mark-all-read', '{"location":"feed"}'],
+    ['POST', '/' + rss + '/full-content', '{}'],
+    ['POST', '/' + web + '/refetch', ''],
+    ['POST', '/' + web + '/paste', '{"text":"Fixture"}'],
   ] as const) {
     assert.deepEqual(jsonResponse(await send(ro.port, method, endpoint, body), 404), { error: 'API endpoint not found' });
     for (const port of [node, rw.port]) {
@@ -529,6 +533,14 @@ test('Rust and Node agree on tenant-scoped Reader queries and writes', { skip: !
       { error: 'Internal server error' });
     assert.equal((await db.query('SELECT id FROM items WHERE url = $1', [url])).rows.length, 0);
     assert.equal((await db.query("SELECT id FROM outbound_deliveries WHERE json_extract(payload, '$.url') = $1", [url])).rows.length, 0);
+    for (const [itemId, action, body, before] of [
+      [rss, 'full-content', '{"browserOnly":true}', entry],
+      [web, 'refetch', '', article],
+    ] as const) {
+      assert.deepEqual(jsonResponse(await send(port, 'POST', '/' + itemId + '/' + action, body), 500),
+        { error: 'Internal server error' });
+      assert.deepEqual(await compare('/items/' + itemId, 200), before);
+    }
   }
   await db.query('DROP TRIGGER reject_job');
 
@@ -568,6 +580,108 @@ test('Rust and Node agree on tenant-scoped Reader queries and writes', { skip: !
   assert.equal(otherPatch.title, 'Foreign book sharing an ID');
   assert.equal(otherPatch.isRead, true);
   assert.equal((await compare('/items/' + web, 200)).isRead, false);
+
+  const fullPath = '/' + rss.toUpperCase() + '/full-content';
+  const refetchPath = '/' + web + '/refetch';
+  const pastePath = '/' + web + '/paste?fields=summary';
+  const webPath = '/items/' + web;
+  const rssPath = '/items/' + rss;
+  const [contentWebUrl, contentRssUrl] = ['http://127.0.0.1/web', 'http://127.0.0.1/rss'];
+  await db.query('UPDATE items SET url = $3 WHERE tenant_id = $1 AND id = $2', [reader.tenantId, web, contentWebUrl]);
+  await db.query('UPDATE items SET url = $3 WHERE tenant_id = $1 AND id = $2', [reader.tenantId, rss, contentRssUrl]);
+  const webItem = await compare(webPath, 200);
+  const rssItem = await compare(rssPath, 200);
+  await db.query('DELETE FROM ingestion_jobs');
+  const workerResult = { status: 'ready' as const, title: 'Fetched title', html: '<p>Fetched</p>', markdown: 'Fetched' };
+  for (const port of [node, rw.port]) {
+    const post = async (endpoint: string, body: string, status: number, headers: RequestOptions['headers'] = readerWrite) =>
+      jsonResponse(await send(port, 'POST', endpoint, body, headers), status);
+    for (const input of ['', '{"browserOnly":null}', '{"browserOnly":false,"extra":true}']) {
+      assert.deepEqual(await post(fullPath, input, 400), { error: 'Invalid full content request' });
+    }
+    for (const text of [' \t', 'NUL\0', 'x'.repeat(200_001)]) {
+      assert.deepEqual(await post(pastePath, JSON.stringify({ text }), 400), { error: 'Enter plain text' });
+    }
+    assert.deepEqual(await post(pastePath, ' '.repeat(1_250_001), 413, {
+      ...readerWrite, 'Transfer-Encoding': 'chunked',
+    }), { error: 'Request too large' });
+    assert.deepEqual(await post(fullPath, '{}', 404, write), { error: 'RSS article with a valid URL not found' });
+    assert.deepEqual(await post(refetchPath, '', 404, write), { error: 'Item not found' });
+    assert.deepEqual(await post(pastePath, '{"text":"Fixture"}', 404, write), { error: 'Item not found' });
+    assert.deepEqual(await post('/invalid/full-content', '{', 404), { error: 'Item not found' });
+    assert.deepEqual(await post('/' + rss + '/refetch', '', 404), { error: 'Item not found' });
+
+    await db.query('UPDATE items SET url = $3 WHERE tenant_id = $1 AND id = $2',
+      [reader.tenantId, rss, 'https://user@127.0.0.1/rss']);
+    assert.deepEqual(await post(fullPath, '{}', 404), { error: 'RSS article with a valid URL not found' });
+    await db.query('UPDATE items SET url = $3 WHERE tenant_id = $1 AND id = $2', [reader.tenantId, rss, contentRssUrl]);
+    assert.deepEqual(await post(fullPath, '{}', 200), rssItem);
+    assert.equal(await workOne(db, async () => assert.fail('Cached request queued work')), false);
+    const pendingRss = { ...rssItem, fullContentStatus: 'pending' };
+    const attempts = await Promise.all(Array.from({ length: 3 }, () => post(fullPath, '{"browserOnly":true}', 202)));
+    for (const response of attempts) assert.deepEqual(response, pendingRss);
+    assert.deepEqual(await post(fullPath, '{}', 202), pendingRss);
+    const calls: unknown[] = [];
+    assert.equal(await workOne(db, async (...args) => {
+      calls.push(args);
+      return workerResult;
+    }), true);
+    assert.deepEqual(await compare(rssPath, 200), {
+      ...rssItem, fullHtml: workerResult.html, fullMarkdown: workerResult.markdown,
+    });
+    assert.equal(await workOne(db, async () => assert.fail('Duplicate request queued work')), false);
+    await db.query("UPDATE items SET full_html = '<p>Full</p>', full_markdown = 'Full', full_content_status = 'blocked' " +
+      'WHERE tenant_id = $1 AND id = $2', [reader.tenantId, rss]);
+    assert.deepEqual(await post(fullPath, '{}', 202), pendingRss);
+    assert.equal(await workOne(db, async (...args) => {
+      calls.push(args);
+      return { ...workerResult, html: rssItem.fullHtml, markdown: rssItem.fullMarkdown };
+    }), true);
+    assert.deepEqual(calls, [[contentRssUrl, true], [contentRssUrl, false]]);
+
+    const pendingWeb = { ...webItem, status: 'pending' };
+    assert.deepEqual(await post(refetchPath, '{', 202), pendingWeb);
+    await db.query("CREATE TRIGGER reject_job_delete BEFORE DELETE ON ingestion_jobs BEGIN SELECT RAISE(ABORT, 'fixture failure'); END");
+    assert.deepEqual(await post(pastePath, '{"text":"Fixture"}', 500), { error: 'Internal server error' });
+    assert.deepEqual(await compare(webPath, 200), pendingWeb);
+    await db.query('DROP TRIGGER reject_job_delete');
+    const firstClaim = Promise.withResolvers<[string, boolean]>();
+    const firstResult = Promise.withResolvers<typeof workerResult>();
+    const first = workOne(db, async (...args) => {
+      firstClaim.resolve(args);
+      return firstResult.promise;
+    });
+    try {
+      assert.deepEqual(await Promise.race([firstClaim.promise, first.then(() => assert.fail('Node worker did not claim refetch'))]),
+        [contentWebUrl, true]);
+      await db.query("UPDATE ingestion_jobs SET attempts = 3, available_at = '2099-01-01T00:00:00.000000Z' " +
+        'WHERE tenant_id = $1 AND item_id = $2', [reader.tenantId, web]);
+      assert.deepEqual(await post(refetchPath, '', 202), pendingWeb);
+    } finally {
+      firstResult.resolve(workerResult);
+      await first;
+    }
+    assert.deepEqual(await compare(webPath, 200), pendingWeb);
+    const secondClaim = Promise.withResolvers<[string, boolean]>();
+    const secondResult = Promise.withResolvers<typeof workerResult>();
+    const second = workOne(db, async (...args) => {
+      secondClaim.resolve(args);
+      return secondResult.promise;
+    });
+    const pasted = { ...webItem, html: '<p>&lt;b&gt;&amp;*<br>line</p>\n<p>end</p>', markdown: '\\<b\\>\\&\\*\nline\n \t\nend' };
+    try {
+      assert.deepEqual(await Promise.race([secondClaim.promise, second.then(() => assert.fail('Node worker did not reclaim reset work'))]),
+        [contentWebUrl, true]);
+      assert.deepEqual(await post(pastePath, JSON.stringify({ text: '\uFEFF <b>&*\r\nline\r \t\r\nend  ', extra: true }), 200), pasted);
+    } finally {
+      secondResult.resolve(workerResult);
+      await second;
+    }
+    assert.deepEqual(await compare(webPath, 200), pasted);
+    assert.equal(await workOne(db, async () => assert.fail('Paste left work queued')), false);
+    await db.query('UPDATE items SET html = $3, markdown = $4 WHERE tenant_id = $1 AND id = $2',
+      [reader.tenantId, web, webItem.html, webItem.markdown]);
+  }
 });
 
 test('Rust auth writes share accounts and sessions with Node', { skip: !rustBinary, timeout: 20_000 }, async (t) => {

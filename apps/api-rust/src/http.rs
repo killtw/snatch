@@ -48,16 +48,32 @@ enum ItemWrite {
     Create,
     Patch(String),
     MarkAllRead,
+    FullContent(String),
+    Refetch(String),
+    Paste(String),
 }
 
 impl ItemWrite {
     fn from_request(request: &Request) -> Option<Self> {
-        match (request.method(), ItemRead::from_path(request.uri().path())?) {
-            (&Method::POST, ItemRead::List) => Some(Self::Create),
-            (&Method::POST, ItemRead::Detail(id)) if id == "mark-all-read" => {
+        let path = request.uri().path();
+        match (request.method(), ItemRead::from_path(path)) {
+            (&Method::POST, Some(ItemRead::List)) => Some(Self::Create),
+            (&Method::POST, Some(ItemRead::Detail(id))) if id == "mark-all-read" => {
                 Some(Self::MarkAllRead)
             }
-            (&Method::PATCH, ItemRead::Detail(id)) => Some(Self::Patch(id)),
+            (&Method::PATCH, Some(ItemRead::Detail(id))) => Some(Self::Patch(id)),
+            (&Method::POST, None) => {
+                let (parent, action) = path.rsplit_once('/')?;
+                let ItemRead::Detail(id) = ItemRead::from_path(parent)? else {
+                    return None;
+                };
+                match decode_component(action).as_ref() {
+                    "full-content" => Some(Self::FullContent(id)),
+                    "refetch" => Some(Self::Refetch(id)),
+                    "paste" => Some(Self::Paste(id)),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
@@ -67,6 +83,9 @@ impl ItemWrite {
             Self::Create => "Enter an HTTP or HTTPS URL without credentials",
             Self::Patch(_) => "Invalid item update",
             Self::MarkAllRead => "Invalid mark-all-read scope",
+            Self::FullContent(_) => "Invalid full content request",
+            Self::Refetch(_) => "Invalid refetch request",
+            Self::Paste(_) => "Enter plain text",
         }
     }
 }
@@ -224,7 +243,7 @@ async fn item_read(auth: Auth, route: ItemRead, request: Request) -> Response {
     .unwrap_or_else(|_| internal_error())
 }
 
-async fn item_write(auth: Auth, route: ItemWrite, request: Request) -> Response {
+async fn item_write(auth: Auth, mut route: ItemWrite, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let invalid = route.invalid_input();
     let body = match to_bytes(body, API_BODY_LIMIT).await {
@@ -243,21 +262,24 @@ async fn item_write(auth: Auth, route: ItemWrite, request: Request) -> Response 
             Ok(None) => return api_error(StatusCode::UNAUTHORIZED, "Authentication required"),
             Err(_) => return internal_error(),
         };
-        let route = match route {
-            ItemWrite::Patch(id) => match items::item_id(&id) {
-                Some(id) => ItemWrite::Patch(id),
-                None => return api_error(StatusCode::NOT_FOUND, "Item not found"),
-            },
-            route => route,
-        };
+        match &mut route {
+            ItemWrite::Patch(id)
+            | ItemWrite::FullContent(id)
+            | ItemWrite::Refetch(id)
+            | ItemWrite::Paste(id) => {
+                let Some(normalized) = items::item_id(id) else {
+                    return api_error(StatusCode::NOT_FOUND, "Item not found");
+                };
+                *id = normalized;
+            }
+            _ => {}
+        }
         let invalid_input = || api_error(StatusCode::BAD_REQUEST, invalid);
-        let Some(input) = is_json(&parts.headers).then(|| parse_json(&body)).flatten() else {
-            return invalid_input();
-        };
+        let input = || is_json(&parts.headers).then(|| parse_json(&body)).flatten();
         let tenant_id = actor.tenant_id();
         let result = match route {
             ItemWrite::Create => {
-                let Some(url) = items::submitted_url(&input) else {
+                let Some(url) = input().as_ref().and_then(items::submitted_url) else {
                     return invalid_input();
                 };
                 auth.write_connection()
@@ -265,7 +287,8 @@ async fn item_write(auth: Auth, route: ItemWrite, request: Request) -> Response 
                     .map(|id| (StatusCode::CREATED, Json(json!({ "id": id }))).into_response())
             }
             ItemWrite::Patch(id) => {
-                let Some(patch) = ItemPatch::parse(&input) else {
+                let input = input();
+                let Some(patch) = input.as_ref().and_then(ItemPatch::parse) else {
                     return invalid_input();
                 };
                 let summary = items::summary_requested(parts.uri.query().unwrap_or_default());
@@ -277,12 +300,59 @@ async fn item_write(auth: Auth, route: ItemWrite, request: Request) -> Response 
                     })
             }
             ItemWrite::MarkAllRead => {
-                let Some(scope) = MarkReadScope::parse(&input) else {
+                let Some(scope) = input().as_ref().and_then(MarkReadScope::parse) else {
                     return invalid_input();
                 };
                 auth.write_connection()
                     .and_then(|conn| Ok(items::mark_all_read(&conn, tenant_id, scope)?))
                     .map(|count| Json(json!({ "updatedCount": count })).into_response())
+            }
+            ItemWrite::FullContent(id) => {
+                let Some(browser_only) = input().as_ref().and_then(items::browser_only) else {
+                    return invalid_input();
+                };
+                auth.write_connection()
+                    .and_then(|mut conn| {
+                        Ok(items::full_content(
+                            &mut conn,
+                            tenant_id,
+                            &id,
+                            browser_only,
+                        )?)
+                    })
+                    .map(|item| match item {
+                        Some(item) => {
+                            let status = if item["fullContentStatus"] == "pending" {
+                                StatusCode::ACCEPTED
+                            } else {
+                                StatusCode::OK
+                            };
+                            (status, Json(item)).into_response()
+                        }
+                        None => api_error(
+                            StatusCode::NOT_FOUND,
+                            "RSS article with a valid URL not found",
+                        ),
+                    })
+            }
+            ItemWrite::Refetch(id) => auth
+                .write_connection()
+                .and_then(|mut conn| Ok(items::refetch(&mut conn, tenant_id, &id)?))
+                .map(|item| match item {
+                    Some(item) => (StatusCode::ACCEPTED, Json(item)).into_response(),
+                    None => api_error(StatusCode::NOT_FOUND, "Item not found"),
+                }),
+            ItemWrite::Paste(id) => {
+                let input = input();
+                let Some(text) = input.as_ref().and_then(items::pasted_text) else {
+                    return invalid_input();
+                };
+                auth.write_connection()
+                    .and_then(|mut conn| Ok(items::paste(&mut conn, tenant_id, &id, text)?))
+                    .map(|item| match item {
+                        Some(item) => Json(item).into_response(),
+                        None => api_error(StatusCode::NOT_FOUND, "Item not found"),
+                    })
             }
         };
         result.unwrap_or_else(|_| internal_error())
