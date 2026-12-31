@@ -32,6 +32,7 @@ static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 const API_BODY_LIMIT: usize = 1_250_000;
+const OPML_BODY_LIMIT: usize = 512 * 1024;
 static PASSWORD_WORK: Semaphore = Semaphore::const_new(4);
 
 #[derive(Clone, Copy)]
@@ -77,6 +78,7 @@ enum ItemRead {
 enum SourceRoute {
     List,
     ExportOpml,
+    ImportOpml,
     Patch(String),
     Unsubscribe(String),
 }
@@ -96,6 +98,11 @@ impl SourceRoute {
                 if resource == "feeds" && decode_component(id) == "opml" =>
             {
                 Some(Self::ExportOpml)
+            }
+            (&Method::POST, id)
+                if resource == "feeds" && can_write && decode_component(id) == "opml" =>
+            {
+                Some(Self::ImportOpml)
             }
             (&Method::PATCH, id) if can_write && !id.is_empty() && !id.contains('/') => {
                 Some(Self::Patch(decode_component(id).into_owned()))
@@ -275,17 +282,22 @@ async fn api(auth: Option<Auth>, request: Request) -> Response {
 async fn source_request(auth: Auth, route: SourceRoute, request: Request) -> Response {
     const INVALID: &str = "Invalid source update";
     let (parts, body) = request.into_parts();
-    if parts
+    let content_length = parts
         .headers
         .get(header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
-        .is_some_and(|length| length > API_BODY_LIMIT as u64)
-    {
+        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
+    if content_length.is_some_and(|length| length > API_BODY_LIMIT as u64) {
         return api_error(StatusCode::PAYLOAD_TOO_LARGE, "Request too large");
     }
-    let body = match to_bytes(body, API_BODY_LIMIT).await {
-        Ok(body) => body,
-        Err(error) => return body_error(&error, INVALID),
+    let declared_oversize = matches!(route, SourceRoute::ImportOpml)
+        && content_length.is_some_and(|length| length > OPML_BODY_LIMIT as u64);
+    let body = if declared_oversize {
+        Default::default()
+    } else {
+        match to_bytes(body, API_BODY_LIMIT).await {
+            Ok(body) => body,
+            Err(error) => return body_error(&error, INVALID),
+        }
     };
     tokio::task::spawn_blocking(move || {
         let actor = match auth.authenticate(&parts.headers) {
@@ -294,7 +306,7 @@ async fn source_request(auth: Auth, route: SourceRoute, request: Request) -> Res
             Err(_) => return internal_error(),
         };
         let tenant_id = actor.tenant_id();
-        if matches!(route, SourceRoute::Patch(_) | SourceRoute::Unsubscribe(_))
+        if !matches!(route, SourceRoute::List | SourceRoute::ExportOpml)
             && matches!(
                 actor,
                 Actor::Token {
@@ -331,6 +343,33 @@ async fn source_request(auth: Auth, route: SourceRoute, request: Request) -> Res
                     .into_response(),
                 Err(_) => internal_error(),
             },
+            SourceRoute::ImportOpml => {
+                if declared_oversize || body.len() > OPML_BODY_LIMIT {
+                    return api_error(StatusCode::PAYLOAD_TOO_LARGE, "OPML is too large");
+                }
+                if !matches!(
+                    media_type(&parts.headers).as_str(),
+                    "text/xml" | "application/xml" | "text/x-opml" | "application/x-opml+xml"
+                ) {
+                    return api_error(
+                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                        "Send an OPML XML document",
+                    );
+                }
+                let Ok(subscriptions) = sources::parse_opml(&body) else {
+                    return api_error(StatusCode::BAD_REQUEST, "Invalid OPML document");
+                };
+                match auth.write_connection().and_then(|mut conn| {
+                    Ok(sources::import_subscriptions(
+                        &mut conn,
+                        tenant_id,
+                        &subscriptions,
+                    )?)
+                }) {
+                    Ok(imported) => Json(json!({ "imported": imported })).into_response(),
+                    Err(_) => internal_error(),
+                }
+            }
             SourceRoute::Patch(id) => {
                 let Some(id) = parse_id(&id) else {
                     return not_found();
@@ -667,6 +706,10 @@ async fn auth_write(auth: Auth, route: AuthWrite, request: Request) -> Response 
 }
 
 fn is_json(headers: &HeaderMap) -> bool {
+    media_type(headers) == "application/json"
+}
+
+fn media_type(headers: &HeaderMap) -> String {
     headers
         .get_all(header::CONTENT_TYPE)
         .iter()
@@ -677,7 +720,7 @@ fn is_json(headers: &HeaderMap) -> bool {
         .next()
         .unwrap_or_default()
         .trim()
-        .eq_ignore_ascii_case("application/json")
+        .to_ascii_lowercase()
 }
 
 fn body_error(error: &axum::Error, invalid: &str) -> Response {

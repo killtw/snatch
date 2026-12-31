@@ -145,7 +145,7 @@ pub fn submitted_url(input: &Value) -> Option<Url> {
     article_url(value)
 }
 
-fn article_url(value: &str) -> Option<Url> {
+pub(crate) fn article_url(value: &str) -> Option<Url> {
     let url = Url::parse(value).ok()?;
     (matches!(url.scheme(), "http" | "https")
         && url.username().is_empty()
@@ -234,7 +234,7 @@ pub fn filter_text(value: &str, min: usize, max: usize) -> Option<&str> {
     (!value.contains('\0') && (min..=max).contains(&value.chars().count())).then_some(value)
 }
 
-fn trim_text(value: &str) -> &str {
+pub(crate) fn trim_text(value: &str) -> &str {
     value.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
 }
 

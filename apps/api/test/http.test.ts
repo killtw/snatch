@@ -1102,6 +1102,110 @@ test('Rust and Node share tenant-scoped source settings, OPML export, and RSS re
   assert.equal((await db.query('SELECT item_id FROM ingestion_jobs')).rowCount, entries.length);
 });
 
+test('Rust and Node share OPML import validation and tenant-scoped polling', { skip: !rustBinary, timeout: 15_000 }, async (t) => {
+  const root = await readerRoot(t);
+  const data = await mkdtemp(join(tmpdir(), 'snatch-http-opml-'));
+  const path = join(data, 'test.db');
+  const db = new Database(path);
+  t.after(async () => {
+    await db.end();
+    await rm(data, { recursive: true, force: true });
+  });
+  await migrate(db);
+  const reader = await signup(db, { email: 'reader@example.test', password: 'synthetic test password' });
+  const other = await signup(db, { email: 'other@example.test', password: 'synthetic test password' });
+  assert.ok(reader && other);
+  const member = { Cookie: ['snatch_session', await createSession(db, reader)].join('=') };
+  const write = { Authorization: 'Bearer ' + (await createToken(db, other.tenantId, 'writer', 'read_write')).token };
+  const read = { Authorization: 'Bearer ' + (await createToken(db, reader.tenantId, 'reader', 'read_only')).token };
+  const node = await startNodeListener(t, root, db, { singleUser: false, autoLogin: false, allowSignup: false });
+  const env = { SNATCH_RUST_API_DATABASE_PATH: path, SINGLE_USER_MODE: 'false' };
+  const { port: rust } = await startRustListener(t, root, { ...env, SNATCH_RUST_API_DATABASE_WRITE: 'true' });
+  const { port: readOnly } = await startRustListener(t, root, env);
+  const xml = { 'Content-Type': 'application/xml' };
+  const document = (outlines: string) => '<opml><body>' + outlines + '</body></opml>';
+  const empty = document('');
+  const post = (port: number, body: string, headers: RequestOptions['headers'], endpoint = '/api/feeds/opml') =>
+    getResponse(port, endpoint, { method: 'POST', headers, body });
+  function check(response: HttpResponse, status: number, expected: unknown) {
+    assert.equal(response.status, status, response.body.slice(0, 200));
+    assert.equal(response.headers.get('Cache-Control'), 'no-store');
+    assert.equal(response.headers.get('Content-Type')?.split(';')[0], 'application/json');
+    assert.deepEqual(JSON.parse(response.body), expected);
+  }
+
+  const atLimit = document(' '.repeat(512 * 1024 - empty.length));
+  const overLimit = atLimit + ' ';
+  const missing = { error: 'API endpoint not found' };
+  check(await post(readOnly, empty, { ...member, ...xml }), 404, missing);
+  for (const port of [node, rust]) {
+    check(await post(port, empty, { ...member, ...xml }, '/api/sources/opml'), 404, missing);
+    check(await post(port, '', { ...xml, 'Content-Length': String(overLimit.length) }), 401, { error: 'Authentication required' });
+    check(await post(port, '', { ...read, ...xml, 'Content-Length': String(overLimit.length) }), 403, { error: 'Insufficient permission' });
+    check(await post(port, empty, { ...write, ...xml, Origin: 'https://foreign.example.test' }), 403, { error: 'Cross-origin request' });
+    check(await post(port, '', { ...member, ...xml, 'Content-Length': '1250001' }), 413, { error: 'Request too large' });
+    check(await post(port, '', { ...member, 'Content-Length': String(overLimit.length) }), 413, { error: 'OPML is too large' });
+    check(await post(port, overLimit, { ...member, 'Transfer-Encoding': 'chunked' }), 413, { error: 'OPML is too large' });
+    check(await post(port, atLimit, { ...member, ...xml }), 200, { imported: 0 });
+    for (const headers of [member, { ...member, 'Content-Type': 'text/plain' }]) {
+      check(await post(port, empty, headers), 415, { error: 'Send an OPML XML document' });
+    }
+    for (const body of ['', '<opml/>', '<opml><body></opml>', document('<outline/>'.repeat(501))]) {
+      check(await post(port, body, { ...member, ...xml }), 400, { error: 'Invalid OPML document' });
+    }
+    for (const type of ['text/xml', 'Application/XML; charset=utf-8', 'text/x-opml', 'application/x-opml+xml']) {
+      check(await post(port, empty, { ...member, 'Content-Type': type }), 200, { imported: 0 });
+    }
+  }
+
+  const body = document('<outline text="Folder"><outline xmlUrl=" HTTPS://EXAMPLE.test:443/feed#first " title="  News &amp; Notes  "/>' +
+    '<outline xmlUrl="https://example.test/feed#duplicate" title="Duplicate"/>' +
+    '<outline xmlUrl="http://example.test/other" title="&#xFEFF; " text="  Fallback  "/>' +
+    '<outline xmlUrl="https://example.test"/>' +
+    '<outline xmlUrl="https://example.test/long" title="a' + '&#x1FAB4;'.repeat(256) + '"/>' +
+    '<outline xmlUrl="https://example.test/' + 'a'.repeat(8192) + '"/>' +
+    '<outline xmlUrl="ftp://example.test/feed"/><outline xmlUrl="/relative"/></outline>');
+  check(await post(rust, body, { ...member, ...xml }), 200, { imported: 4 });
+  check(await getResponse(readOnly, '/api/feeds', { headers: write }), 200, []);
+  check(await post(node, body, { ...write, ...xml }), 200, { imported: 4 });
+
+  const expected = [
+    { title: 'a' + String.fromCodePoint(0x1fab4).repeat(255) + String.fromCodePoint(0xfffd).repeat(3), address: 'https://example.test/long' },
+    { title: 'Fallback', address: 'http://example.test/other' },
+    { title: 'https://example.test/', address: 'https://example.test/' },
+    { title: 'News & Notes', address: 'https://example.test/feed' },
+  ];
+  for (const [port, headers] of [[node, member], [readOnly, write], [node, write], [readOnly, member]] as const) {
+    const response = await getResponse(port, '/api/feeds', { headers });
+    assert.equal(response.status, 200);
+    const sources = JSON.parse(response.body) as Array<{ id: string; address: string; title: string }>;
+    assert.deepEqual(sources.map(({ id, ...source }) => {
+      assert.match(id, /^[0-9a-f-]{36}$/);
+      return source;
+    }), expected.map(source => ({ ...source, kind: 'rss', autoInbox: false, fetchFullContent: false })));
+  }
+  const polls = () => db.query('SELECT s.tenant_id, s.address, s.title_is_custom, p.failures, p.available_at, ' +
+    "p.available_at <= strftime('%Y-%m-%dT%H:%M:%f000Z', 'now') AS due " +
+    'FROM sources s JOIN rss_polls p ON p.tenant_id = s.tenant_id AND p.source_id = s.id ORDER BY s.tenant_id, s.address');
+  const initial = (await polls()).rows;
+  for (const tenant of [reader.tenantId, other.tenantId]) {
+    assert.deepEqual(initial.filter(row => row.tenant_id === tenant).map(row => row.address), expected.map(row => row.address).sort());
+  }
+  assert.ok(initial.every(row => row.title_is_custom === false && row.failures === 0 && row.due === 1));
+  check(await post(node, body, { ...member, ...xml }), 200, { imported: 0 });
+  check(await post(rust, body, { ...write, ...xml }), 200, { imported: 0 });
+  assert.deepEqual((await polls()).rows, initial);
+  await db.query("CREATE TRIGGER reject_poll BEFORE INSERT ON rss_polls WHEN NEW.source_id IN " +
+    "(SELECT id FROM sources WHERE tenant_id = NEW.tenant_id AND address = 'https://example.test/rejected') " +
+    "BEGIN SELECT RAISE(ABORT, 'fixture failure'); END");
+  const rejected = document('<outline xmlUrl="https://example.test/rollback"/><outline xmlUrl="https://example.test/rejected"/>');
+  for (const port of [node, rust]) {
+    check(await post(port, rejected, { ...member, ...xml }), 500, { error: 'Internal server error' });
+    assert.deepEqual((await polls()).rows, initial);
+    assert.equal((await db.query('SELECT id FROM sources')).rowCount, initial.length);
+  }
+});
+
 test('Rust requires an explicit existing development SQLite file', { skip: !rustBinary, timeout: 10_000 }, async (t) => {
   const root = await readerRoot(t);
   const data = await mkdtemp(join(tmpdir(), 'snatch-http-invalid-db-'));

@@ -1,9 +1,17 @@
-use rusqlite::{Connection, OptionalExtension, Row, params};
-use serde_json::{Value, json};
+use std::collections::HashSet;
 
-use crate::items::filter_text;
+use rusqlite::{Connection, OptionalExtension, Row, params, types::ValueRef};
+use serde_json::{Value, json};
+use snatch_article::feed_xml::{self, Outline, ParseError};
+
+use crate::items::{article_url, filter_text, trim_text};
 
 const FIELDS: &str = "id, kind, address, title, auto_inbox, fetch_full_content";
+
+pub struct Subscription {
+    address: String,
+    title: String,
+}
 
 pub struct SourcePatch<'a> {
     auto_inbox: Option<bool>,
@@ -31,17 +39,21 @@ impl<'a> SourcePatch<'a> {
 }
 
 pub fn list(conn: &Connection, tenant_id: &str) -> rusqlite::Result<Vec<Value>> {
-    conn.prepare(&format!(
-        "SELECT {FIELDS} FROM sources WHERE tenant_id = ?1 ORDER BY lower(title), id"
-    ))?
+    prepare_source_query(
+        conn,
+        &format!(
+            "SELECT {FIELDS} FROM sources WHERE tenant_id = ?1 ORDER BY source_title_key(title), id"
+        ),
+    )?
     .query_map([tenant_id], source_row)?
     .collect()
 }
 
 pub fn export_opml(conn: &Connection, tenant_id: &str) -> rusqlite::Result<String> {
-    let mut statement = conn.prepare(
+    let mut statement = prepare_source_query(
+        conn,
         "SELECT address, title FROM sources WHERE tenant_id = ?1 AND kind = 'rss'
-         ORDER BY lower(title), id",
+         ORDER BY source_title_key(title), id",
     )?;
     let mut rows = statement.query([tenant_id])?;
     let mut opml = String::from(concat!(
@@ -50,7 +62,7 @@ pub fn export_opml(conn: &Connection, tenant_id: &str) -> rusqlite::Result<Strin
     ));
     while let Some(row) = rows.next()? {
         let address: String = row.get(0)?;
-        let title: String = row.get(1)?;
+        let title = source_title(row, 1)?;
         let label = escape_xml(&title);
         opml.push_str(&format!(
             "    <outline type=\"rss\" text=\"{label}\" title=\"{label}\" xmlUrl=\"{}\"/>\n",
@@ -74,6 +86,76 @@ fn escape_xml(value: &str) -> String {
         }
     }
     escaped
+}
+
+pub fn parse_opml(body: &[u8]) -> Result<Vec<Subscription>, ParseError> {
+    let mut seen = HashSet::new();
+    Ok(feed_xml::parse_opml(body)?
+        .into_iter()
+        .filter_map(
+            |Outline {
+                 address,
+                 title,
+                 text,
+             }| {
+                if trim_text(&address).is_empty()
+                    || address.encode_utf16().count() > 8192
+                    || address.contains('\0')
+                {
+                    return None;
+                }
+                let mut url = article_url(&address)?;
+                url.set_fragment(None);
+                let address: String = url.into();
+                if address.len() > 8192 || !seen.insert(address.clone()) {
+                    return None;
+                }
+                let label = [trim_text(&title), trim_text(&text), &address]
+                    .into_iter()
+                    .find(|value| !value.is_empty())?;
+                let title = char::decode_utf16(label.encode_utf16().take(512))
+                    .flat_map(|ch| match ch {
+                        Ok(ch) => [Some(ch), None, None],
+                        // Node reads SQLite's three-byte encoding of a lone surrogate as three replacements.
+                        Err(_) => [Some(char::REPLACEMENT_CHARACTER); 3],
+                    })
+                    .flatten()
+                    .collect();
+                Some(Subscription { address, title })
+            },
+        )
+        .collect())
+}
+
+pub fn import_subscriptions(
+    conn: &mut Connection,
+    tenant_id: &str,
+    subscriptions: &[Subscription],
+) -> rusqlite::Result<usize> {
+    let tx = conn.transaction()?;
+    let mut imported = 0;
+    {
+        let mut insert = tx.prepare(
+            "INSERT INTO sources (tenant_id, kind, address, title) VALUES (?1, 'rss', ?2, ?3)
+             ON CONFLICT (tenant_id, kind, address) DO NOTHING RETURNING id",
+        )?;
+        let mut schedule =
+            tx.prepare("INSERT INTO rss_polls (tenant_id, source_id) VALUES (?1, ?2)")?;
+        for subscription in subscriptions {
+            let id = insert
+                .query_row(
+                    params![tenant_id, subscription.address, subscription.title],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            if let Some(id) = id {
+                schedule.execute(params![tenant_id, id])?;
+                imported += 1;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(imported)
 }
 
 pub fn unsubscribe(conn: &Connection, tenant_id: &str, id: &str) -> rusqlite::Result<bool> {
@@ -113,8 +195,39 @@ fn source_row(row: &Row<'_>) -> rusqlite::Result<Value> {
         "id": row.get::<_, String>(0)?,
         "kind": row.get::<_, String>(1)?,
         "address": row.get::<_, String>(2)?,
-        "title": row.get::<_, String>(3)?,
+        "title": source_title(row, 3)?,
         "autoInbox": row.get::<_, bool>(4)?,
         "fetchFullContent": row.get::<_, bool>(5)?,
     }))
+}
+
+fn source_title(row: &Row<'_>, index: usize) -> rusqlite::Result<String> {
+    // SQLite JSON extraction can store invalid UTF-8 for a Node-truncated OPML title.
+    match row.get_ref(index)? {
+        ValueRef::Text(bytes) => Ok(String::from_utf8_lossy(bytes).into_owned()),
+        _ => row.get(index),
+    }
+}
+
+fn prepare_source_query<'a>(
+    conn: &'a Connection,
+    sql: &str,
+) -> rusqlite::Result<rusqlite::Statement<'a>> {
+    use rusqlite::functions::FunctionFlags;
+
+    conn.create_scalar_function(
+        "source_title_key",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| match ctx.get_raw(0) {
+            ValueRef::Text(bytes) => Ok(String::from_utf8_lossy(bytes)
+                .to_lowercase()
+                .replace('ς', "σ")),
+            _ => Err(rusqlite::Error::InvalidParameterType(
+                0,
+                ctx.get_raw(0).data_type(),
+            )),
+        },
+    )?;
+    conn.prepare(sql)
 }
