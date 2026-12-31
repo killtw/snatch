@@ -23,6 +23,7 @@ use url::Url;
 use crate::items::{
     self, ItemPatch, ItemQuery, MarkReadScope, decode_component, filter_text, parse_id,
 };
+use crate::sources::{self, SourcePatch};
 
 static VITE_ASSET: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/assets/[^/]+-[A-Za-z0-9_-]{8}\.[^/.]+$").unwrap());
@@ -71,6 +72,30 @@ enum ItemRead {
     List,
     Detail(String),
     Tags,
+}
+
+enum SourceRoute {
+    List,
+    Patch(String),
+}
+
+impl SourceRoute {
+    fn from_request(request: &Request, can_write: bool) -> Option<Self> {
+        let (namespace, rest) = request.uri().path().strip_prefix('/')?.split_once('/')?;
+        let (resource, id) = rest.split_once('/').unwrap_or((rest, ""));
+        if decode_component(namespace) != "api"
+            || !matches!(decode_component(resource).as_ref(), "sources" | "feeds")
+        {
+            return None;
+        }
+        match (request.method(), id) {
+            (&Method::GET | &Method::HEAD, "") if !rest.ends_with('/') => Some(Self::List),
+            (&Method::PATCH, id) if can_write && !id.is_empty() && !id.contains('/') => {
+                Some(Self::Patch(decode_component(id).into_owned()))
+            }
+            _ => None,
+        }
+    }
 }
 
 enum ItemWrite {
@@ -206,6 +231,10 @@ async fn api(auth: Option<Auth>, request: Request) -> Response {
         && let Some(route) = TokenRoute::from_request(&request, auth.can_write())
     {
         tokens(auth.clone(), route, request).await
+    } else if let Some(auth) = auth.as_ref()
+        && let Some(route) = SourceRoute::from_request(&request, auth.can_write())
+    {
+        source_request(auth.clone(), route, request).await
     } else if matches!(*request.method(), Method::GET | Method::HEAD)
         && let Some(auth) = auth.as_ref()
         && let Some(route) = ItemRead::from_path(request.uri().path())
@@ -229,6 +258,69 @@ async fn api(auth: Option<Auth>, request: Request) -> Response {
         api_error(StatusCode::NOT_FOUND, "API endpoint not found")
     };
     no_store(response)
+}
+
+async fn source_request(auth: Auth, route: SourceRoute, request: Request) -> Response {
+    const INVALID: &str = "Invalid source update";
+    let (parts, body) = request.into_parts();
+    if parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+        .is_some_and(|length| length > API_BODY_LIMIT as u64)
+    {
+        return api_error(StatusCode::PAYLOAD_TOO_LARGE, "Request too large");
+    }
+    let body = match to_bytes(body, API_BODY_LIMIT).await {
+        Ok(body) => body,
+        Err(error) => return body_error(&error, INVALID),
+    };
+    tokio::task::spawn_blocking(move || {
+        let actor = match auth.authenticate(&parts.headers) {
+            Ok(Some(actor)) => actor,
+            Ok(None) => return api_error(StatusCode::UNAUTHORIZED, "Authentication required"),
+            Err(_) => return internal_error(),
+        };
+        let tenant_id = actor.tenant_id();
+        match route {
+            SourceRoute::List => match auth
+                .read_connection()
+                .and_then(|conn| sources::list(&conn, tenant_id))
+            {
+                Ok(rows) => Json(rows).into_response(),
+                Err(_) => internal_error(),
+            },
+            SourceRoute::Patch(id) => {
+                if matches!(
+                    actor,
+                    Actor::Token {
+                        scope: Scope::ReadOnly,
+                        ..
+                    }
+                ) {
+                    return api_error(StatusCode::FORBIDDEN, "Insufficient permission");
+                }
+                let not_found = || api_error(StatusCode::NOT_FOUND, "Source not found");
+                let Some(id) = parse_id(&id) else {
+                    return not_found();
+                };
+                let input = is_json(&parts.headers).then(|| parse_json(&body)).flatten();
+                let Some(patch) = input.as_ref().and_then(SourcePatch::parse) else {
+                    return api_error(StatusCode::BAD_REQUEST, INVALID);
+                };
+                match auth
+                    .write_connection()
+                    .and_then(|conn| Ok(sources::patch(&conn, tenant_id, &id, patch)?))
+                {
+                    Ok(Some(source)) => Json(source).into_response(),
+                    Ok(None) => not_found(),
+                    Err(_) => internal_error(),
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| internal_error())
 }
 
 async fn item_read(auth: Auth, route: ItemRead, request: Request) -> Response {

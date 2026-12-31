@@ -933,6 +933,99 @@ test('Rust and Node share tenant-scoped token management', { skip: !rustBinary, 
   }
 });
 
+test('Rust and Node share tenant-scoped RSS and email source settings', { skip: !rustBinary, timeout: 15_000 }, async (t) => {
+  const root = await readerRoot(t);
+  const data = await mkdtemp(join(tmpdir(), 'snatch-http-sources-'));
+  const path = join(data, 'test.db');
+  const db = new Database(path);
+  t.after(async () => {
+    await db.end();
+    await rm(data, { recursive: true, force: true });
+  });
+  await migrate(db);
+  const reader = await signup(db, { email: 'reader@example.test', password: 'synthetic test password' });
+  const other = await signup(db, { email: 'other@example.test', password: 'synthetic test password' });
+  assert.ok(reader && other);
+  const member = { Cookie: 'snatch_session=' + await createSession(db, reader) };
+  const write = { Authorization: 'Bearer ' + (await createToken(db, reader.tenantId, 'writer', 'read_write')).token };
+  const read = { Authorization: 'Bearer ' + (await createToken(db, reader.tenantId, 'reader', 'read_only')).token };
+  const outsider = { Cookie: 'snatch_session=' + await createSession(db, other) };
+  const seed = async (tenantId: string, n: number, kind: 'rss' | 'email', address: string, title: string) => {
+    const id = 'abcdef00-0000-4000-8000-' + String(n).padStart(12, '0');
+    await db.query('INSERT INTO sources (tenant_id, id, kind, address, title) VALUES ($1, $2, $3, $4, $5)',
+      [tenantId, id, kind, address, title]);
+    return { id, kind, address, title, autoInbox: false, fetchFullContent: false };
+  };
+  const email = await seed(reader.tenantId, 3, 'email', 'newsletter@example.test', 'Alpha');
+  const rss = await seed(reader.tenantId, 2, 'rss', 'https://example.test/feed', 'alpha');
+  const last = await seed(reader.tenantId, 1, 'rss', 'https://example.test/other', 'Zulu');
+  const sharedId = await seed(other.tenantId, 2, 'rss', rss.address, 'Private feed');
+  const foreign = await seed(other.tenantId, 4, 'email', 'private@example.test', 'Private email');
+
+  const env = { SNATCH_RUST_API_DATABASE_PATH: path, SINGLE_USER_MODE: 'false' };
+  const node = await startNodeListener(t, root, db, { singleUser: false, autoLogin: false, allowSignup: false });
+  const { port: rust } = await startRustListener(t, root, { ...env, SNATCH_RUST_API_DATABASE_WRITE: 'true' });
+  const { port: readOnly } = await startRustListener(t, root, env);
+  const get = (port: number, endpoint: string, headers: RequestOptions['headers'], method = 'GET') =>
+    getResponse(port, endpoint, { headers, method });
+  const patch = (port: number, endpoint: string, headers: RequestOptions['headers'], body: string, contentType = 'application/json') =>
+    getResponse(port, endpoint, { method: 'PATCH', headers: { 'Content-Type': contentType, ...headers }, body });
+  function check(response: HttpResponse, status: number, expected: unknown) {
+    assert.equal(response.status, status, response.body.slice(0, 200));
+    assert.equal(response.headers.get('Cache-Control'), 'no-store');
+    assert.equal(response.headers.get('Content-Type')?.split(';')[0], 'application/json');
+    assert.deepEqual(response.body ? JSON.parse(response.body) : null, expected);
+  }
+
+  for (const endpoint of ['/api/sources', '/api/feeds']) {
+    const target = endpoint + '/' + rss.id;
+    for (const port of [node, readOnly, rust]) {
+      check(await get(port, endpoint + '?kind=rss&limit=1&offset=9', read), 200, [rss, email, last]);
+      check(await get(port, endpoint, outsider), 200, [foreign, sharedId]);
+      check(await get(port, endpoint, read, 'HEAD'), 200, null);
+      check(await get(port, endpoint, {}), 401, { error: 'Authentication required' });
+    }
+    check(await patch(readOnly, target, member, '{}'), 404, { error: 'API endpoint not found' });
+    for (const port of [node, rust]) {
+      check(await patch(port, target, {}, '{}'), 401, { error: 'Authentication required' });
+      check(await patch(port, target, read, '{}'), 403, { error: 'Insufficient permission' });
+      check(await patch(port, target, { ...write, 'Sec-Fetch-Site': 'cross-site' }, '{}'), 403, { error: 'Cross-origin request' });
+      check(await patch(port, target, { ...write, 'Content-Length': '1250001' }, ''), 413, { error: 'Request too large' });
+      check(await patch(port, endpoint + '/invalid-id', member, '{'), 404, { error: 'Source not found' });
+      check(await patch(port, endpoint + '/' + foreign.id, write, '{}'), 404, { error: 'Source not found' });
+      check(await patch(port, endpoint + '/' + email.id, member, '{"fetchFullContent":false,"autoInbox":true}'),
+        404, { error: 'Source not found' });
+      const invalid = { error: 'Invalid source update' };
+      check(await patch(port, target, member, '{}', 'text/plain'), 400, invalid);
+      for (const body of ['{', '[]', 'null', '{"extra":true}', '{"autoInbox":null}', '{"fetchFullContent":"true"}',
+        ...[' \uFEFF ', 'a\0b', '\u{1FAB4}'.repeat(513)].map(title => JSON.stringify({ title }))]) {
+        check(await patch(port, target, member, body), 400, invalid);
+      }
+      check(await patch(port, target, member, '{}'), 200, rss);
+      check(await get(port, endpoint, member), 200, [rss, email, last]);
+    }
+  }
+
+  const rssPath = '/api/feeds/' + rss.id;
+  const emailPath = '/api/sources/' + email.id;
+  const updatedRss = { ...rss, title: rss.address, autoInbox: true, fetchFullContent: true };
+  const updatedEmail = { ...email, title: 'Beta', autoInbox: true };
+  check(await patch(rust, '/api/feeds/%41' + rss.id.toUpperCase().slice(1), write,
+    JSON.stringify({ title: ' \uFEFF' + rss.address + ' ', autoInbox: true, fetchFullContent: true }),
+    'Application/JSON; charset=utf-8'), 200, updatedRss);
+  check(await patch(node, emailPath, member, '{"title":"Beta","autoInbox":true}'), 200, updatedEmail);
+  check(await patch(rust, emailPath, member, '{"autoInbox":false}'), 200, { ...updatedEmail, autoInbox: false });
+  check(await patch(node, rssPath, write, '{"fetchFullContent":false}'), 200, { ...updatedRss, fetchFullContent: false });
+  for (const port of [node, rust, readOnly]) {
+    check(await get(port, '/api/sources', read), 200, [
+      { ...updatedEmail, autoInbox: false }, { ...updatedRss, fetchFullContent: false }, last,
+    ]);
+    check(await get(port, '/api/feeds', outsider), 200, [foreign, sharedId]);
+  }
+  const { rows } = await db.query('SELECT title_is_custom FROM sources WHERE tenant_id = $1 ORDER BY id', [reader.tenantId]);
+  assert.deepEqual(rows, [{ title_is_custom: false }, { title_is_custom: true }, { title_is_custom: true }]);
+});
+
 test('Rust requires an explicit existing development SQLite file', { skip: !rustBinary, timeout: 10_000 }, async (t) => {
   const root = await readerRoot(t);
   const data = await mkdtemp(join(tmpdir(), 'snatch-http-invalid-db-'));
