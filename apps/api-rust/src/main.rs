@@ -156,7 +156,12 @@ async fn run() -> MainResult<()> {
     println!("Snatch Rust API listening on http://{}", address);
     let email_domain = env::var("INBOUND_EMAIL_DOMAIN").ok();
     let cloudflare_secret = env::var("CLOUDFLARE_EMAIL_WEBHOOK_SECRET").ok();
-    let email = email::EmailConfig::new(email_domain.as_deref(), cloudflare_secret.as_deref());
+    let mailgun_key = env::var("MAILGUN_SIGNING_KEY").ok();
+    let email = email::EmailConfig::new(
+        email_domain.as_deref(),
+        cloudflare_secret.as_deref(),
+        mailgun_key.as_deref(),
+    );
     let app = http::app(root, auth, address.port(), email);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {

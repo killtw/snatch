@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer, request } from 'node:http';
@@ -1725,6 +1725,151 @@ test('Rust and Node share Cloudflare webhook validation and storage', { skip: !r
   check(await post(rust, retry), 200);
   check(await post(node, retry), 200);
   assert.deepEqual((await db.query('SELECT count(*) AS count FROM items')).rows, [{ count: items.length + 1 }]);
+});
+
+test('Rust and Node share Mailgun webhook validation, deduplication, and rollback', { skip: !rustBinary, timeout: 20_000 }, async (t) => {
+  const root = await readerRoot(t);
+  const data = await mkdtemp(join(tmpdir(), 'snatch-http-mailgun-'));
+  const path = join(data, 'test.db');
+  const db = new Database(path);
+  t.after(async () => {
+    await db.end();
+    await rm(data, { recursive: true, force: true });
+  });
+  await migrate(db);
+  const reader = await signup(db, { email: 'reader@example.test', password: 'synthetic test password' });
+  const other = await signup(db, { email: 'other@example.test', password: 'synthetic test password' });
+  assert.ok(reader && other);
+  const domain = 'received.example.test';
+  const local = 'snatch-' + 'a'.repeat(36);
+  const otherLocal = 'snatch-' + 'b'.repeat(36);
+  const recipient = local + '@' + domain;
+  const otherRecipient = otherLocal + '@' + domain;
+  await db.query('INSERT INTO inbound_email_aliases (tenant_id, local_part) VALUES ($1, $2), ($3, $4)',
+    [reader.tenantId, local, other.tenantId, otherLocal]);
+  const key = 'synthetic Mailgun test key';
+  function startNode(domain: string, key: string) {
+    const variables = { INBOUND_EMAIL_DOMAIN: domain, MAILGUN_SIGNING_KEY: key };
+    const previous = Object.keys(variables).map(name => [name, process.env[name]] as const);
+    Object.assign(process.env, variables);
+    try {
+      return startNodeListener(t, root, db, { singleUser: false, autoLogin: false, allowSignup: false });
+    } finally {
+      for (const [name, value] of previous) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  }
+  const variables = { INBOUND_EMAIL_DOMAIN: domain, MAILGUN_SIGNING_KEY: key };
+  const readable = { ...variables, SNATCH_RUST_API_DATABASE_PATH: path, SINGLE_USER_MODE: 'false' };
+  const writable = { ...readable, SNATCH_RUST_API_DATABASE_WRITE: 'true' };
+  const node = await startNode(domain, key);
+  const { port: rust } = await startRustListener(t, root, writable);
+  const { port: readOnly } = await startRustListener(t, root, readable);
+  const { port: withoutDb } = await startRustListener(t, root, variables);
+  const { port: withoutKey } = await startRustListener(t, root, { ...writable, MAILGUN_SIGNING_KEY: '' });
+  const { port: invalidDomain } = await startRustListener(t, root, { ...writable, INBOUND_EMAIL_DOMAIN: 'localhost' });
+  const sender = 'news+digest@example.test';
+  function signed(fields: Record<string, string> = {}, token: string = randomUUID(), offset = 0) {
+    const timestamp = String(Math.floor(Date.now() / 1000) + offset);
+    const signature = createHmac('sha256', key).update(timestamp + token).digest('hex').toUpperCase();
+    return new URLSearchParams({ timestamp, token, signature, recipient, sender, 'body-plain': 'Fixture', ...fields });
+  }
+  const formType = 'application/x-www-form-urlencoded';
+  const multipartType = 'multipart/form-data; boundary="mailgun-fixture"';
+  function multipart(parts: Iterable<[string, string, string?]>) {
+    return Array.from(parts, ([name, value, filename]) =>
+      '--mailgun-fixture\r\nContent-Disposition: form-data; name="' + name + '"' +
+      (filename === undefined ? '' : '; filename="' + filename + '"') + '\r\n\r\n' + value + '\r\n',
+    ).join('') + '--mailgun-fixture--\r\n';
+  }
+  const post = (port: number, body: string | URLSearchParams, type = formType, headers: RequestOptions['headers'] = {}) =>
+    getResponse(port, '/api/webhooks/email/mailgun', { method: 'POST', headers: { 'Content-Type': type, ...headers }, body: String(body) });
+  function check(response: HttpResponse, status: number, error?: string) {
+    assert.equal(response.status, status, response.body);
+    assert.equal(response.headers.get('Cache-Control'), 'no-store');
+    assert.deepEqual(JSON.parse(response.body), error ? { error } : { accepted: true });
+  }
+  const tooLarge = { 'Content-Length': '1250001' };
+  for (const port of [readOnly, withoutDb, withoutKey, invalidDomain, await startNode(domain, ''), await startNode('', key)]) {
+    check(await post(port, '', 'text/plain'), 404, 'Webhook unavailable');
+    check(await post(port, '', 'text/plain', tooLarge), 413, 'Request too large');
+  }
+  const unknown = 'snatch-' + 'c'.repeat(36) + '@' + domain;
+  for (const port of [node, rust]) {
+    check(await post(port, '', 'text/plain', { ...tooLarge, 'Sec-Fetch-Site': 'cross-site' }), 403, 'Cross-origin request');
+    check(await post(port, 'a'.repeat(1_250_001), formType, { 'Transfer-Encoding': 'chunked' }), 413, 'Request too large');
+    check(await post(port, '', 'application/json'), 415, 'Unsupported content type');
+    check(await post(port, '', 'multipart/form-data'), 400, 'Invalid form data');
+    check(await post(port, '--mailgun-fixture\r\n', multipartType), 400, 'Invalid form data');
+    check(await post(port, multipart(signed()).replace('form-data; name="timestamp"', 'attachment; name="timestamp"'),
+      multipartType), 400, 'Invalid form data');
+    check(await post(port, signed({ recipient: 'bad', signature: '0'.repeat(64) })), 401, 'Unauthorized webhook');
+    check(await post(port, signed({ timestamp: '+1' })), 401, 'Unauthorized webhook');
+    check(await post(port, signed({}, 'has space')), 401, 'Unauthorized webhook');
+    check(await post(port, signed({}, undefined, -301)), 401, 'Unauthorized webhook');
+    check(await post(port, signed({}, undefined, 301)), 401, 'Unauthorized webhook');
+    const repeated = signed();
+    repeated.append('token', repeated.get('token')!);
+    check(await post(port, repeated), 401, 'Unauthorized webhook');
+    check(await post(port, '\ufeff' + signed()), 401, 'Unauthorized webhook');
+    const fileToken = Array.from(signed(), ([name, value]): [string, string, string?] =>
+      name === 'token' ? [name, value, 'token.txt'] : [name, value]);
+    check(await post(port, multipart(fileToken), multipartType), 401, 'Unauthorized webhook');
+    check(await post(port, multipart(fileToken).replace('filename="token.txt"', "filename*=UTF-8''token.txt"),
+      multipartType), 401, 'Unauthorized webhook');
+    check(await post(port, signed({ recipient: 'bad' })), 400, 'Invalid email');
+    check(await post(port, signed({ recipient: unknown })), 404, 'Unknown recipient');
+  }
+  assert.deepEqual((await db.query('SELECT count(*) AS count FROM mailgun_deliveries')).rows, [{ count: 0 }]);
+  const messageId = '<digest@example.test>';
+  const first = signed({ from: 'Newsletter <NEWS+Digest@EXAMPLE.TEST>', sender: 'bounce@example.test',
+    subject: 'First digest', 'message-headers': JSON.stringify([['mEsSaGe-Id', messageId]]), 'body-html': '<p>One</p>' });
+  first.append('body-html', '<script>drop</script><p>Two</p>');
+  const expired = 'expired-fixture';
+  const expiredHash = createHash('sha256').update(expired).digest('hex');
+  await db.query('INSERT INTO mailgun_deliveries (token_hash, tenant_id, expires_at) VALUES ($1, $2, $3)',
+    [expiredHash, reader.tenantId, new Date(0)]);
+  check(await post(rust, multipart(first), multipartType), 200);
+  assert.deepEqual((await db.query('SELECT token_hash FROM mailgun_deliveries WHERE token_hash = $1', [expiredHash])).rows, []);
+  const replay = new URLSearchParams(first);
+  replay.set('recipient', otherRecipient);
+  replay.set('subject', 'Replay across tenants');
+  replay.set('Message-Id', '<replay@example.test>');
+  check(await post(node, replay), 200);
+  replay.set('recipient', unknown);
+  check(await post(rust, replay), 404, 'Unknown recipient');
+  const duplicate = signed({ 'Message-Id': messageId, subject: 'Duplicate message' });
+  const boundaryPrefix = String(duplicate) + '&padding=';
+  check(await post(node, boundaryPrefix.padEnd(1_250_000, 'a')), 200);
+  check(await post(rust, boundaryPrefix.padEnd(1_250_000, 'a')), 200);
+  const nodeFirst = signed({ recipient: otherRecipient, 'Message-Id': messageId, from: 'invalid mailbox', subject: 'Other tenant' });
+  check(await post(node, nodeFirst), 200);
+  nodeFirst.set('recipient', recipient);
+  nodeFirst.set('Message-Id', '<second-replay@example.test>');
+  check(await post(rust, nodeFirst), 200);
+  const { rows: items } = await db.query('SELECT tenant_id, title, location, html FROM items ORDER BY rowid');
+  assert.deepEqual(items, [
+    { tenant_id: reader.tenantId, title: 'First digest', location: 'feed', html: '<p>One</p>\n<p>Two</p>' },
+    { tenant_id: other.tenantId, title: 'Other tenant', location: 'feed', html: '<p>Fixture</p>' },
+  ]);
+  assert.deepEqual((await db.query('SELECT address FROM sources ORDER BY rowid')).rows, [{ address: sender }, { address: sender }]);
+  assert.deepEqual((await db.query('SELECT tenant_id, count(*) AS count FROM mailgun_deliveries GROUP BY tenant_id ORDER BY count DESC')).rows,
+    [{ tenant_id: reader.tenantId, count: 2 }, { tenant_id: other.tenantId, count: 1 }]);
+
+  const retry = signed({ sender: 'retry@example.test', subject: 'Retry after rollback' });
+  const fileHtml = multipart([...retry, ['body-html', '<p>Ignored</p>', 'message.html']]);
+  await db.query("CREATE TRIGGER reject_email BEFORE INSERT ON items WHEN NEW.kind = 'email' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END");
+  for (const port of [rust, node]) {
+    check(await post(port, fileHtml, multipartType), 500, 'Internal server error');
+    assert.deepEqual((await db.query('SELECT id FROM sources WHERE address = $1', ['retry@example.test'])).rows, []);
+    assert.deepEqual((await db.query('SELECT count(*) AS count FROM mailgun_deliveries')).rows, [{ count: 3 }]);
+  }
+  await db.query('DROP TRIGGER reject_email');
+  check(await post(rust, fileHtml, multipartType), 200);
+  check(await post(node, fileHtml, multipartType), 200);
+  assert.deepEqual((await db.query('SELECT html FROM items WHERE title = $1', ['Retry after rollback'])).rows, [{ html: '<p>Fixture</p>' }]);
 });
 
 test('Rust requires an explicit existing development SQLite file', { skip: !rustBinary, timeout: 10_000 }, async (t) => {

@@ -9,9 +9,11 @@ ammonia = "4.2.8"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 data-encoding = "2"
 dom_query = "0.30.1"
+futures-util = { version = "0.3", default-features = false }
 htmd = "0.8.1"
 http-body-util = "0.1"
 if-addrs = "0.15"
+multer = "3"
 percent-encoding = "2"
 regex = "1"
 ring = "0.17"

@@ -22,7 +22,7 @@ use tower::ServiceExt;
 use tower_http::{compression::CompressionLayer, services::ServeFile};
 use url::Url;
 
-use crate::email::{Email, EmailConfig};
+use crate::email::{Email, EmailConfig, MailgunDelivery, MailgunForm, StoreEmail};
 
 use crate::items::{
     self, ItemPatch, ItemQuery, MarkReadScope, decode_component, filter_text, parse_id,
@@ -279,6 +279,10 @@ async fn api(auth: Option<Auth>, api_port: u16, email: EmailConfig, request: Req
         && request.method() == Method::POST
     {
         cloudflare_email(auth.filter(Auth::can_write), email, request).await
+    } else if request.uri().path() == "/api/webhooks/email/mailgun"
+        && request.method() == Method::POST
+    {
+        mailgun_email(auth.filter(Auth::can_write), email, request).await
     } else if request.uri().path() == "/api/health"
         && matches!(*request.method(), Method::GET | Method::HEAD)
     {
@@ -327,12 +331,7 @@ async fn api(auth: Option<Auth>, api_port: u16, email: EmailConfig, request: Req
 
 async fn cloudflare_email(auth: Option<Auth>, config: EmailConfig, request: Request) -> Response {
     let (parts, body) = request.into_parts();
-    if parts
-        .headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok()?.parse::<usize>().ok())
-        .is_some_and(|length| length > API_BODY_LIMIT)
-    {
+    if email_body_too_large(&parts.headers) {
         return api_error(StatusCode::PAYLOAD_TOO_LARGE, "Request too large");
     }
     let (Some(auth), Some(domain), Some(secret)) = (auth, config.domain, config.cloudflare) else {
@@ -364,17 +363,11 @@ async fn cloudflare_email(auth: Option<Auth>, config: EmailConfig, request: Requ
         );
     }
     tokio::task::spawn_blocking(move || {
-        let Some(email) = parse_json(&body).and_then(|input| Email::parse(input, &domain)) else {
-            return api_error(StatusCode::BAD_REQUEST, "Invalid email");
-        };
-        match auth
-            .write_connection()
-            .and_then(|mut conn| Ok(email.store(&mut conn)?))
-        {
-            Ok(true) => Json(json!({ "accepted": true })).into_response(),
-            Ok(false) => api_error(StatusCode::NOT_FOUND, "Unknown recipient"),
-            Err(_) => internal_error(),
-        }
+        store_inbound_email(
+            auth,
+            parse_json(&body).and_then(|input| Email::parse(input, &domain)),
+            None,
+        )
     })
     .await
     .unwrap_or_else(|_| internal_error())
@@ -400,6 +393,79 @@ async fn reject_cloudflare(
         }
     }
     api_error(status, message)
+}
+
+async fn mailgun_email(auth: Option<Auth>, config: EmailConfig, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    if email_body_too_large(&parts.headers) {
+        return api_error(StatusCode::PAYLOAD_TOO_LARGE, "Request too large");
+    }
+    let body = match to_bytes(body, API_BODY_LIMIT).await {
+        Ok(body) => body,
+        Err(error) => return body_error(&error, "Invalid form data"),
+    };
+    let (Some(auth), Some(domain), Some(key)) = (auth, config.domain, config.mailgun) else {
+        return api_error(StatusCode::NOT_FOUND, "Webhook unavailable");
+    };
+    let boundary = match media_type(&parts.headers).as_str() {
+        "application/x-www-form-urlencoded" => None,
+        "multipart/form-data" => {
+            let content_type = parts
+                .headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok());
+            let Some(boundary) = content_type
+                .and_then(|value| multer::parse_boundary(value).ok())
+                .filter(|value| !value.is_empty())
+            else {
+                return api_error(StatusCode::BAD_REQUEST, "Invalid form data");
+            };
+            Some(boundary)
+        }
+        _ => {
+            return api_error(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Unsupported content type",
+            );
+        }
+    };
+    let Some(form) = MailgunForm::parse(body, boundary).await else {
+        return api_error(StatusCode::BAD_REQUEST, "Invalid form data");
+    };
+    let Some(delivery) = key.verify(&form) else {
+        return api_error(StatusCode::UNAUTHORIZED, "Unauthorized webhook");
+    };
+    tokio::task::spawn_blocking(move || {
+        store_inbound_email(auth, form.email(&domain), Some(delivery))
+    })
+    .await
+    .unwrap_or_else(|_| internal_error())
+}
+
+fn email_body_too_large(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse::<usize>().ok())
+        .is_some_and(|length| length > API_BODY_LIMIT)
+}
+
+fn store_inbound_email(
+    auth: Auth,
+    email: Option<Email>,
+    delivery: Option<MailgunDelivery>,
+) -> Response {
+    let Some(email) = email else {
+        return api_error(StatusCode::BAD_REQUEST, "Invalid email");
+    };
+    match auth
+        .write_connection()
+        .and_then(|mut conn| Ok(email.store(&mut conn, delivery)?))
+    {
+        Ok(StoreEmail::Accepted) => Json(json!({ "accepted": true })).into_response(),
+        Ok(StoreEmail::UnknownRecipient) => api_error(StatusCode::NOT_FOUND, "Unknown recipient"),
+        Ok(StoreEmail::Expired) => api_error(StatusCode::UNAUTHORIZED, "Unauthorized webhook"),
+        Err(_) => internal_error(),
+    }
 }
 
 async fn email_alias(
