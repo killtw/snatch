@@ -1570,6 +1570,149 @@ test('Rust and Node share tenant-scoped inbound email aliases', { skip: !rustBin
   }
 });
 
+test('Rust and Node share Cloudflare webhook validation and storage', { skip: !rustBinary, timeout: 20_000 }, async (t) => {
+  const root = await readerRoot(t);
+  const data = await mkdtemp(join(tmpdir(), 'snatch-http-email-'));
+  const path = join(data, 'test.db');
+  const db = new Database(path);
+  t.after(async () => {
+    await db.end();
+    await rm(data, { recursive: true, force: true });
+  });
+  await migrate(db);
+  const reader = await signup(db, { email: 'reader@example.test', password: 'synthetic test password' });
+  const other = await signup(db, { email: 'other@example.test', password: 'synthetic test password' });
+  assert.ok(reader && other);
+  const local = 'snatch-' + 'a'.repeat(36);
+  const otherLocal = 'snatch-' + 'b'.repeat(36);
+  await db.query('INSERT INTO inbound_email_aliases (tenant_id, local_part) VALUES ($1, $2), ($3, $4)',
+    [reader.tenantId, local, other.tenantId, otherLocal]);
+  const domain = ' B\u00dcCHER.Example ';
+  const secret = 'synthetic webhook fixture';
+  const variables = { INBOUND_EMAIL_DOMAIN: domain, CLOUDFLARE_EMAIL_WEBHOOK_SECRET: secret };
+  const config = { singleUser: false, autoLogin: false, allowSignup: false };
+  function startNode(domain: string, secret: string) {
+    const previousDomain = process.env.INBOUND_EMAIL_DOMAIN;
+    const previousSecret = process.env.CLOUDFLARE_EMAIL_WEBHOOK_SECRET;
+    process.env.INBOUND_EMAIL_DOMAIN = domain;
+    process.env.CLOUDFLARE_EMAIL_WEBHOOK_SECRET = secret;
+    try {
+      return startNodeListener(t, root, db, config);
+    } finally {
+      if (previousDomain === undefined) delete process.env.INBOUND_EMAIL_DOMAIN;
+      else process.env.INBOUND_EMAIL_DOMAIN = previousDomain;
+      if (previousSecret === undefined) delete process.env.CLOUDFLARE_EMAIL_WEBHOOK_SECRET;
+      else process.env.CLOUDFLARE_EMAIL_WEBHOOK_SECRET = previousSecret;
+    }
+  }
+  const node = await startNode(domain, secret);
+  const env = { SNATCH_RUST_API_DATABASE_PATH: path, SINGLE_USER_MODE: 'false' };
+  const writable = { ...env, SNATCH_RUST_API_DATABASE_WRITE: 'true' };
+  const { port: rust } = await startRustListener(t, root, { ...writable, ...variables });
+  const { port: readOnly } = await startRustListener(t, root, { ...env, ...variables });
+  const { port: withoutDb } = await startRustListener(t, root, variables);
+  const { port: withoutSecret } = await startRustListener(t, root, { ...writable, INBOUND_EMAIL_DOMAIN: domain });
+  const { port: invalidDomain } = await startRustListener(t, root, { ...writable, ...variables, INBOUND_EMAIL_DOMAIN: 'localhost' });
+  const recipient = local + '@xn--bcher-kva.example';
+  const sender = 'news+digest@example.test';
+  const message = {
+    recipient: recipient.toUpperCase(), sender: '  NEWS+Digest@EXAMPLE.TEST  ', subject: ' \0First edition ',
+    messageId: ' <fixture@example.test> ', html: '<script>discard</script><p>Hello <strong>reader</strong></p>', text: 'unused fallback',
+  };
+  const headers = { 'X-Webhook-Secret': secret, 'Content-Type': 'Application/JSON; charset=utf-8' };
+  const post = (port: number, body: string, overrides: RequestOptions['headers'] = {}) =>
+    getResponse(port, '/api/webhooks/email/cloudflare', { method: 'POST', headers: { ...headers, ...overrides }, body });
+  function check(response: HttpResponse, status: number, error?: string) {
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get('Cache-Control'), 'no-store');
+    assert.deepEqual(JSON.parse(response.body), error ? { error } : { accepted: true });
+  }
+  const json = JSON.stringify(message);
+  const wrong = { 'X-Webhook-Secret': 'invalid fixture', 'Content-Type': 'text/plain' };
+  const tooLarge = { ...wrong, 'Content-Length': '1250001' };
+  for (const port of [withoutSecret, invalidDomain, readOnly, withoutDb, await startNode('', secret), await startNode(domain, '')]) {
+    check(await post(port, json, wrong), 404, 'Webhook unavailable');
+    check(await post(port, '', tooLarge), 413, 'Request too large');
+  }
+  for (const port of [node, rust]) {
+    check(await post(port, json, { ...wrong, 'Sec-Fetch-Site': 'cross-site' }), 403, 'Cross-origin request');
+    check(await post(port, '', tooLarge), 413, 'Request too large');
+    check(await post(port, '{', wrong), 401, 'Unauthorized webhook');
+    check(await post(port, json, { 'X-Webhook-Secret': '' }), 401, 'Unauthorized webhook');
+    check(await post(port, json, { 'X-Webhook-Secret': [secret, secret] }), 401, 'Unauthorized webhook');
+    check(await post(port, '{', { 'Content-Type': 'text/plain' }), 415, 'Unsupported content type');
+    check(await post(port, '{'), 400, 'Invalid email');
+    for (const patch of [
+      { recipient: ' ' + recipient }, { recipient: local + '@example.test' }, { sender: 'Name <news@example.test>' },
+      { sender: 'news..digest@example.test' }, { sender: 'news@example.test@other.test' }, { subject: null },
+      { html: '<script>discard</script>', text: ' \0 ' },
+    ]) {
+      const response = await post(port, JSON.stringify({ ...message, ...patch }));
+      assert.equal(response.status, 400, (port === rust ? 'Rust ' : 'Node ') + JSON.stringify(patch));
+      check(response, 400, 'Invalid email');
+    }
+    const unknown = 'snatch-' + 'c'.repeat(36) + '@xn--bcher-kva.example';
+    check(await post(port, JSON.stringify({ ...message, recipient: unknown })), 404, 'Unknown recipient');
+  }
+  assert.deepEqual((await db.query('SELECT id FROM sources')).rows, []);
+
+  check(await post(node, json), 200);
+  check(await post(rust, JSON.stringify({ ...message, messageId: 'fixture@example.test', subject: 'Duplicate' })), 200);
+  const { rows: [source] } = await db.query('SELECT id, kind, address, title FROM sources WHERE tenant_id = $1', [reader.tenantId]);
+  assert.ok(source);
+  assert.deepEqual(source, { id: source.id, kind: 'email', address: sender, title: sender });
+  await db.query('UPDATE sources SET auto_inbox = 1, title = $1, title_is_custom = 1 WHERE tenant_id = $2 AND id = $3',
+    ['Custom title', reader.tenantId, source.id]);
+  const fallback = { ...message, subject: ' \0 ', messageId: 'invalid id', html: '<script>discard</script>', text: ' Line <one>\r\nLine & two\0 ' };
+  check(await post(rust, JSON.stringify(fallback)), 200);
+  check(await post(node, JSON.stringify({ ...fallback, messageId: undefined })), 200);
+  const longTitle = { ...fallback, subject: 'a' + '\u{1fab4}'.repeat(256) };
+  check(await post(rust, JSON.stringify(longTitle)), 200);
+  check(await post(node, JSON.stringify(longTitle)), 200);
+  const boundary = JSON.stringify({
+    ...fallback, recipient: otherLocal + '@xn--bcher-kva.example', messageId: message.messageId,
+    html: '<table><tr><td><a href="https://example.test/confirm">Confirm</a></td></tr></table>' +
+      '<img src="https://example.test/logo.png" onerror="bad()"><img src="//example.test/drop.png">' +
+      '<a href="javascript:bad()">Unsafe link</a>',
+  });
+  check(await post(rust, boundary.padEnd(1_250_000)), 200);
+  check(await post(node, boundary), 200);
+
+  const { rows: items } = await db.query(
+    'SELECT tenant_id, source_id, kind, url, title, location, status, html, markdown FROM items ORDER BY rowid',
+  );
+  assert.deepEqual(items.map(({ tenant_id, kind, url, title, location, status }) => ({ tenant_id, kind, url, title, location, status })), [
+    { tenant_id: reader.tenantId, kind: 'email', url: '', title: 'First edition', location: 'feed', status: 'ready' },
+    { tenant_id: reader.tenantId, kind: 'email', url: '', title: sender, location: 'inbox', status: 'ready' },
+    { tenant_id: reader.tenantId, kind: 'email', url: '', title: 'a' + '\u{1fab4}'.repeat(255) + '\ufffd', location: 'inbox', status: 'ready' },
+    { tenant_id: other.tenantId, kind: 'email', url: '', title: sender, location: 'feed', status: 'ready' },
+  ]);
+  assert.equal(items[0]?.html, '<p>Hello <strong>reader</strong></p>');
+  assert.equal(items[0]?.markdown, 'Hello **reader**');
+  assert.equal(items[1]?.html, '<p>Line &lt;one&gt;<br>Line &amp; two</p>');
+  assert.equal(items[1]?.markdown, 'Line \\<one>  \nLine \\& two');
+  assert.match(items[3]?.html, /<table>/);
+  assert.match(items[3]?.html, /href="https:\/\/example\.test\/confirm"[^>]+rel="noopener noreferrer"/);
+  assert.match(items[3]?.html, /src="https:\/\/example\.test\/logo\.png"[^>]+referrerpolicy="no-referrer"/);
+  assert.doesNotMatch(items[3]?.html, /onerror|drop\.png|javascript:/);
+  assert.match(items[3]?.markdown, /\[Confirm\]\(https:\/\/example\.test\/confirm\)/);
+  assert.notEqual(items[3]?.source_id, source.id);
+  assert.deepEqual((await db.query('SELECT title, auto_inbox, title_is_custom FROM sources WHERE tenant_id = $1', [reader.tenantId])).rows,
+    [{ title: 'Custom title', auto_inbox: true, title_is_custom: true }]);
+
+  await db.query("CREATE TRIGGER reject_email BEFORE INSERT ON items WHEN NEW.kind = 'email' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END");
+  const retry = JSON.stringify({ ...message, sender: 'retry@example.test' });
+  for (const port of [rust, node]) {
+    check(await post(port, retry), 500, 'Internal server error');
+    assert.deepEqual((await db.query('SELECT id FROM sources WHERE address = $1', ['retry@example.test'])).rows, []);
+    assert.deepEqual((await db.query('SELECT count(*) AS count FROM items')).rows, [{ count: items.length }]);
+  }
+  await db.query('DROP TRIGGER reject_email');
+  check(await post(rust, retry), 200);
+  check(await post(node, retry), 200);
+  assert.deepEqual((await db.query('SELECT count(*) AS count FROM items')).rows, [{ count: items.length + 1 }]);
+});
+
 test('Rust requires an explicit existing development SQLite file', { skip: !rustBinary, timeout: 10_000 }, async (t) => {
   const root = await readerRoot(t);
   const data = await mkdtemp(join(tmpdir(), 'snatch-http-invalid-db-'));

@@ -20,10 +20,12 @@ use snatch_api::auth::{
 use tokio::sync::Semaphore;
 use tower::ServiceExt;
 use tower_http::{compression::CompressionLayer, services::ServeFile};
-use url::{Host, Url};
+use url::Url;
+
+use crate::email::{Email, EmailConfig};
 
 use crate::items::{
-    self, ItemPatch, ItemQuery, MarkReadScope, decode_component, filter_text, parse_id, trim_text,
+    self, ItemPatch, ItemQuery, MarkReadScope, decode_component, filter_text, parse_id,
 };
 use crate::sources::{self, SourcePatch, SubscribeInput};
 
@@ -215,17 +217,17 @@ struct AppState {
     root: PathBuf,
     auth: Option<Auth>,
     api_port: u16,
-    email_domain: Option<String>,
+    email: EmailConfig,
 }
 
-pub fn app(root: PathBuf, auth: Option<Auth>, api_port: u16, email_domain: Option<&str>) -> Router {
+pub fn app(root: PathBuf, auth: Option<Auth>, api_port: u16, email: EmailConfig) -> Router {
     Router::new()
         .fallback(dispatch)
         .with_state(AppState {
             root,
             auth,
             api_port,
-            email_domain: email_domain.and_then(configured_email_domain),
+            email,
         })
         .layer(CompressionLayer::new().compress_when(compressible))
         .layer(middleware::from_fn(
@@ -247,7 +249,7 @@ async fn dispatch(State(state): State<AppState>, request: Request) -> Response {
         .split(['/', '\\'])
         .next();
     let mut response = match namespace {
-        Some("api") => api(state.auth, state.api_port, state.email_domain, request).await,
+        Some("api") => api(state.auth, state.api_port, state.email, request).await,
         Some("mcp") => mcp_unavailable(),
         _ if request.method() == Method::GET || head => reader(&state.root, request).await,
         _ => not_found(),
@@ -262,12 +264,7 @@ async fn dispatch(State(state): State<AppState>, request: Request) -> Response {
     response
 }
 
-async fn api(
-    auth: Option<Auth>,
-    api_port: u16,
-    email_domain: Option<String>,
-    request: Request,
-) -> Response {
+async fn api(auth: Option<Auth>, api_port: u16, email: EmailConfig, request: Request) -> Response {
     let response = if !matches!(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS
@@ -278,6 +275,10 @@ async fn api(
             Json(json!({ "error": "Cross-origin request" })),
         )
             .into_response()
+    } else if request.uri().path() == "/api/webhooks/email/cloudflare"
+        && request.method() == Method::POST
+    {
+        cloudflare_email(auth.filter(Auth::can_write), email, request).await
     } else if request.uri().path() == "/api/health"
         && matches!(*request.method(), Method::GET | Method::HEAD)
     {
@@ -294,7 +295,7 @@ async fn api(
     } else if let Some(auth) = auth.as_ref()
         && let Some(route) = AliasRoute::from_request(&request, auth.can_write())
     {
-        email_alias(auth.clone(), route, email_domain, request).await
+        email_alias(auth.clone(), route, email.domain, request).await
     } else if let Some(auth) = auth.as_ref()
         && let Some(route) = SourceRoute::from_request(&request, auth.can_write())
     {
@@ -324,21 +325,47 @@ async fn api(
     no_store(response)
 }
 
-fn configured_email_domain(raw: &str) -> Option<String> {
-    static DOMAIN: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$",
-        )
-        .unwrap()
-    });
-    let input = trim_text(raw).to_lowercase();
-    if input.contains([':', '/', '?', '#', '@', '\\', '%'])
-        || input.chars().any(|c| c.is_whitespace() || c == '\u{feff}')
+async fn cloudflare_email(auth: Option<Auth>, config: EmailConfig, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    if parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse::<usize>().ok())
+        .is_some_and(|length| length > API_BODY_LIMIT)
     {
-        return None;
+        return api_error(StatusCode::PAYLOAD_TOO_LARGE, "Request too large");
     }
-    let domain = Host::parse(&input).ok()?.to_string();
-    (domain.len() <= 253 && DOMAIN.is_match(&domain)).then_some(domain)
+    let body = match to_bytes(body, API_BODY_LIMIT).await {
+        Ok(body) => body,
+        Err(error) => return body_error(&error, "Invalid email"),
+    };
+    let (Some(auth), Some(domain), Some(secret)) = (auth, config.domain, config.cloudflare) else {
+        return api_error(StatusCode::NOT_FOUND, "Webhook unavailable");
+    };
+    if !secret.matches(&parts.headers) {
+        return api_error(StatusCode::UNAUTHORIZED, "Unauthorized webhook");
+    }
+    if !is_json(&parts.headers) {
+        return api_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Unsupported content type",
+        );
+    }
+    tokio::task::spawn_blocking(move || {
+        let Some(email) = parse_json(&body).and_then(|input| Email::parse(input, &domain)) else {
+            return api_error(StatusCode::BAD_REQUEST, "Invalid email");
+        };
+        match auth
+            .write_connection()
+            .and_then(|mut conn| Ok(email.store(&mut conn)?))
+        {
+            Ok(true) => Json(json!({ "accepted": true })).into_response(),
+            Ok(false) => api_error(StatusCode::NOT_FOUND, "Unknown recipient"),
+            Err(_) => internal_error(),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| internal_error())
 }
 
 async fn email_alias(

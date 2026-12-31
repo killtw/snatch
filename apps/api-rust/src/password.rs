@@ -67,15 +67,12 @@ pub(crate) fn verify(password: &str, stored: Option<&str>) -> io::Result<bool> {
     });
     let (salt, expected) = parsed.unwrap_or(([0; 16], [0; 64]));
     let actual = derive(password, &salt)?;
-    // Both pointers reference 64-byte buffers for the duration of the comparison.
-    let matches = unsafe {
-        CRYPTO_memcmp(
-            actual.as_ptr().cast(),
-            expected.as_ptr().cast(),
-            actual.len(),
-        ) == 0
-    };
-    Ok(matches && parsed.is_some())
+    Ok(constant_time_eq(&actual, &expected) && parsed.is_some())
+}
+
+pub fn constant_time_eq<const N: usize>(actual: &[u8; N], expected: &[u8; N]) -> bool {
+    // Both pointers reference N-byte buffers for the duration of the comparison.
+    unsafe { CRYPTO_memcmp(actual.as_ptr().cast(), expected.as_ptr().cast(), N) == 0 }
 }
 
 fn decode<const N: usize>(hex: &str) -> Option<[u8; N]> {
