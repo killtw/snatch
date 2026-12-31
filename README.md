@@ -102,6 +102,12 @@ Run `pnpm build:rust-migrations` in Devbox to build `packages/sqlite-migrations/
 
 Rust claims ebook jobs and records retries or results in SQLite. Node extracts PDF and EPUB content and stores cover files outside the job transactions. Node starts the Rust worker only when a job appears due or its outcome needs recording. To switch back to Node, unset `SNATCH_RUST_EBOOK_WORKER` and restart the same API version with the same database. Both backends can reclaim expired leases.
 
+### Try the Rust book cleanup worker
+
+Run `pnpm build:rust-migrations` in Devbox. With a file-backed database, set `SNATCH_RUST_BOOK_CLEANUP_WORKER` to the absolute path of `packages/sqlite-migrations/target/release/snatch-book-cleanup-worker` before starting the API. For Compose, mount an executable built for the container's platform and use its path inside the container.
+
+Rust claims due cleanup jobs and records completion or schedules a retry after one minute. Node removes the files outside SQLite transactions. To switch back to Node, unset `SNATCH_RUST_BOOK_CLEANUP_WORKER` and restart the same API version with the same database. Either backend can reclaim a job 90 seconds after a worker claims it without recording an outcome.
+
 ## AI
 
 Run 'pnpm build:rust-migrations' in Devbox to build 'packages/sqlite-migrations/target/release/snatch-ai-worker'. To opt in on a file-backed database, set 'SNATCH_RUST_AI_WORKER' to its absolute path before starting the API. For Compose, mount an executable built for the container's platform and set the variable to its path inside the container using a Compose override.

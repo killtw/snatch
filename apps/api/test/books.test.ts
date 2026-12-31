@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,6 +11,8 @@ import { crc32, deflateRawSync } from 'node:zlib';
 import { createApp } from '../src/app.js';
 import { createToken } from '../src/auth.js';
 import { bookStorage, type StorageAdapter } from '../src/book-storage.js';
+import { createNodeBookCleanupQueue } from '../src/book-cleanup-jobs.js';
+import { createRustBookCleanupQueue } from '../src/book-cleanup-rust.js';
 import { extractOne } from '../src/books.js';
 import { Database, migrate } from '../src/db.js';
 import { createNodeEbookQueue } from '../src/ebook-jobs.js';
@@ -18,6 +20,7 @@ import { createRustEbookQueue } from '../src/ebook-rust.js';
 import { cleanDeletedBook, deleteItem } from '../src/mcp-items.js';
 
 const runner = process.env.SNATCH_RUST_EBOOK_WORKER;
+const cleanupRunner = process.env.SNATCH_RUST_BOOK_CLEANUP_WORKER;
 
 const cover = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aCpoAAAAASUVORK5CYII=', 'base64');
 const zipFiles = new Map<string, string | Buffer>([
@@ -397,4 +400,96 @@ test('Rust ebook polling skips process startup when no job is due', { skip: !run
   await writeFile(sentinel, '#!/bin/sh\nexit 1\n', { mode: 0o700 });
   const queue = createRustEbookQueue(db, sentinel);
   assert.equal(await extractOne(db, undefined, queue), false);
+});
+
+test('Book cleanup leases across SQLite connections (' + (cleanupRunner ? 'Rust and Node' : 'Node') + ')', { timeout: 15_000 }, async t => {
+  const storage = await mkdtemp(join(tmpdir(), 'snatch-book-cleanup-'));
+  const path = join(storage, 'fixture.db');
+  const db = new Database(path);
+  const peer = new Database(path);
+  const previousStorage = process.env.STORAGE_DIR;
+  process.env.STORAGE_DIR = storage;
+  t.after(async () => {
+    if (previousStorage === undefined) delete process.env.STORAGE_DIR;
+    else process.env.STORAGE_DIR = previousStorage;
+    await Promise.all([db.end(), peer.end()]);
+    await rm(storage, { recursive: true, force: true });
+  });
+  await migrate(db);
+  const node = createNodeBookCleanupQueue(db);
+  const worker = cleanupRunner ? createRustBookCleanupQueue(peer, cleanupRunner) : createNodeBookCleanupQueue(peer);
+  const tenantId = randomUUID();
+  const tenant = join(storage, 'books', tenantId);
+  const past = '2000-01-01T00:00:00.000000Z';
+  await db.query('INSERT INTO tenants (tenant_id) VALUES ($1)', [tenantId]);
+
+  async function schedule() {
+    const id = randomUUID();
+    await db.query("INSERT INTO items (tenant_id, id, kind, url, title) VALUES ($1, $2, 'epub', '', 'Fixture')", [tenantId, id]);
+    assert.equal(await deleteItem(db, tenantId, id), true);
+    return id;
+  }
+
+  await t.test('parallel claimers cannot both own a job', async () => {
+    const id = await schedule();
+    const claims = await Promise.all([worker.claim(), worker.claim(), node.claim()]);
+    assert.equal(claims.filter(Boolean).length, 1);
+    const job = claims.find(claim => claim !== null)!;
+    assert.equal(job.id, id);
+    assert.equal(await node.finish(job, true), true);
+    assert.equal(await cleanDeletedBook(peer, worker), false);
+  });
+
+  await t.test('a filesystem failure protects the target and the other backend retries when due', async () => {
+    const id = await schedule();
+    const outside = join(storage, 'outside');
+    await mkdir(join(outside, id), { recursive: true });
+    await writeFile(join(outside, id, 'original'), 'outside');
+    await mkdir(join(storage, 'books'));
+    await symlink(outside, tenant, 'dir');
+    assert.equal(await cleanDeletedBook(peer, worker), true);
+    assert.equal(await readFile(join(outside, id, 'original'), 'utf8'), 'outside');
+    assert.equal(await cleanDeletedBook(db, node), false);
+    const { rows: [retry] } = await db.query<{ available_at: Date; lease_token: string | null }>(
+      'SELECT available_at, lease_token FROM book_cleanup_jobs WHERE tenant_id = $1 AND item_id = $2', [tenantId, id]);
+    assert.ok(retry && retry.available_at.getTime() > Date.now());
+    assert.equal(retry.lease_token, null);
+    await rm(tenant);
+    const directory = join(tenant, id);
+    await mkdir(directory, { recursive: true });
+    await writeFile(join(directory, 'original'), 'book');
+    await db.query('UPDATE book_cleanup_jobs SET available_at = $3 WHERE tenant_id = $1 AND item_id = $2', [tenantId, id, past]);
+    assert.equal(await cleanDeletedBook(db, node), true);
+    await assert.rejects(readdir(directory), { code: 'ENOENT' });
+    assert.equal(await cleanDeletedBook(peer, worker), false);
+  });
+
+  await t.test('a lost worker after removing files leaves a lease the other backend can reclaim', async () => {
+    const id = await schedule();
+    const directory = join(tenant, id);
+    await mkdir(directory);
+    await writeFile(join(directory, 'original'), 'book');
+    const abandoned = await node.claim();
+    assert.ok(abandoned);
+    await assert.rejects(cleanDeletedBook(db, {
+      claim: async () => abandoned,
+      async finish() { throw new Error('Interrupted before acknowledgement'); },
+    }), /Interrupted before acknowledgement/);
+    await assert.rejects(readdir(directory), { code: 'ENOENT' });
+    assert.equal(await cleanDeletedBook(peer, worker), false);
+    await db.query('UPDATE book_cleanup_jobs SET lease_until = $3 WHERE tenant_id = $1 AND item_id = $2', [tenantId, id, past]);
+    const replacement = await worker.claim();
+    assert.ok(replacement);
+    assert.equal(replacement.id, id);
+    assert.equal(await node.finish(abandoned, true), false);
+    assert.equal(await node.finish(abandoned, false), false);
+    assert.equal(await cleanDeletedBook(peer, { ...worker, claim: async () => replacement }), true);
+    assert.equal((await db.query('SELECT 1 FROM book_cleanup_jobs')).rowCount, 0);
+  });
+
+  await t.test('Rust cleanup polling skips process startup when no job is due', { skip: !cleanupRunner }, async () => {
+    const sentinel = join(storage, 'must-not-run');
+    await writeFile(sentinel, '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+    assert.equal(await cleanDeletedBook(db, createRustBookCleanupQueue(db, sentinel)), false);
+  });
 });

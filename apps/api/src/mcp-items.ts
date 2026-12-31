@@ -1,4 +1,5 @@
 import { removeBookFiles } from './book-storage.js';
+import { createNodeBookCleanupQueue, type BookCleanupQueue } from './book-cleanup-jobs.js';
 import { transaction } from './db.js';
 import type { Database } from './db.js';
 import type { Item } from './items.js';
@@ -55,25 +56,10 @@ export async function deleteItem(db: Database, tenantId: string, id: string) {
   });
 }
 
-export async function cleanDeletedBook(db: Database) {
-  const pending = await db.query('SELECT 1 FROM book_cleanup_jobs WHERE available_at <= now() LIMIT 1');
-  if (!pending.rowCount) return false;
-  return transaction(db, async (client) => {
-    const { rows: [job] } = await client.query<{ tenantId: string; id: string }>(
-      'SELECT tenant_id AS "tenantId", item_id AS id FROM book_cleanup_jobs WHERE available_at <= now() ' +
-      'ORDER BY available_at LIMIT 1',
-    );
-    if (!job) return false;
-    try {
-      await removeBookFiles(job);
-    } catch {
-      await client.query(
-        "UPDATE book_cleanup_jobs SET available_at = strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', '+1 minute') " +
-        'WHERE tenant_id = $1 AND item_id = $2', [job.tenantId, job.id],
-      );
-      return true;
-    }
-    await client.query('DELETE FROM book_cleanup_jobs WHERE tenant_id = $1 AND item_id = $2', [job.tenantId, job.id]);
-    return true;
-  });
+export async function cleanDeletedBook(db: Database, queue: BookCleanupQueue = createNodeBookCleanupQueue(db)) {
+  const job = await queue.claim();
+  if (!job) return false;
+  const removed = await removeBookFiles(job).then(() => true, () => false);
+  await queue.finish(job, removed);
+  return true;
 }

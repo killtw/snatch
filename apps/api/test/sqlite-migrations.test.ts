@@ -36,7 +36,7 @@ test('both runners share the real baseline and Node can reopen a Rust database',
   try {
     await migrate(node);
     assert.deepEqual((await node.query('SELECT name FROM schema_migrations ORDER BY name')).rows, [
-      { name: '001_baseline.sql' }, { name: '002_ebook_cover_key.sql' },
+      { name: '001_baseline.sql' }, { name: '002_ebook_cover_key.sql' }, { name: '003_book_cleanup_lease.sql' },
     ]);
     assert.deepEqual((await node.query('SELECT title FROM sources')).rows, [{ title: 'Fixture' }]);
     assert.deepEqual((await node.query('PRAGMA foreign_key_check')).rows, []);
@@ -57,8 +57,8 @@ test('Rust upgrades a Node database once when independent connections race', { s
   }
 
   const files = [
-    await script('002_upgrade.sql', 'ALTER TABLE tenants ADD COLUMN nickname TEXT;'),
-    await script('003_backfill.sql', "UPDATE tenants SET nickname = 'kept' WHERE tenant_id = 'reader';"),
+    await script('004_upgrade.sql', 'ALTER TABLE tenants ADD COLUMN nickname TEXT;'),
+    await script('005_backfill.sql', "UPDATE tenants SET nickname = 'kept' WHERE tenant_id = 'reader';"),
   ];
   const first = new Database(path);
   const second = new Database(path);
@@ -75,7 +75,7 @@ test('Rust upgrades a Node database once when independent connections race', { s
     await migrate(node);
     assert.deepEqual((await node.query('SELECT * FROM tenants')).rows, [{ tenant_id: 'reader', nickname: 'edited' }]);
     assert.deepEqual((await node.query('SELECT name FROM schema_migrations ORDER BY name')).rows, [
-      { name: '001_baseline.sql' }, { name: '002_ebook_cover_key.sql' }, { name: '002_upgrade.sql' }, { name: '003_backfill.sql' },
+      { name: '001_baseline.sql' }, { name: '002_ebook_cover_key.sql' }, { name: '003_book_cleanup_lease.sql' }, { name: '004_upgrade.sql' }, { name: '005_backfill.sql' },
     ]);
   } finally {
     await node.end();
@@ -95,7 +95,7 @@ test('failed Rust migrations roll back schema, data, and ledger and leave Node u
   await assert.rejects(db.migrateWithRust(runner!, [patch, commit]), /004_commit[.]sql:.*not authorized/);
   assert.deepEqual((await db.query("SELECT name FROM sqlite_schema WHERE name = 'scratch'")).rows, []);
   assert.deepEqual((await db.query('SELECT name FROM schema_migrations ORDER BY name')).rows, [
-      { name: '001_baseline.sql' }, { name: '002_ebook_cover_key.sql' },
+      { name: '001_baseline.sql' }, { name: '002_ebook_cover_key.sql' }, { name: '003_book_cleanup_lease.sql' },
     ]);
   assert.deepEqual((await db.query('SELECT * FROM tenants')).rows, [{ tenant_id: 'reader' }]);
   await assert.rejects(migrate(db, join(tmpdir(), 'nonexistent-snatch-migration-runner')), /ENOENT/);

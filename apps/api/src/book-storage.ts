@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { mkdir, rename, rm, stat } from 'node:fs/promises';
+import { lstat, mkdir, rename, rm, stat } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -23,7 +23,20 @@ const objectPath = (address: BookAddress) =>
   resolve(bookDirectory(address), address.variant === 'cover' && address.key ? 'cover.' + address.key : address.variant);
 
 export async function removeBookFiles(book: BookIdentity) {
-  await rm(bookDirectory(book), { recursive: true, force: true });
+  for (const part of [book.tenantId, book.id]) {
+    if (!part || part === '.' || part === '..' || /[/\\:\0]/.test(part)) throw new Error('Invalid book path');
+  }
+  const root = resolve(process.env.STORAGE_DIR || '/data', 'books');
+  const tenant = resolve(root, book.tenantId);
+  try {
+    for (const parent of [root, tenant]) {
+      if (!(await lstat(parent)).isDirectory()) throw new Error('Invalid book storage directory');
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  await rm(resolve(tenant, book.id), { recursive: true, force: true });
 }
 
 export const bookStorage: StorageAdapter = {
