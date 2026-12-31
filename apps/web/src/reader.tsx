@@ -30,7 +30,6 @@ function cleanArticle(html: string, kind: Item['kind']) {
   return template.innerHTML;
 }
 
-const articleDateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'long' });
 
 export function Reader({ item, busy, back, patch, tags, refetch, fetchFullContent, paste, movedFocus, ai, prefs, changePreferences, sourceName, createdAt, navigation }: {
   item: Item; busy: boolean; back: () => void; patch: (value: Triage) => void;
@@ -124,7 +123,7 @@ export function Reader({ item, busy, back, patch, tags, refetch, fetchFullConten
           {item.status === 'ready' && webArticle && <button className="quiet-button" onClick={refetch} disabled={busy}>Re-fetch with browser</button>}
         </div>
         <h1 ref={heading} tabIndex={-1}>{item.title || itemLabel(item)}</h1>
-        {date && Number.isFinite(date.getTime()) && <time className="article-date" dateTime={createdAt}>{articleDateFormat.format(date)}</time>}
+        {date && Number.isFinite(date.getTime()) && <time className="article-date" dateTime={createdAt}>{date.toLocaleDateString(undefined, { dateStyle: 'long' })}</time>}
         {item.tags.length > 0 && <ul className="chips" aria-label="Article tags">{item.tags.map((tag) => <li key={tag}>{tag}</li>)}</ul>}
       </div>
       {ai && <Summary ai={ai} />}
