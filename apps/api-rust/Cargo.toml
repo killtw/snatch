@@ -14,9 +14,11 @@ ring = "0.17"
 rusqlite = "0.44"
 serde_json = "1"
 snatch-sqlite-migrations = { path = "../../packages/sqlite-migrations" }
+time = { version = "0.3", features = ["parsing"] }
 tokio = { version = "1", features = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["compression-deflate", "compression-gzip", "fs"] }
+unicode-segmentation = "1"
 url = "2"
 
 [build-dependencies]

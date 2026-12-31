@@ -311,6 +311,141 @@ test('Rust and Node agree on identity from the same SQLite file', { skip: !rustB
   await auto('revoked bearer cannot use auto-login', null, withAuthorization('Bearer ' + write.token));
 });
 
+test('Rust and Node agree on tenant-scoped Reader queries in both database modes', { skip: !rustBinary, timeout: 15_000 }, async (t) => {
+  const root = await readerRoot(t);
+  const data = await mkdtemp(join(tmpdir(), 'snatch-http-items-'));
+  const path = join(data, 'test.db');
+  const db = new Database(path);
+  t.after(async () => {
+    await db.end();
+    await rm(data, { recursive: true, force: true });
+  });
+  await migrate(db);
+  const reader = await signup(db, { email: 'reader@example.test', password: 'synthetic test password' });
+  const other = await signup(db, { email: 'other@example.test', password: 'synthetic test password' });
+  assert.ok(reader && other);
+  const member = { Cookie: 'snatch_session=' + await createSession(db, reader) };
+  const read = { Authorization: 'Bearer ' + (await createToken(db, reader.tenantId, 'reader', 'read_only')).token };
+  const write = { Authorization: 'Bearer ' + (await createToken(db, other.tenantId, 'other', 'read_write')).token };
+  const id = (n: number) => 'abcdef00-0000-4000-8000-' + String(n).padStart(12, '0');
+  const [web, rss, archived, finished, epub, pdf, foreign, source] = [id(1), id(2), id(3), id(4), id(5), id(6), id(7), id(8)] as const;
+  for (const tenant of [reader, other]) {
+    await db.query("INSERT INTO sources (tenant_id, id, kind, address, title) VALUES ($1, $2, 'rss', 'https://example.test/feed', 'Fixture feed')",
+      [tenant.tenantId, source]);
+  }
+  const createdAt = '2025-01-01T12:00:00.123999Z';
+  const publishedAt = '2025-02-01T12:00:00.987654Z';
+  const preview = 'x'.repeat(159);
+  const markdown = preview + 'e\u0301 tail';
+  const seed = (tenantId: string, itemId: string, kind: string, title: string, location: string, isRead: boolean,
+    tags: string[], options: { sourceId?: string; published?: string; text?: string } = {}) => db.query(
+      'INSERT INTO items (tenant_id, id, kind, url, title, location, is_read, tags, source_id, created_at, published_at, markdown, html, progress, status) ' +
+      "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, '<p>Fixture</p>', 0.25, 'ready')",
+      [tenantId, itemId, kind, 'https://example.test/item/' + itemId, title, location, isRead, tags, options.sourceId ?? null,
+        createdAt, options.published ?? null, options.text ?? 'Original']);
+  await seed(reader.tenantId, web, 'web', 'Alpha', 'inbox', false, ['news', 'A+B'], { text: markdown });
+  await seed(reader.tenantId, rss, 'rss', 'Beta 100%', 'feed', false, ['news'], { sourceId: source, published: publishedAt });
+  await seed(reader.tenantId, archived, 'rss', 'Archived', 'archive', false, [], { sourceId: source });
+  await seed(reader.tenantId, finished, 'rss', 'Read', 'feed', true, [], { sourceId: source });
+  await seed(reader.tenantId, epub, 'epub', 'Book', 'later', false, ['books']);
+  await seed(reader.tenantId, pdf, 'pdf', 'book', 'later', false, ['books']);
+  await seed(other.tenantId, web, 'epub', 'Foreign book sharing an ID', 'later', false, ['private']);
+  await seed(other.tenantId, foreign, 'rss', 'Foreign feed', 'feed', false, ['private'], { sourceId: source });
+  for (const [tenantId, itemId, author] of [[reader.tenantId, epub, 'Ada Writer'], [other.tenantId, web, 'Hidden Writer']]) {
+    await db.query("INSERT INTO ebooks (tenant_id, item_id, filename, byte_length, author) VALUES ($1, $2, 'test.epub', 1, $3)",
+      [tenantId, itemId, author]);
+  }
+  await db.query("UPDATE items SET full_html = '<p>Full</p>', full_markdown = 'Full', full_content_status = 'ready' WHERE tenant_id = $1 AND id = $2",
+    [reader.tenantId, rss]);
+
+  const env = { SNATCH_RUST_API_DATABASE_PATH: path, SINGLE_USER_MODE: 'false' };
+  const node = await startNodeListener(t, root, db, { singleUser: false, autoLogin: false, allowSignup: false });
+  const ro = await startRustListener(t, root, env);
+  const rw = await startRustListener(t, root, { ...env, SNATCH_RUST_API_DATABASE_WRITE: 'true' });
+  async function compare(endpoint: string, status: number, headers: RequestOptions['headers'] = member, method = 'GET') {
+    const responses = await Promise.all([node, ro.port, rw.port].map(port => getResponse(port, '/api' + endpoint, { headers, method })));
+    const bodies = responses.map((response, i) => {
+      const label = ['Node', 'Rust read-only DB', 'Rust writable DB'][i] + ' ' + method + ' ' + endpoint;
+      assert.equal(response.status, status, label);
+      assert.equal(response.headers.get('Cache-Control'), 'no-store', label);
+      assert.equal(response.headers.get('Content-Type')?.split(';')[0], 'application/json', label);
+      if (method === 'HEAD') {
+        assert.equal(response.body, '', label);
+        return null;
+      }
+      return JSON.parse(response.body);
+    });
+    assert.deepEqual(bodies[1], bodies[0], 'Rust read-only DB ' + endpoint);
+    assert.deepEqual(bodies[2], bodies[0], 'Rust writable DB ' + endpoint);
+    return bodies[0];
+  }
+  const ids = (items: { id: string }[]) => items.map(item => item.id);
+  assert.deepEqual(ids(await compare('/items', 200)), [rss, pdf, epub, finished, archived, web]);
+  assert.deepEqual(ids(await compare('/items?sort=oldest&limit=02&offset=1', 200)), [archived, finished]);
+  assert.deepEqual(ids(await compare('/items?sort=title', 200)), [web, archived, rss, epub, pdf, finished]);
+  assert.deepEqual(ids(await compare('/items?location=inbox', 200, read)), [rss, web]);
+  assert.deepEqual(ids(await compare('/items?location=feed', 200)), [rss, finished]);
+  assert.deepEqual(ids(await compare('/items?sourceId=' + source.toUpperCase(), 200)), [rss, finished]);
+  assert.deepEqual(ids(await compare('/items?location=archive&sourceId=' + source, 200)), [archived]);
+  assert.deepEqual(ids(await compare('/items?location=&tag=%20A%2BB+&q=ALPHA', 200)), [web]);
+  assert.deepEqual(ids(await compare('/items?tag=news&tag=private&q=%25', 200)), [rss]);
+  assert.deepEqual(ids(await compare('/items?q=%2Fitem%2F' + pdf.toUpperCase(), 200)), [pdf]);
+  assert.deepEqual(ids(await compare('/items?q=+aDa+WRITER+', 200, read)), [epub]);
+  assert.deepEqual(await compare('/items?q=Hidden+Writer', 200), []);
+  assert.deepEqual(ids(await compare('/items?sourceId=' + source, 200, write)), [foreign]);
+  assert.deepEqual(await compare('/tags', 200, read), ['A+B', 'books', 'news']);
+  assert.deepEqual(await compare('/tags', 200, write), ['private']);
+
+  const [summary] = await compare('/items?fields=summary&tag=A%2BB', 200);
+  const article = await compare('/items/' + web.toUpperCase(), 200, read);
+  assert.deepEqual(article, {
+    id: web, kind: 'web', sourceId: null, url: 'https://example.test/item/' + web, title: 'Alpha', publishedAt: null,
+    location: 'inbox', isRead: false, tags: ['news', 'A+B'], progress: 0.25, status: 'ready', html: '<p>Fixture</p>', markdown,
+  });
+  const { html: _html, markdown: _markdown, ...metadata } = article;
+  assert.deepEqual(summary, { ...metadata, createdAt: '2025-01-01T12:00:00.123Z', preview });
+  const entry = await compare('/items/' + rss, 200);
+  assert.equal(entry.publishedAt, '2025-02-01T12:00:00.987Z');
+  assert.equal(entry.sourceId, source);
+  assert.equal(entry.markdown, 'Original');
+  assert.equal(entry.fullHtml, '<p>Full</p>');
+  assert.equal(entry.fullMarkdown, 'Full');
+  assert.equal(entry.fullContentStatus, 'ready');
+  assert.equal((await compare('/items/' + archived, 200)).fullContentStatus, null);
+  const [listing] = await compare('/items?limit=1&fields=other', 200);
+  assert.equal(listing.markdown, 'Original');
+  assert.equal(listing.fullMarkdown, undefined);
+  assert.equal(listing.createdAt, undefined);
+  assert.equal((await compare('/items/' + epub, 200)).kind, 'epub');
+  assert.equal((await compare('/items/' + pdf, 200)).kind, 'pdf');
+  assert.equal((await compare('/items/' + web, 200, write)).title, 'Foreign book sharing an ID');
+  await compare('/items', 200, read, 'HEAD');
+  await compare('/items/' + rss, 200, member, 'HEAD');
+  await compare('/tags', 200, write, 'HEAD');
+
+  assert.deepEqual(await compare('/items?q=' + encodeURIComponent('\u{1F600}'.repeat(201)), 200), []);
+  for (const query of ['limit=0', 'limit=101', 'limit=1e1', 'offset=-1', 'offset=1000001', 'location=all', 'tag=+', 'q=%00',
+    'sort=', 'sourceId=', 'q=' + 'x'.repeat(401), 'tag=' + 'x'.repeat(101)]) {
+    assert.deepEqual(await compare('/items?' + query, 400), { error: 'Invalid item filters' });
+  }
+  for (const missing of ['invalid', foreign, id(1000)]) {
+    assert.deepEqual(await compare('/items/' + missing, 404), { error: 'Item not found' });
+  }
+  for (const endpoint of ['/items?limit=0', '/items/invalid', '/tags']) {
+    assert.deepEqual(await compare(endpoint, 401, {}), { error: 'Authentication required' });
+  }
+  assert.deepEqual(await compare('/items', 401, { ...member, Authorization: 'Bearer invalid' }),
+    { error: 'Authentication required' });
+
+  await db.query("WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM numbers WHERE n < 101) " +
+    "INSERT INTO items (tenant_id, id, title, url, location, created_at) " +
+    "SELECT $1, printf('abcdef01-0000-4000-8000-%012d', n), 'Filler', 'https://example.test', 'later', $2 FROM numbers",
+    [reader.tenantId, createdAt]);
+  assert.equal((await compare('/items', 200)).length, 100);
+  assert.equal((await compare('/items?offset=1', 200)).length, 25);
+  assert.deepEqual(await compare('/items?offset=1000000', 200), []);
+});
+
 test('Rust auth writes share accounts and sessions with Node', { skip: !rustBinary, timeout: 20_000 }, async (t) => {
   const root = await readerRoot(t);
   const data = await mkdtemp(join(tmpdir(), 'snatch-http-auth-'));

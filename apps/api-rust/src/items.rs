@@ -1,0 +1,263 @@
+use std::{borrow::Cow, collections::HashMap, sync::LazyLock};
+
+use percent_encoding::percent_decode_str;
+use regex::Regex;
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde_json::{Value, json};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use unicode_segmentation::UnicodeSegmentation;
+
+const METADATA: &str =
+    "id, kind, source_id, url, title, published_at, location, is_read, tags, progress, status";
+const CONTENT: &str = "html, markdown";
+const PREVIEW_LIMIT: usize = 160;
+
+static UUID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\A(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)\z").unwrap()
+});
+
+pub fn item_id(value: &str) -> Option<String> {
+    UUID.is_match(value).then(|| value.to_ascii_lowercase())
+}
+
+pub fn decode_component(value: &str) -> Cow<'_, str> {
+    static RUN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:%[0-9A-Fa-f]{2})+").unwrap());
+    // Hono preserves invalid UTF-8 escapes while decoding the remaining runs.
+    RUN.replace_all(value, |run: &regex::Captures<'_>| {
+        let encoded = &run[0];
+        percent_decode_str(encoded)
+            .decode_utf8()
+            .map_or_else(|_| encoded.to_owned(), Cow::into_owned)
+    })
+}
+
+#[derive(Default)]
+enum Sort {
+    #[default]
+    Newest,
+    Oldest,
+    Title,
+}
+
+impl Sort {
+    fn sql(&self) -> &'static str {
+        match self {
+            Self::Newest => "COALESCE(published_at, created_at) DESC, id DESC",
+            Self::Oldest => "COALESCE(published_at, created_at) ASC, id ASC",
+            Self::Title => "lower(title) ASC, id ASC",
+        }
+    }
+}
+
+pub struct ItemQuery {
+    location: Option<String>,
+    tag: Option<String>,
+    search: Option<String>,
+    source_id: Option<String>,
+    sort: Sort,
+    limit: u32,
+    offset: u32,
+    summary: bool,
+}
+
+impl ItemQuery {
+    pub fn parse(query: &str) -> Option<Self> {
+        fn decode(value: &str) -> String {
+            decode_component(&value.replace('+', " ")).into_owned()
+        }
+
+        let mut parts = HashMap::new();
+        for part in query.split('&') {
+            let (key, value) = part.split_once('=').unwrap_or((part, ""));
+            parts.entry(decode(key)).or_insert_with(|| decode(value));
+        }
+        let get = |key| parts.get(key).map(String::as_str);
+        let location = match get("location") {
+            None | Some("") => None,
+            Some(value @ ("inbox" | "later" | "archive" | "feed")) => Some(value.to_owned()),
+            _ => return None,
+        };
+        let tag = match get("tag") {
+            None | Some("") => None,
+            Some(value) => Some(filter_text(value, 1, 100)?.to_owned()),
+        };
+        let search = filter_text(get("q").unwrap_or_default(), 0, 400)?;
+        let source_id = match get("sourceId") {
+            Some(value) => Some(item_id(value)?),
+            None => None,
+        };
+        let sort = match get("sort") {
+            None | Some("newest") => Sort::Newest,
+            Some("oldest") => Sort::Oldest,
+            Some("title") => Sort::Title,
+            _ => return None,
+        };
+        let limit = match get("limit") {
+            Some(value) => page_number(value, 1, 100)?,
+            None if get("offset").is_some() => 25,
+            None => 100,
+        };
+        let offset = match get("offset") {
+            Some(value) => page_number(value, 0, 1_000_000)?,
+            None => 0,
+        };
+        Some(Self {
+            location,
+            tag,
+            search: (!search.is_empty()).then(|| search.to_owned()),
+            source_id,
+            sort,
+            limit,
+            offset,
+            summary: get("fields") == Some("summary"),
+        })
+    }
+}
+
+fn page_number(value: &str, min: u32, max: u32) -> Option<u32> {
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let number = value.parse().ok()?;
+    (min..=max).contains(&number).then_some(number)
+}
+
+fn filter_text(value: &str, min: usize, max: usize) -> Option<&str> {
+    let value =
+        value.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}');
+    (!value.contains('\0') && (min..=max).contains(&value.chars().count())).then_some(value)
+}
+
+pub fn list(conn: &Connection, tenant_id: &str, query: ItemQuery) -> rusqlite::Result<Vec<Value>> {
+    let projection = if query.summary {
+        format!(
+            "created_at, substr(markdown, 1, {}) AS preview",
+            PREVIEW_LIMIT + 1
+        )
+    } else {
+        CONTENT.to_owned()
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {METADATA}, {projection} FROM items
+         WHERE tenant_id = ?1 AND (?2 IS NULL OR CASE WHEN ?2 = 'inbox'
+           THEN location IN ('inbox', 'feed') AND NOT is_read ELSE location = ?2 END)
+           AND (?3 IS NULL OR EXISTS (SELECT 1 FROM json_each(items.tags) WHERE value = ?3))
+           AND (?4 IS NULL OR instr(lower(title), lower(?4)) > 0 OR instr(lower(url), lower(?4)) > 0 OR EXISTS (
+             SELECT 1 FROM ebooks WHERE ebooks.tenant_id = items.tenant_id AND ebooks.item_id = items.id
+             AND instr(lower(ebooks.author), lower(?4)) > 0))
+           AND (?5 IS NULL OR (source_id = ?5 AND (location <> 'archive' OR ?2 IS 'archive')))
+         ORDER BY {} LIMIT ?6 OFFSET ?7",
+        query.sort.sql()
+    ))?;
+    stmt.query_map(
+        params![
+            tenant_id,
+            query.location,
+            query.tag,
+            query.search,
+            query.source_id,
+            query.limit,
+            query.offset
+        ],
+        |row| {
+            let mut item = metadata(row)?;
+            if query.summary {
+                item["createdAt"] = json!(timestamp(row.get("created_at")?));
+                let preview: String = row.get("preview")?;
+                item["preview"] = json!(trim_preview(&preview));
+            } else {
+                add_content(&mut item, row)?;
+            }
+            Ok(item)
+        },
+    )?
+    .collect()
+}
+
+pub fn get(conn: &Connection, tenant_id: &str, id: &str) -> rusqlite::Result<Option<Value>> {
+    conn.query_row(
+        &format!(
+            "SELECT {METADATA}, {CONTENT}, full_html, full_markdown, full_content_status
+                  FROM items WHERE tenant_id = ?1 AND id = ?2"
+        ),
+        params![tenant_id, id],
+        |row| {
+            let mut item = metadata(row)?;
+            add_content(&mut item, row)?;
+            if item["kind"] == "rss" {
+                item["fullHtml"] = json!(row.get::<_, String>("full_html")?);
+                item["fullMarkdown"] = json!(row.get::<_, String>("full_markdown")?);
+                item["fullContentStatus"] =
+                    json!(row.get::<_, Option<String>>("full_content_status")?);
+            }
+            Ok(item)
+        },
+    )
+    .optional()
+}
+
+pub fn tags(conn: &Connection, tenant_id: &str) -> rusqlite::Result<Vec<Value>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT tag.value FROM items CROSS JOIN json_each(items.tags) AS tag
+         WHERE tenant_id = ?1 ORDER BY tag.value",
+    )?;
+    stmt.query_map([tenant_id], |row| {
+        use rusqlite::types::ValueRef;
+        Ok(match row.get_ref(0)? {
+            ValueRef::Null => Value::Null,
+            ValueRef::Integer(value) => json!(value),
+            ValueRef::Real(value) => json!(value),
+            ValueRef::Text(_) => json!(row.get::<_, String>(0)?),
+            ValueRef::Blob(_) => return Err(rusqlite::Error::InvalidQuery),
+        })
+    })?
+    .collect()
+}
+
+fn metadata(row: &Row<'_>) -> rusqlite::Result<Value> {
+    let tags: String = row.get("tags")?;
+    let tags: Value = serde_json::from_str(&tags).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    Ok(json!({
+        "id": row.get::<_, String>("id")?,
+        "kind": row.get::<_, String>("kind")?,
+        "sourceId": row.get::<_, Option<String>>("source_id")?,
+        "url": row.get::<_, String>("url")?,
+        "title": row.get::<_, String>("title")?,
+        "publishedAt": timestamp(row.get("published_at")?),
+        "location": row.get::<_, String>("location")?,
+        "isRead": row.get::<_, bool>("is_read")?,
+        "tags": tags,
+        "progress": row.get::<_, f64>("progress")?,
+        "status": row.get::<_, String>("status")?,
+    }))
+}
+
+fn add_content(item: &mut Value, row: &Row<'_>) -> rusqlite::Result<()> {
+    item["html"] = json!(row.get::<_, String>("html")?);
+    item["markdown"] = json!(row.get::<_, String>("markdown")?);
+    Ok(())
+}
+
+fn timestamp(value: Option<String>) -> Option<String> {
+    let date = OffsetDateTime::parse(&value?, &Rfc3339).ok()?.to_utc();
+    let (year, month, day) = date.to_calendar_date();
+    let (hour, minute, second, millis) = date.as_hms_milli();
+    Some(format!(
+        "{year:04}-{:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z",
+        u8::from(month)
+    ))
+}
+
+fn trim_preview(preview: &str) -> &str {
+    let Some((extra, _)) = preview.char_indices().nth(PREVIEW_LIMIT) else {
+        return preview;
+    };
+    let end = preview
+        .grapheme_indices(true)
+        .take_while(|(start, _)| *start <= extra)
+        .last()
+        .map_or(0, |(start, _)| start);
+    &preview[..end]
+}

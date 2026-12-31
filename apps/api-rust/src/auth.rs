@@ -90,6 +90,15 @@ pub enum Actor {
     Token { tenant_id: String, scope: Scope },
 }
 
+impl Actor {
+    pub fn tenant_id(&self) -> &str {
+        match self {
+            Self::Member(member) => &member.tenant_id,
+            Self::Token { tenant_id, .. } => tenant_id,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Auth {
     path: PathBuf,
@@ -146,7 +155,7 @@ impl Auth {
             let token = value.to_str().ok().and_then(bearer_token);
             return match (token, authorization.next()) {
                 (Some(token), None) => self
-                    .connection()?
+                    .read_connection()?
                     .query_row(
                         TOKEN_ACTOR,
                         params![token_hash(token), self.config.single_user],
@@ -167,7 +176,7 @@ impl Auth {
         if session.is_none() && !fallback {
             return Ok(None);
         }
-        let conn = self.connection()?;
+        let conn = self.read_connection()?;
         if let Some(session) = session
             && let Some(member) = conn
                 .query_row(
@@ -269,7 +278,7 @@ impl Auth {
         Ok(open_database(&self.path)?)
     }
 
-    fn connection(&self) -> rusqlite::Result<Connection> {
+    pub fn read_connection(&self) -> rusqlite::Result<Connection> {
         open_read_only_database(&self.path)
     }
 }

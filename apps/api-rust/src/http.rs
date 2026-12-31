@@ -20,6 +20,8 @@ use tower::ServiceExt;
 use tower_http::{compression::CompressionLayer, services::ServeFile};
 use url::Url;
 
+use crate::items::{self, ItemQuery, decode_component};
+
 static VITE_ASSET: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/assets/[^/]+-[A-Za-z0-9_-]{8}\.[^/.]+$").unwrap());
 static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
@@ -34,6 +36,30 @@ enum AuthWrite {
     Signup,
     Login,
     Logout,
+}
+
+enum ItemRead {
+    List,
+    Detail(String),
+    Tags,
+}
+
+impl ItemRead {
+    fn from_path(path: &str) -> Option<Self> {
+        let (namespace, rest) = path.strip_prefix('/')?.split_once('/')?;
+        if decode_component(namespace) != "api" {
+            return None;
+        }
+        let (resource, id) = rest.split_once('/').unwrap_or((rest, ""));
+        match (decode_component(resource).as_ref(), id) {
+            ("items", "") if !rest.ends_with('/') => Some(Self::List),
+            ("items", id) if !id.is_empty() && !id.contains('/') => {
+                Some(Self::Detail(decode_component(id).into_owned()))
+            }
+            ("tags", "") if !rest.ends_with('/') => Some(Self::Tags),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -101,6 +127,11 @@ async fn api(auth: Option<Auth>, request: Request) -> Response {
         && let Some(auth) = auth
     {
         auth_me(auth, request.headers().clone()).await
+    } else if matches!(*request.method(), Method::GET | Method::HEAD)
+        && let Some(auth) = auth.as_ref()
+        && let Some(route) = ItemRead::from_path(request.uri().path())
+    {
+        item_read(auth.clone(), route, request).await
     } else if request.method() == Method::POST
         && let Some(auth) = auth.filter(Auth::can_write)
         && let Some(route) = match request.uri().path() {
@@ -115,6 +146,51 @@ async fn api(auth: Option<Auth>, request: Request) -> Response {
         api_error(StatusCode::NOT_FOUND, "API endpoint not found")
     };
     no_store(response)
+}
+
+async fn item_read(auth: Auth, route: ItemRead, request: Request) -> Response {
+    let (parts, _) = request.into_parts();
+    tokio::task::spawn_blocking(move || {
+        let actor = match auth.authenticate(&parts.headers) {
+            Ok(Some(actor)) => actor,
+            Ok(None) => return api_error(StatusCode::UNAUTHORIZED, "Authentication required"),
+            Err(_) => return internal_error(),
+        };
+        let tenant_id = actor.tenant_id();
+        let result = match route {
+            ItemRead::List => {
+                let Some(query) = ItemQuery::parse(parts.uri.query().unwrap_or_default()) else {
+                    return api_error(StatusCode::BAD_REQUEST, "Invalid item filters");
+                };
+                auth.read_connection()
+                    .and_then(|conn| items::list(&conn, tenant_id, query))
+                    .map(serde_json::Value::Array)
+            }
+            ItemRead::Detail(id) => {
+                let Some(id) = items::item_id(&id) else {
+                    return api_error(StatusCode::NOT_FOUND, "Item not found");
+                };
+                match auth
+                    .read_connection()
+                    .and_then(|conn| items::get(&conn, tenant_id, &id))
+                {
+                    Ok(Some(item)) => Ok(item),
+                    Ok(None) => return api_error(StatusCode::NOT_FOUND, "Item not found"),
+                    Err(error) => Err(error),
+                }
+            }
+            ItemRead::Tags => auth
+                .read_connection()
+                .and_then(|conn| items::tags(&conn, tenant_id))
+                .map(serde_json::Value::Array),
+        };
+        match result {
+            Ok(value) => Json(value).into_response(),
+            Err(_) => internal_error(),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| internal_error())
 }
 
 async fn auth_me(auth: Auth, headers: HeaderMap) -> Response {

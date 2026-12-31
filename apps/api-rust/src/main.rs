@@ -1,4 +1,5 @@
 mod http;
+mod items;
 
 use snatch_api::auth::{Auth, AuthConfig, DatabaseAccess};
 use std::{env, io, path::PathBuf};
