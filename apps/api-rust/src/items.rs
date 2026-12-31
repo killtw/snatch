@@ -1,4 +1,8 @@
-use std::{borrow::Cow, collections::HashMap, sync::LazyLock};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    sync::LazyLock,
+};
 
 use percent_encoding::percent_decode_str;
 use regex::Regex;
@@ -6,11 +10,18 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use unicode_segmentation::UnicodeSegmentation;
+use url::Url;
 
 const METADATA: &str =
     "id, kind, source_id, url, title, published_at, location, is_read, tags, progress, status";
 const CONTENT: &str = "html, markdown";
 const PREVIEW_LIMIT: usize = 160;
+static SUMMARY: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "created_at, substr(markdown, 1, {}) AS preview",
+        PREVIEW_LIMIT + 1
+    )
+});
 
 static UUID: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\A(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)\z").unwrap()
@@ -60,21 +71,31 @@ pub struct ItemQuery {
     summary: bool,
 }
 
+fn query_parts(query: &str) -> HashMap<String, String> {
+    fn decode(value: &str) -> String {
+        decode_component(&value.replace('+', " ")).into_owned()
+    }
+    let mut parts = HashMap::new();
+    for part in query.split('&') {
+        let (key, value) = part.split_once('=').unwrap_or((part, ""));
+        parts.entry(decode(key)).or_insert_with(|| decode(value));
+    }
+    parts
+}
+
+pub fn summary_requested(query: &str) -> bool {
+    query_parts(query)
+        .get("fields")
+        .is_some_and(|value| value == "summary")
+}
+
 impl ItemQuery {
     pub fn parse(query: &str) -> Option<Self> {
-        fn decode(value: &str) -> String {
-            decode_component(&value.replace('+', " ")).into_owned()
-        }
-
-        let mut parts = HashMap::new();
-        for part in query.split('&') {
-            let (key, value) = part.split_once('=').unwrap_or((part, ""));
-            parts.entry(decode(key)).or_insert_with(|| decode(value));
-        }
+        let parts = query_parts(query);
         let get = |key| parts.get(key).map(String::as_str);
         let location = match get("location") {
             None | Some("") => None,
-            Some(value @ ("inbox" | "later" | "archive" | "feed")) => Some(value.to_owned()),
+            Some(value) if valid_location(value) => Some(value.to_owned()),
             _ => return None,
         };
         let tag = match get("tag") {
@@ -114,6 +135,72 @@ impl ItemQuery {
     }
 }
 
+fn valid_location(value: &str) -> bool {
+    matches!(value, "inbox" | "later" | "archive" | "feed")
+}
+
+pub fn submitted_url(input: &Value) -> Option<Url> {
+    let value = filter_text(input.get("url")?.as_str()?, 1, 8192)?;
+    let url = Url::parse(value).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then_some(url)
+}
+
+#[derive(Default)]
+pub struct ItemPatch<'a> {
+    location: Option<&'a str>,
+    is_read: Option<bool>,
+    tags: Option<Vec<&'a str>>,
+    progress: Option<f64>,
+}
+
+impl<'a> ItemPatch<'a> {
+    pub fn parse(input: &'a Value) -> Option<Self> {
+        let mut patch = Self::default();
+        for (key, value) in input.as_object()? {
+            match key.as_str() {
+                "location" => patch.location = Some(value.as_str().filter(|v| valid_location(v))?),
+                "isRead" => patch.is_read = Some(value.as_bool()?),
+                "tags" => {
+                    let tags = value.as_array().filter(|tags| tags.len() <= 100)?;
+                    let mut seen = HashSet::new();
+                    let mut unique = Vec::new();
+                    for tag in tags {
+                        let tag = filter_text(tag.as_str()?, 1, 100)?;
+                        if seen.insert(tag) {
+                            unique.push(tag);
+                        }
+                    }
+                    patch.tags = Some(unique);
+                }
+                "progress" => {
+                    patch.progress = Some(value.as_f64().filter(|v| (0.0..=1.0).contains(v))?)
+                }
+                _ => return None,
+            }
+        }
+        Some(patch)
+    }
+}
+
+pub enum MarkReadScope {
+    Feed,
+    Source(String),
+}
+
+impl MarkReadScope {
+    pub fn parse(input: &Value) -> Option<Self> {
+        let object = input.as_object().filter(|object| object.len() == 1)?;
+        if object.get("location").and_then(Value::as_str) == Some("feed") {
+            Some(Self::Feed)
+        } else {
+            Some(Self::Source(item_id(object.get("sourceId")?.as_str()?)?))
+        }
+    }
+}
+
 fn page_number(value: &str, min: u32, max: u32) -> Option<u32> {
     if !value.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
@@ -130,12 +217,9 @@ fn filter_text(value: &str, min: usize, max: usize) -> Option<&str> {
 
 pub fn list(conn: &Connection, tenant_id: &str, query: ItemQuery) -> rusqlite::Result<Vec<Value>> {
     let projection = if query.summary {
-        format!(
-            "created_at, substr(markdown, 1, {}) AS preview",
-            PREVIEW_LIMIT + 1
-        )
+        SUMMARY.as_str()
     } else {
-        CONTENT.to_owned()
+        CONTENT
     };
     let mut stmt = conn.prepare(&format!(
         "SELECT {METADATA}, {projection} FROM items
@@ -159,19 +243,67 @@ pub fn list(conn: &Connection, tenant_id: &str, query: ItemQuery) -> rusqlite::R
             query.limit,
             query.offset
         ],
-        |row| {
-            let mut item = metadata(row)?;
-            if query.summary {
-                item["createdAt"] = json!(timestamp(row.get("created_at")?));
-                let preview: String = row.get("preview")?;
-                item["preview"] = json!(trim_preview(&preview));
-            } else {
-                add_content(&mut item, row)?;
-            }
-            Ok(item)
-        },
+        |row| projected_item(row, query.summary),
     )?
     .collect()
+}
+
+pub fn create(conn: &mut Connection, tenant_id: &str, url: &Url) -> rusqlite::Result<String> {
+    let tx = conn.transaction()?;
+    let id: String = tx.query_row(
+        "INSERT INTO items (tenant_id, id, url, title) VALUES (?1, random_uuid(), ?2, ?2) RETURNING id",
+        params![tenant_id, url.as_str()],
+        |row| row.get(0),
+    )?;
+    tx.execute(
+        "INSERT INTO ingestion_jobs (tenant_id, item_id, browser_only) VALUES (?1, ?2, false)",
+        params![tenant_id, id],
+    )?;
+    tx.commit()?;
+    Ok(id)
+}
+
+pub fn patch(
+    conn: &Connection,
+    tenant_id: &str,
+    id: &str,
+    patch: ItemPatch<'_>,
+    summary: bool,
+) -> rusqlite::Result<Option<Value>> {
+    let projection = if summary { SUMMARY.as_str() } else { CONTENT };
+    let tags = patch.tags.map(|tags| json!(tags).to_string());
+    conn.query_row(
+        &format!(
+            "UPDATE items SET location = COALESCE(?3, location), is_read = COALESCE(?4, is_read),
+                    tags = COALESCE(?5, tags), progress = COALESCE(?6, progress)
+                  WHERE tenant_id = ?1 AND id = ?2 RETURNING {METADATA}, {projection}"
+        ),
+        params![
+            tenant_id,
+            id,
+            patch.location,
+            patch.is_read,
+            tags,
+            patch.progress
+        ],
+        |row| projected_item(row, summary),
+    )
+    .optional()
+}
+
+pub fn mark_all_read(
+    conn: &Connection,
+    tenant_id: &str,
+    scope: MarkReadScope,
+) -> rusqlite::Result<usize> {
+    let prefix = "UPDATE items SET is_read = true WHERE tenant_id = ?1 AND NOT is_read AND ";
+    match scope {
+        MarkReadScope::Feed => conn.execute(&format!("{prefix}location = 'feed'"), [tenant_id]),
+        MarkReadScope::Source(id) => conn.execute(
+            &format!("{prefix}source_id = ?2 AND location <> 'archive'"),
+            params![tenant_id, id],
+        ),
+    }
 }
 
 pub fn get(conn: &Connection, tenant_id: &str, id: &str) -> rusqlite::Result<Option<Value>> {
@@ -238,6 +370,18 @@ fn add_content(item: &mut Value, row: &Row<'_>) -> rusqlite::Result<()> {
     item["html"] = json!(row.get::<_, String>("html")?);
     item["markdown"] = json!(row.get::<_, String>("markdown")?);
     Ok(())
+}
+
+fn projected_item(row: &Row<'_>, summary: bool) -> rusqlite::Result<Value> {
+    let mut item = metadata(row)?;
+    if summary {
+        item["createdAt"] = json!(timestamp(row.get("created_at")?));
+        let preview: String = row.get("preview")?;
+        item["preview"] = json!(trim_preview(&preview));
+    } else {
+        add_content(&mut item, row)?;
+    }
+    Ok(item)
 }
 
 fn timestamp(value: Option<String>) -> Option<String> {

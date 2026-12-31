@@ -269,7 +269,7 @@ impl Auth {
         Ok(())
     }
 
-    fn write_connection(&self) -> AuthResult<Connection> {
+    pub fn write_connection(&self) -> AuthResult<Connection> {
         if !self.can_write() {
             return Err(
                 io::Error::new(io::ErrorKind::PermissionDenied, "SQLite is read-only").into(),

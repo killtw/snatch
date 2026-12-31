@@ -311,7 +311,7 @@ test('Rust and Node agree on identity from the same SQLite file', { skip: !rustB
   await auto('revoked bearer cannot use auto-login', null, withAuthorization('Bearer ' + write.token));
 });
 
-test('Rust and Node agree on tenant-scoped Reader queries in both database modes', { skip: !rustBinary, timeout: 15_000 }, async (t) => {
+test('Rust and Node agree on tenant-scoped Reader queries and writes', { skip: !rustBinary, timeout: 15_000 }, async (t) => {
   const root = await readerRoot(t);
   const data = await mkdtemp(join(tmpdir(), 'snatch-http-items-'));
   const path = join(data, 'test.db');
@@ -326,6 +326,7 @@ test('Rust and Node agree on tenant-scoped Reader queries in both database modes
   assert.ok(reader && other);
   const member = { Cookie: 'snatch_session=' + await createSession(db, reader) };
   const read = { Authorization: 'Bearer ' + (await createToken(db, reader.tenantId, 'reader', 'read_only')).token };
+  const readerWrite = { Authorization: 'Bearer ' + (await createToken(db, reader.tenantId, 'writer', 'read_write')).token };
   const write = { Authorization: 'Bearer ' + (await createToken(db, other.tenantId, 'other', 'read_write')).token };
   const id = (n: number) => 'abcdef00-0000-4000-8000-' + String(n).padStart(12, '0');
   const [web, rss, archived, finished, epub, pdf, foreign, source] = [id(1), id(2), id(3), id(4), id(5), id(6), id(7), id(8)] as const;
@@ -445,6 +446,127 @@ test('Rust and Node agree on tenant-scoped Reader queries in both database modes
   assert.equal((await compare('/items', 200)).length, 100);
   assert.equal((await compare('/items?offset=1', 200)).length, 25);
   assert.deepEqual(await compare('/items?offset=1000000', 200), []);
+
+  const send = (port: number, method: string, endpoint: string, body: string, headers: RequestOptions['headers'] = member) =>
+    getResponse(port, '/api/items' + endpoint, { method, body, headers: { 'Content-Type': 'application/json', ...headers } });
+  function jsonResponse(response: HttpResponse, status: number) {
+    assert.equal(response.status, status, response.body);
+    assert.equal(response.headers.get('Cache-Control'), 'no-store');
+    assert.equal(response.headers.get('Content-Type')?.split(';')[0], 'application/json');
+    return JSON.parse(response.body);
+  }
+
+  for (const [method, endpoint, body] of [
+    ['POST', '', '{"url":"http://127.0.0.1/article"}'],
+    ['PATCH', '/' + web, '{"isRead":true}'],
+    ['POST', '/mark-all-read', '{"location":"feed"}'],
+  ] as const) {
+    assert.deepEqual(jsonResponse(await send(ro.port, method, endpoint, body), 404), { error: 'API endpoint not found' });
+    for (const port of [node, rw.port]) {
+      assert.deepEqual(jsonResponse(await send(port, method, endpoint, body, {}), 401), { error: 'Authentication required' });
+      assert.deepEqual(jsonResponse(await send(port, method, endpoint, body, { ...member, ...read }), 403), { error: 'Insufficient permission' });
+      assert.deepEqual(jsonResponse(await send(port, method, endpoint, body, { ...member, 'Sec-Fetch-Site': 'cross-site' }), 403),
+        { error: 'Cross-origin request' });
+    }
+  }
+
+  for (const port of [node, rw.port]) {
+    for (const [method, endpoint, body, message] of [
+      ['POST', '', '{"url":"ftp://127.0.0.1/a"}', 'Enter an HTTP or HTTPS URL without credentials'],
+      ['POST', '', '{"url":"http://user@127.0.0.1/a"}', 'Enter an HTTP or HTTPS URL without credentials'],
+      ['POST', '', '{"url":"http://127.0.0.1/\u0000"}', 'Enter an HTTP or HTTPS URL without credentials'],
+      ['PATCH', '/' + web, '{"progress":1.01}', 'Invalid item update'],
+      ['PATCH', '/' + web, '{"isRead":null}', 'Invalid item update'],
+      ['PATCH', '/' + web, '{"title":"unexpected"}', 'Invalid item update'],
+      ['PATCH', '/' + web, '{"tags":[" "]}', 'Invalid item update'],
+      ['PATCH', '/' + web, '{', 'Invalid item update'],
+      ['POST', '/mark-all-read', '{"location":"archive"}', 'Invalid mark-all-read scope'],
+      ['POST', '/mark-all-read', JSON.stringify({ location: 'feed', sourceId: source }), 'Invalid mark-all-read scope'],
+    ] as const) {
+      assert.deepEqual(jsonResponse(await send(port, method, endpoint, body), 400), { error: message });
+    }
+    assert.deepEqual(jsonResponse(await send(port, 'PATCH', '/' + web, '{}', { ...member, 'Content-Type': 'text/plain' }), 400),
+      { error: 'Invalid item update' });
+    for (const missing of ['invalid', foreign]) {
+      assert.deepEqual(jsonResponse(await send(port, 'PATCH', '/' + missing, '{}'), 404), { error: 'Item not found' });
+    }
+  }
+  assert.deepEqual(jsonResponse(await send(rw.port, 'POST', '', ' '.repeat(1_250_001), {}), 413), { error: 'Request too large' });
+
+  await db.query(
+    "INSERT INTO outbound_targets (tenant_id, id, url, signing_secret, enabled, events) VALUES ($1, $2, $3, $4, true, $5)",
+    [reader.tenantId, id(9), 'http://127.0.0.1/hook', randomUUID(), JSON.stringify(['item.created', 'item.updated', 'item.archived'])]);
+  await db.query(
+    "INSERT INTO ai_configs (tenant_id, base_url, chat_model, auto_summarize, auto_tag, revision) VALUES ($1, 'http://127.0.0.1', 'fixture', true, true, $2)",
+    [reader.tenantId, id(10)]);
+  const createdUrl = 'http://127.0.0.1/article?q=1#section';
+  const createBody = JSON.stringify({ url: '  HTTP://127.0.0.1:80/dir/../article?q=1#section  ', extra: true });
+  const createResults = [];
+  for (const port of [node, rw.port]) {
+    const { id: created, ...extra } = jsonResponse(await send(port, 'POST', '', createBody, {
+      ...readerWrite, Origin: 'http://127.0.0.1:' + port,
+    }), 201);
+    assert.match(created, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    assert.deepEqual(extra, {});
+    const { rows: jobs } = await db.query(
+      'SELECT tenant_id, browser_only, attempts FROM ingestion_jobs WHERE item_id = $1', [created]);
+    assert.deepEqual(jobs, [{ tenant_id: reader.tenantId, browser_only: false, attempts: 0 }]);
+    const { rows: deliveries } = await db.query(
+      "SELECT event, json_extract(payload, '$.url') AS url FROM outbound_deliveries WHERE json_extract(payload, '$.id') = $1", [created]);
+    assert.deepEqual(deliveries, [{ event: 'item.created', url: createdUrl }]);
+    const { id: _id, ...fields } = await compare('/items/' + created, 200);
+    assert.equal(fields.title, createdUrl);
+    assert.equal(fields.url, createdUrl);
+    assert.equal(fields.status, 'pending');
+    createResults.push(fields);
+  }
+  assert.deepEqual(createResults[0], createResults[1]);
+
+  await db.query("CREATE TRIGGER reject_job BEFORE INSERT ON ingestion_jobs BEGIN SELECT RAISE(ABORT, 'fixture failure'); END");
+  for (const port of [node, rw.port]) {
+    const url = 'http://127.0.0.1/rollback';
+    assert.equal((await send(port, 'POST', '', JSON.stringify({ url }))).status, 500);
+    assert.equal((await db.query('SELECT id FROM items WHERE url = $1', [url])).rows.length, 0);
+    assert.equal((await db.query("SELECT id FROM outbound_deliveries WHERE json_extract(payload, '$.url') = $1", [url])).rows.length, 0);
+  }
+  await db.query('DROP TRIGGER reject_job');
+
+  for (const port of [node, rw.port]) {
+    const patch = JSON.stringify({ location: 'archive', tags: [' new ', 'news', 'new'], isRead: true, progress: 1 });
+    const endpoint = '/' + web.toUpperCase();
+    assert.deepEqual(jsonResponse(await send(port, 'PATCH', endpoint + '?fields=summary', patch), 200), {
+      ...summary, location: 'archive', isRead: true, tags: ['new', 'news'], progress: 1,
+    });
+    const { rows: events } = await db.query(
+      "SELECT event FROM outbound_deliveries WHERE tenant_id = $1 AND json_extract(payload, '$.id') = $2", [reader.tenantId, web]);
+    assert.ok(events.some(row => row.event === 'item.archived'));
+    assert.deepEqual(jsonResponse(await send(port, 'PATCH', endpoint, '{"location":"inbox","tags":[],"isRead":false,"progress":0}'), 200), {
+      ...article, tags: [], progress: 0,
+    });
+    assert.equal((await db.query('SELECT kind FROM ai_jobs WHERE tenant_id = $1 AND item_id = $2', [reader.tenantId, web])).rows.length, 2);
+    await db.query('DELETE FROM ai_jobs WHERE tenant_id = $1 AND item_id = $2', [reader.tenantId, web]);
+    await db.query("DELETE FROM outbound_deliveries WHERE tenant_id = $1 AND json_extract(payload, '$.id') = $2", [reader.tenantId, web]);
+
+    const requestMark = async (body: object, count: number) =>
+      assert.deepEqual(jsonResponse(await send(port, 'POST', '/mark-all-read', JSON.stringify(body), readerWrite), 200), { updatedCount: count });
+    await requestMark({ location: 'feed' }, 1);
+    await requestMark({ location: 'feed' }, 0);
+    assert.equal((await compare('/items/' + rss, 200)).isRead, true);
+    assert.equal((await compare('/items/' + foreign, 200, write)).isRead, false);
+    assert.equal((await compare('/items/' + web, 200)).isRead, false);
+    await db.query("UPDATE items SET location = 'later', is_read = false WHERE tenant_id = $1 AND id = $2", [reader.tenantId, rss]);
+    await requestMark({ sourceId: source.toUpperCase() }, 1);
+    await requestMark({ sourceId: source }, 0);
+    assert.equal((await compare('/items/' + rss, 200)).isRead, true);
+    assert.equal((await compare('/items/' + archived, 200)).isRead, false);
+    assert.equal((await compare('/items/' + foreign, 200, write)).isRead, false);
+    await db.query("UPDATE items SET location = 'feed', is_read = false WHERE tenant_id = $1 AND id = $2", [reader.tenantId, rss]);
+  }
+
+  const otherPatch = jsonResponse(await send(rw.port, 'PATCH', '/' + web, '{"isRead":true}', write), 200);
+  assert.equal(otherPatch.title, 'Foreign book sharing an ID');
+  assert.equal(otherPatch.isRead, true);
+  assert.equal((await compare('/items/' + web, 200)).isRead, false);
 });
 
 test('Rust auth writes share accounts and sessions with Node', { skip: !rustBinary, timeout: 20_000 }, async (t) => {

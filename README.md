@@ -70,7 +70,7 @@ For an HTTPS reverse proxy, preserve the public Host header and overwrite X-Forw
 
 With signup disabled in multi-tenant mode, run `docker compose exec -T app node dist/create-user.js reader@example.org` with the new password on standard input. Signed-in users can create a PAT with `POST /api/tokens` and a JSON body containing `name` and `scope`. The response includes the token once. Use `GET /api/tokens` to list tokens and `DELETE /api/tokens/:id` to revoke one.
 
-### Try the Rust HTTP API (Phase 4d)
+### Try the Rust HTTP API (Phase 4e)
 
 From the repository root in Devbox, run `pnpm --filter @snatch/web build`, then `pnpm dev:rust-api`. The Rust server listens on loopback at `http://127.0.0.1:3000` and serves Reader files from `apps/web/dist`. Set `SNATCH_RUST_API_PORT` to use another port or `SNATCH_WEB_ROOT` to serve a different build directory. `pnpm build:rust-api` builds the standalone executable at `apps/api-rust/target/release/snatch-api`.
 
@@ -78,9 +78,11 @@ The development entry point serves `GET /api/health`, static files, and Reader n
 
 Set `SNATCH_RUST_API_DATABASE_WRITE=true` with the database path to enable `POST /api/auth/signup`, `POST /api/auth/login`, and `POST /api/auth/logout`. Use a disposable development database. Node and Rust can both sign in to accounts and use or revoke sessions from that file.
 
+The same switch enables `POST /api/items`, `PATCH /api/items/:id`, and `POST /api/items/mark-all-read` for member sessions and read-write API tokens. Adding a URL queues an ingestion job in SQLite. Run the Node background workers to process queued work.
+
 Match Node's auth settings. `SINGLE_USER_MODE` defaults to `true` and uses an admin account already seeded by Node. For multi-tenant mode, set `SINGLE_USER_MODE=false`. Set `ALLOW_SIGNUP=true` to allow signup in multi-tenant write mode. Set `AUTO_LOGIN_SINGLE_USER=true` to use the existing admin automatically in single-user mode.
 
-With `SNATCH_RUST_API_DATABASE_PATH` unset, the entry point runs without a database. Unavailable `/api` routes return JSON 404 errors, and `/mcp` returns a JSON-RPC 501 error. Use the Node API for library writes, other library endpoints, MCP, and background jobs. Compose starts the Node API.
+With `SNATCH_RUST_API_DATABASE_PATH` unset, the entry point runs without a database. Unavailable `/api` routes return JSON 404 errors, and `/mcp` returns a JSON-RPC 501 error. Use the Node API for the remaining library endpoints, MCP, and background jobs. Compose starts the Node API.
 
 Outside Devbox, install OpenSSL development files and `pkg-config` before building. The Rust executable links to OpenSSL's `libcrypto`.
 

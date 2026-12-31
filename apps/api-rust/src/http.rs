@@ -13,14 +13,14 @@ use axum::{
 };
 use percent_encoding::percent_decode_str;
 use regex::Regex;
-use serde_json::json;
-use snatch_api::auth::{Actor, Auth, SESSION_COOKIE, SESSION_LIFETIME};
+use serde_json::{Value, json};
+use snatch_api::auth::{Actor, Auth, SESSION_COOKIE, SESSION_LIFETIME, Scope};
 use tokio::sync::Semaphore;
 use tower::ServiceExt;
 use tower_http::{compression::CompressionLayer, services::ServeFile};
 use url::Url;
 
-use crate::items::{self, ItemQuery, decode_component};
+use crate::items::{self, ItemPatch, ItemQuery, MarkReadScope, decode_component};
 
 static VITE_ASSET: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/assets/[^/]+-[A-Za-z0-9_-]{8}\.[^/.]+$").unwrap());
@@ -28,7 +28,7 @@ static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:[a-z0-9_'+-]+\.)*[a-z0-9_'+-]*[a-z0-9_+-]@(?:[a-z0-9][a-z0-9-]*\.)+[a-z]{2,}$")
         .unwrap()
 });
-const AUTH_BODY_LIMIT: usize = 1_250_000;
+const API_BODY_LIMIT: usize = 1_250_000;
 static PASSWORD_WORK: Semaphore = Semaphore::const_new(4);
 
 #[derive(Clone, Copy)]
@@ -42,6 +42,33 @@ enum ItemRead {
     List,
     Detail(String),
     Tags,
+}
+
+enum ItemWrite {
+    Create,
+    Patch(String),
+    MarkAllRead,
+}
+
+impl ItemWrite {
+    fn from_request(request: &Request) -> Option<Self> {
+        match (request.method(), ItemRead::from_path(request.uri().path())?) {
+            (&Method::POST, ItemRead::List) => Some(Self::Create),
+            (&Method::POST, ItemRead::Detail(id)) if id == "mark-all-read" => {
+                Some(Self::MarkAllRead)
+            }
+            (&Method::PATCH, ItemRead::Detail(id)) => Some(Self::Patch(id)),
+            _ => None,
+        }
+    }
+
+    fn invalid_input(&self) -> &'static str {
+        match self {
+            Self::Create => "Enter an HTTP or HTTPS URL without credentials",
+            Self::Patch(_) => "Invalid item update",
+            Self::MarkAllRead => "Invalid mark-all-read scope",
+        }
+    }
 }
 
 impl ItemRead {
@@ -132,6 +159,10 @@ async fn api(auth: Option<Auth>, request: Request) -> Response {
         && let Some(route) = ItemRead::from_path(request.uri().path())
     {
         item_read(auth.clone(), route, request).await
+    } else if let Some(auth) = auth.as_ref().filter(|auth| auth.can_write())
+        && let Some(route) = ItemWrite::from_request(&request)
+    {
+        item_write(auth.clone(), route, request).await
     } else if request.method() == Method::POST
         && let Some(auth) = auth.filter(Auth::can_write)
         && let Some(route) = match request.uri().path() {
@@ -193,6 +224,73 @@ async fn item_read(auth: Auth, route: ItemRead, request: Request) -> Response {
     .unwrap_or_else(|_| internal_error())
 }
 
+async fn item_write(auth: Auth, route: ItemWrite, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let invalid = route.invalid_input();
+    let body = match to_bytes(body, API_BODY_LIMIT).await {
+        Ok(body) => body,
+        Err(error) => return body_error(&error, invalid),
+    };
+    tokio::task::spawn_blocking(move || {
+        let actor = match auth.authenticate(&parts.headers) {
+            Ok(Some(Actor::Token {
+                scope: Scope::ReadOnly,
+                ..
+            })) => {
+                return api_error(StatusCode::FORBIDDEN, "Insufficient permission");
+            }
+            Ok(Some(actor)) => actor,
+            Ok(None) => return api_error(StatusCode::UNAUTHORIZED, "Authentication required"),
+            Err(_) => return internal_error(),
+        };
+        let route = match route {
+            ItemWrite::Patch(id) => match items::item_id(&id) {
+                Some(id) => ItemWrite::Patch(id),
+                None => return api_error(StatusCode::NOT_FOUND, "Item not found"),
+            },
+            route => route,
+        };
+        let invalid_input = || api_error(StatusCode::BAD_REQUEST, invalid);
+        let Some(input) = is_json(&parts.headers).then(|| parse_json(&body)).flatten() else {
+            return invalid_input();
+        };
+        let tenant_id = actor.tenant_id();
+        let result = match route {
+            ItemWrite::Create => {
+                let Some(url) = items::submitted_url(&input) else {
+                    return invalid_input();
+                };
+                auth.write_connection()
+                    .and_then(|mut conn| Ok(items::create(&mut conn, tenant_id, &url)?))
+                    .map(|id| (StatusCode::CREATED, Json(json!({ "id": id }))).into_response())
+            }
+            ItemWrite::Patch(id) => {
+                let Some(patch) = ItemPatch::parse(&input) else {
+                    return invalid_input();
+                };
+                let summary = items::summary_requested(parts.uri.query().unwrap_or_default());
+                auth.write_connection()
+                    .and_then(|conn| Ok(items::patch(&conn, tenant_id, &id, patch, summary)?))
+                    .map(|item| match item {
+                        Some(item) => Json(item).into_response(),
+                        None => api_error(StatusCode::NOT_FOUND, "Item not found"),
+                    })
+            }
+            ItemWrite::MarkAllRead => {
+                let Some(scope) = MarkReadScope::parse(&input) else {
+                    return invalid_input();
+                };
+                auth.write_connection()
+                    .and_then(|conn| Ok(items::mark_all_read(&conn, tenant_id, scope)?))
+                    .map(|count| Json(json!({ "updatedCount": count })).into_response())
+            }
+        };
+        result.unwrap_or_else(|_| internal_error())
+    })
+    .await
+    .unwrap_or_else(|_| internal_error())
+}
+
 async fn auth_me(auth: Auth, headers: HeaderMap) -> Response {
     let allow_signup = auth.signup_enabled();
     match tokio::task::spawn_blocking(move || auth.authenticate(&headers)).await {
@@ -210,27 +308,9 @@ async fn auth_me(auth: Auth, headers: HeaderMap) -> Response {
 async fn auth_write(auth: Auth, route: AuthWrite, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let secure = is_https(&parts.uri, &parts.headers);
-    let json_content_type = parts
-        .headers
-        .get_all(header::CONTENT_TYPE)
-        .iter()
-        .map(|value| value.to_str().unwrap_or("invalid"))
-        .collect::<Vec<_>>()
-        .join(", ")
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .eq_ignore_ascii_case("application/json");
-    let body = match to_bytes(body, AUTH_BODY_LIMIT).await {
+    let body = match to_bytes(body, API_BODY_LIMIT).await {
         Ok(body) => body,
-        Err(error)
-            if std::error::Error::source(&error)
-                .is_some_and(|source| source.is::<http_body_util::LengthLimitError>()) =>
-        {
-            return api_error(StatusCode::PAYLOAD_TOO_LARGE, "Request too large");
-        }
-        Err(_) => return api_error(StatusCode::BAD_REQUEST, "Invalid credentials"),
+        Err(error) => return body_error(&error, "Invalid credentials"),
     };
 
     if matches!(route, AuthWrite::Logout) {
@@ -243,7 +323,10 @@ async fn auth_write(auth: Auth, route: AuthWrite, request: Request) -> Response 
     if signup && !auth.signup_enabled() {
         return api_error(StatusCode::FORBIDDEN, "Signup is disabled");
     }
-    let Some((email, password)) = json_content_type.then(|| credentials(&body)).flatten() else {
+    let Some((email, password)) = is_json(&parts.headers)
+        .then(|| credentials(&body))
+        .flatten()
+    else {
         return api_error(StatusCode::BAD_REQUEST, "Invalid credentials");
     };
     let permit = PASSWORD_WORK
@@ -276,10 +359,37 @@ async fn auth_write(auth: Auth, route: AuthWrite, request: Request) -> Response 
     }
 }
 
-fn credentials(body: &[u8]) -> Option<(String, String)> {
+fn is_json(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::CONTENT_TYPE)
+        .iter()
+        .map(|value| value.to_str().unwrap_or("invalid"))
+        .collect::<Vec<_>>()
+        .join(", ")
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .eq_ignore_ascii_case("application/json")
+}
+
+fn body_error(error: &axum::Error, invalid: &str) -> Response {
+    if std::error::Error::source(error)
+        .is_some_and(|source| source.is::<http_body_util::LengthLimitError>())
+    {
+        api_error(StatusCode::PAYLOAD_TOO_LARGE, "Request too large")
+    } else {
+        api_error(StatusCode::BAD_REQUEST, invalid)
+    }
+}
+
+fn parse_json(body: &[u8]) -> Option<Value> {
     let text = String::from_utf8_lossy(body);
-    let input: serde_json::Value =
-        serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text)).ok()?;
+    serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text)).ok()
+}
+
+fn credentials(body: &[u8]) -> Option<(String, String)> {
+    let input = parse_json(body)?;
     let email = input
         .get("email")?
         .as_str()?
