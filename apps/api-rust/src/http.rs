@@ -421,7 +421,7 @@ fn api_error(status: StatusCode, message: &str) -> Response {
 }
 
 fn internal_error() -> Response {
-    (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response()
+    api_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
 }
 
 fn same_origin(request: &Request) -> bool {

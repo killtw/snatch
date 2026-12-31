@@ -525,7 +525,8 @@ test('Rust and Node agree on tenant-scoped Reader queries and writes', { skip: !
   await db.query("CREATE TRIGGER reject_job BEFORE INSERT ON ingestion_jobs BEGIN SELECT RAISE(ABORT, 'fixture failure'); END");
   for (const port of [node, rw.port]) {
     const url = 'http://127.0.0.1/rollback';
-    assert.equal((await send(port, 'POST', '', JSON.stringify({ url }))).status, 500);
+    assert.deepEqual(jsonResponse(await send(port, 'POST', '', JSON.stringify({ url })), 500),
+      { error: 'Internal server error' });
     assert.equal((await db.query('SELECT id FROM items WHERE url = $1', [url])).rows.length, 0);
     assert.equal((await db.query("SELECT id FROM outbound_deliveries WHERE json_extract(payload, '$.url') = $1", [url])).rows.length, 0);
   }
