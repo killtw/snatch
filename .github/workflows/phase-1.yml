@@ -22,12 +22,14 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: sudo apt-get update && sudo apt-get install -y poppler-utils
       - run: pnpm verify
-      - name: Test Rust article extraction
+      - name: Test Rust article extraction and feed parsing
         working-directory: packages/article-extractor
         run: cargo test --locked
       - run: pnpm build:rust-extractor
       - name: Verify ingest with the Rust module
         run: SNATCH_RUST_EXTRACTOR="$PWD/packages/article-extractor/target/release/snatch_article.node" pnpm --filter @snatch/ingest test
+      - name: Verify discovery, polling and OPML with the Rust module
+        run: SNATCH_RUST_FEED_PARSER="$PWD/packages/article-extractor/target/release/snatch_article.node" pnpm --filter @snatch/api exec tsx --test test/feeds.test.ts test/feed-xml.test.ts
       - run: pnpm --filter @snatch/web exec playwright-core install --with-deps --only-shell chromium
       - run: pnpm --filter @snatch/web test:browser
       - uses: docker/setup-buildx-action@v3

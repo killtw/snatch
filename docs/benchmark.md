@@ -149,3 +149,37 @@ API 啟動時讀取 `SNATCH_RUST_EXTRACTOR`。設定值須為可信任的 `.node
 Rust 在合成批次全文場景的 App CPU 少 64%，總時間少 6.5%。額外執行一次 1,200 篇同型合成文章的 Node CPU profile，並驗證每篇都有輸出。TypeScript 的主要取樣點在 JSDOM 和 GC。V8 profiler 將 Rust 擷取的同步工作歸到 Node-API 呼叫處，未辨識 Rust 內部熱點。端到端仍包含 SQLite 工作者的排程等待、HTTP、寫入和輪詢。App CPU 中位數相差 810 ms，總時間中位數相差約 485 ms。
 
 Rust 閒置 App RSS 中位數比 260 MiB 預算高 1.8 MiB，兩版範圍重疊。Rust 其餘列入預算的中位數均在上限內。並行讀取的 API P95 範圍重疊。未驗證真實文章分布、Linux release 建置及 Docker 映像大小。本機 macOS 的 release 模組為 3,504,384 bytes。
+
+## Phase 2a Rust RSS、Atom 與 OPML 解析
+
+API 預設使用 TypeScript。若要在 feed discovery、polling 與 OPML 匯入使用 Rust，執行 `pnpm build:rust-extractor`，再以可信任的 `snatch_article.node` 絕對路徑設定 `SNATCH_RUST_FEED_PARSER`。解除設定並重啟 API 即可切回 TypeScript。設定有誤時 API 會中止啟動。單筆 XML 解析失敗會走既有的 discovery、polling 或匯入錯誤處理。`SNATCH_RUST_EXTRACTOR` 獨立控制正文擷取。
+
+Rust library 的 `feed_xml::parse_feed` 與 `feed_xml::parse_opml` 接收原始位元組並回傳有順序的候選欄位。Node.js 共用層保留 WHATWG URL 正規化、`Date.parse`、UTF-16 截斷、identity 與去重規則。兩版的測試涵蓋 namespace、`xml:base`、XML 編碼、內容與日期優先序、結構及大小上限。XML 語法錯誤的內部訊息由各 parser 提供。HTTP 錯誤狀態與回應文字沿用既有 API。
+
+在 Devbox shell 內重跑 Phase 0 的 feed 場景。`--feeds-only` 保留原本的閒置、首次抓取與 304 場景及其順序。
+
+```sh
+pnpm build:rust-extractor
+pnpm --filter @snatch/ingest build
+pnpm --filter @snatch/api build
+addon="$PWD/packages/article-extractor/target/release/snatch_article.node"
+unset SNATCH_RUST_EXTRACTOR SNATCH_RUST_FEED_PARSER
+for round in 1 2 3 4 5; do
+  node scripts/benchmark.mjs --feeds-only > "benchmark-feed-typescript-$round.json" || break
+  SNATCH_RUST_FEED_PARSER="$addon" node scripts/benchmark.mjs --feeds-only > "benchmark-feed-rust-$round.json" || break
+done
+```
+
+JSON 的 `feedParser` 由 API 子行程回報。每輪使用新的合成 SQLite 資料。首次抓取驗證 OPML 匯入、120 次 200 與讀回的項目。304 場景驗證 120 次條件請求、完成重排及項目 ID 維持一致。收到 304 時，polling 會直接使用既有資料。
+
+在 Mac16,10（arm64，10 個邏輯核心，Darwin 27.2.0）使用 Node.js 24.24.0、Playwright 1.66.0 與 Rust 1.101.0 release 交錯執行兩版各五輪。每輪開始時的 1 分鐘 load average 介於 2.05 至 2.98。十輪共驗證 1,200 次首次抓取與 1,200 次 304，失敗數為 0。
+
+| 指標 | TypeScript 中位數（範圍） | Rust 中位數（範圍） |
+| --- | ---: | ---: |
+| 首次抓取總時間（ms） | 2,605.9 (2,592.2 至 2,649.8) | 2,596.2 (2,586.4 至 2,653.4) |
+| 首次抓取佇列 P95（ms） | 2,588.9 (2,548.5 至 2,610.5) | 2,588.9 (2,579.8 至 2,594.1) |
+| 首次抓取 App CPU（ms） | 310 (300 至 380) | 360 (350 至 500) |
+| 首次抓取 App 峰值 RSS（MiB） | 277.2 (242.5 至 292.7) | 268.6 (266.1 至 270.5) |
+| 304 總時間（ms） | 1,506.2 (1,502.1 至 1,553.9) | 1,498.5 (1,444.7 至 1,500.0) |
+
+首次抓取的總時間範圍重疊，未測得端到端加速。這些場景量到整個 worker，包含閒置退避、loopback HTTP、SQLite 與約 50 ms 的完成觀測間隔。304 路徑沒有執行 XML parser。未分離量測 parser CPU，也未驗證真實 feed 大小分布。

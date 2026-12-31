@@ -47,6 +47,7 @@ if (service === 'browser') {
   const { createHttpApp } = await import('../apps/api/dist/http.js');
   const { startWorker } = await import('../apps/api/dist/worker.js');
   const { pollOne } = await import('../apps/api/dist/feeds.js');
+  const { feedParser } = await import('../apps/api/dist/feed-xml.js');
   const { extractOne } = await import('../apps/api/dist/books.js');
   const { cleanDeletedBook } = await import('../apps/api/dist/mcp-items.js');
   const { workAi } = await import('../apps/api/dist/ai.js');
@@ -58,7 +59,7 @@ if (service === 'browser') {
   const http = createHttpApp(app, join(process.env.STORAGE_DIR, 'web'));
   const server = serve({ fetch: http.fetch, hostname: '127.0.0.1', port: 0 }, ({ port }) => {
     process.env.PORT = String(port);
-    process.send({ port });
+    process.send({ port, feedParser });
   });
   const stopWorker = startWorker(db, ingest, {
     interactive: [() => extractOne(db), () => workAi(db), () => deliverOne(db)],
