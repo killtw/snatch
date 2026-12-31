@@ -38,17 +38,22 @@ jobs:
           SNATCH_TEST_CHROMIUM="$(pnpm --silent --filter @snatch/ingest exec node -p 'require("playwright-core").chromium.executablePath()')"
           test -x "$SNATCH_TEST_CHROMIUM"
           export SNATCH_TEST_CHROMIUM
+          artifact=$(cargo test --locked --manifest-path apps/api-rust/Cargo.toml --test chromium --no-run --message-format=json |
+            jq -ser '.[] | select(.reason == "compiler-artifact" and .target.name == "chromium" and .target.kind == ["test"]) | .executable | strings')
+          test -x "$artifact"
+          test_bin="$RUNNER_TEMP/snatch-chromium-test-bin"
+          install -m 700 "$artifact" "$test_bin"
           # Allow nested user namespaces only for the Chromium test and its children.
           profile="$RUNNER_TEMP/snatch-chromium-test"
           cat > "$profile" <<EOF
           abi <abi/4.0>,
-          profile snatch-chromium-test "$PWD/apps/api-rust/target/debug/deps/chromium-*" flags=(unconfined) {
+          profile snatch-chromium-test "$test_bin" flags=(unconfined) {
             userns,
           }
           EOF
           sudo apparmor_parser -a "$profile"
           trap 'sudo apparmor_parser -R "$profile"' EXIT
-          cargo test --locked --manifest-path apps/api-rust/Cargo.toml --test chromium -- --ignored
+          "$test_bin" --ignored
       - run: pnpm build:rust-migrations
       - name: Verify SQLite migrations across Rust and Node
         run: |
