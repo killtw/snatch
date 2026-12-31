@@ -99,3 +99,53 @@ docker image inspect snatch-benchmark-app snatch-benchmark-browser \
 ```
 
 基準主機沒有 Docker，映像大小待量。GitHub Actions 的 Phase 1 工作流程會在建置後將兩個映像的大小寫入工作摘要。
+
+## Phase 1 Rust 正文擷取
+
+在 Devbox shell 內執行下列指令。macOS 需要 Command Line Tools，Linux 需要 C linker。`pnpm build:rust-extractor` 會用鎖定的 Rust 工具鏈建置本機平台的 release Node-API 模組。
+
+```sh
+pnpm build:rust-extractor
+pnpm --filter @snatch/ingest build
+pnpm --filter @snatch/api build
+addon="$PWD/packages/article-extractor/target/release/snatch_article.node"
+for round in 1 2 3 4 5; do
+  env -u SNATCH_RUST_EXTRACTOR node scripts/benchmark.mjs > "benchmark-typescript-$round.json" || break
+  SNATCH_RUST_EXTRACTOR="$addon" node scripts/benchmark.mjs > "benchmark-rust-$round.json" || break
+done
+```
+
+API 啟動時讀取 `SNATCH_RUST_EXTRACTOR`。設定值須為可信任的 `.node` 絕對路徑。解除設定並重啟 API 即可回到 TypeScript。模組載入失敗會中止啟動，執行失敗會記錄錯誤並交由既有工作重試機制處理。若靜態頁的擷取結果只有標題，ingest 仍會嘗試 Chromium，渲染後的 HTML 也交給已選定的擷取器。`sanitizeContent` 的呼叫者繼續使用 TypeScript。
+
+`packages/article-extractor` 的 `extract_article(&str, &Url)` 接收解碼後的 HTML 和最終 URL。預設可當 Rust library 使用，`node` feature 提供 Node-API 入口。HTTP 位元組仍由 ingest 根據 BOM、HTTP charset、HTML meta charset 或預設編碼解碼。benchmark 的 JSON 會標示 `extractor`，Rust 在 App 行程內執行，CPU 與 RSS 都計入 `app` 和 `combined`。
+
+### 輸出差異
+
+兩版 ingest 使用同一組合成中英文文章與本機 Chromium 測試。測試核對標題、正文、相對連結、圖片、表格內容、程式碼與安全過濾。Rust library 測試另涵蓋 5 MiB 輸入和輸出限制、35,000 元素上限、深層巢狀和表格轉換的擴張上限。
+
+| 項目 | 觀察 |
+| --- | --- |
+| 標題和正文 | 合成文章保留標題和正文。正文候選和 HTML wrapper 由各自的 Readability 實作決定。 |
+| 連結和圖片 | 兩版以最終 URL 解析相對位置，忽略頁面提供的 `<base>`，移除非 HTTP(S) 及含帳密的 URL。安全屬性和屬性順序可能不同。 |
+| 程式碼和字面 HTML | 測試中的程式碼保留縮排和內含的波浪線。Turndown 用 HTML 實體表示字面標籤，htmd 用 Markdown 反斜線。 |
+| 表格 | 兩版 HTML 保留表格和儲存格。Turndown 的 Markdown 攤平表格內容，htmd 對測試中有表頭的簡單表格產生 GFM 表格。複雜表格的 Markdown 版面可能改變。 |
+| 限制 | Rust 提早拒絕深層巢狀和預估轉換過大的不規則表格。解碼後的 UTF-8 也受 5 MiB 限制。超限時回傳無正文結果。 |
+
+### Release 量測
+
+以 `5115d3bfbdafcad68fd166ebe90acee18105d45f` 的程式執行。主機是 Mac16,10，arm64，10 個邏輯核心，Darwin 27.2.0。兩版使用 Node.js 24.24.0 和 Playwright 1.66.0，Rust 使用 rustc 1.101.0 release。先建置，再交錯執行 TypeScript 和 Rust 各五輪，使用同一組 Phase 0 場景。各輪起始的 1 分鐘 load average 為 2.1 至 5.8。全部十輪均通過六個場景的驗證，共驗證 6,130 個工作單位，失敗數為 0。120 篇全文各只向 fixture 取一次，動態頁面也查驗 JavaScript 請求及讀回的 HTML、Markdown。
+
+| 指標 | TypeScript 中位數（範圍） | Rust 中位數（範圍） |
+| --- | ---: | ---: |
+| 閒置 App RSS（MiB） | 259.2 (255.9 至 264.7) | 261.8 (256.6 至 265.5) |
+| 批次全文總時間（ms） | 7,468.9 (7,447.8 至 7,511.3) | 6,983.7 (6,937.9 至 7,005.7) |
+| 批次全文佇列 P95（ms） | 7,334.1 (7,321.3 至 7,390.6) | 6,847.6 (6,801.3 至 6,876.9) |
+| 批次全文 App CPU（ms） | 1,260 (1,220 至 1,320) | 450 (410 至 530) |
+| 批次全文 App RSS（MiB） | 461.0 (378.5 至 472.3) | 318.0 (304.1 至 321.4) |
+| 批次全文合計 RSS（MiB） | 709.3 (572.2 至 720.5) | 566.8 (553.6 至 570.6) |
+| 動態頁面合計 RSS（MiB） | 861.9 (759.9 至 883.5) | 694.4 (598.8 至 704.5) |
+| 並行讀取 API P95（ms） | 5.8 (4.8 至 6.1) | 6.5 (5.8 至 8.1) |
+
+Rust 在合成批次全文場景的 App CPU 少 64%，總時間少 6.5%。額外執行一次 1,200 篇同型合成文章的 Node CPU profile，並驗證每篇都有輸出。TypeScript 的主要取樣點在 JSDOM 和 GC。V8 profiler 將 Rust 擷取的同步工作歸到 Node-API 呼叫處，未辨識 Rust 內部熱點。端到端仍包含 SQLite 工作者的排程等待、HTTP、寫入和輪詢。App CPU 中位數相差 810 ms，總時間中位數相差約 485 ms。
+
+Rust 閒置 App RSS 中位數比 260 MiB 預算高 1.8 MiB，兩版範圍重疊。Rust 其餘列入預算的中位數均在上限內。並行讀取的 API P95 範圍重疊。未驗證真實文章分布、Linux release 建置及 Docker 映像大小。本機 macOS 的 release 模組為 3,504,384 bytes。
