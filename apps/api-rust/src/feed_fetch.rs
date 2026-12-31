@@ -4,7 +4,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use snatch_article::{
     feed_html,
     feed_xml::{self, FEED_LIMIT, Feed},
-    transport::{HopHead, HttpClient, PinnedRequest, ReadMethod, TransferBudget},
+    transport::{HopHead, HopResponse, HttpClient, PinnedRequest, RequestMethod, TransferBudget},
 };
 use tokio::{io::AsyncWrite, net::lookup_host, time::timeout};
 use url::{Host, Url};
@@ -144,7 +144,7 @@ impl ResourceTransport {
                     PinnedRequest {
                         url: url.clone(),
                         addresses,
-                        method: ReadMethod::Get,
+                        method: RequestMethod::Get,
                         headers: HeaderMap::new(),
                         limit,
                     },
@@ -180,6 +180,36 @@ pub async fn webhook_destination(url: &Url, api_port: u16) -> Option<()> {
 
 pub async fn fetch_destination(url: &Url, api_port: u16) -> Option<()> {
     validate_destination(url, api_port, "ALLOW_PRIVATE_FETCH").await
+}
+
+pub async fn post_resource(
+    url: Url,
+    headers: HeaderMap,
+    body: Vec<u8>,
+    limit: usize,
+    api_port: u16,
+) -> io::Result<HopResponse> {
+    if url.as_str().encode_utf16().count() > 8192 {
+        return Err(blocked());
+    }
+    let guard = DestinationGuard::new(api_port, "ALLOW_PRIVATE_FETCH").ok_or_else(blocked)?;
+    timeout(FETCH_TIMEOUT, async {
+        let addresses = guard.targets(&url, &mut None).await?;
+        CLIENT
+            .read(
+                PinnedRequest {
+                    url,
+                    addresses,
+                    method: RequestMethod::Post(body.into()),
+                    headers,
+                    limit,
+                },
+                &TransferBudget::new(limit),
+            )
+            .await
+    })
+    .await
+    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
 }
 
 async fn validate_destination(url: &Url, api_port: u16, private_flag: &str) -> Option<()> {

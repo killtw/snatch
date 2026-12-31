@@ -41,7 +41,7 @@ impl RustHttpClient {
         budget: &RustTransferBudget,
         signal: AbortSignal,
     ) -> Result<PromiseRaw<'env, HopOutput>> {
-        use crate::transport::{PinnedRequest, ReadMethod};
+        use crate::transport::{PinnedRequest, RequestMethod};
         use hyper::header::{HeaderMap, HeaderName, HeaderValue};
         use tokio_util::sync::CancellationToken;
 
@@ -66,9 +66,9 @@ impl RustHttpClient {
             headers,
             limit: input.limit as usize,
             method: if input.head {
-                ReadMethod::Head
+                RequestMethod::Head
             } else {
-                ReadMethod::Get
+                RequestMethod::Get
             },
         };
         let client = self.0.clone();

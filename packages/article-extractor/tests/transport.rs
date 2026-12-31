@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use rcgen::generate_simple_self_signed;
-use snatch_article::transport::{HttpClient, PinnedRequest, ReadMethod, TransferBudget};
+use snatch_article::transport::{HttpClient, PinnedRequest, RequestMethod, TransferBudget};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpListener,
@@ -25,7 +25,7 @@ fn request(url: String) -> PinnedRequest {
     PinnedRequest {
         url: Url::parse(&url).unwrap(),
         addresses: vec!["127.0.0.1".parse().unwrap()],
-        method: ReadMethod::Get,
+        method: RequestMethod::Get,
         headers: Default::default(),
         limit: 128,
     }

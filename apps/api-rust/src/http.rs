@@ -27,7 +27,7 @@ use crate::book_upload::{self, StagedBook, UploadError};
 use crate::books::{self, AssetVariant, BookStorage, Progress, ProgressUpdate};
 use crate::email::{Email, EmailConfig, MailgunDelivery, MailgunForm, StoreEmail};
 
-use crate::ai::{self, SaveError, Settings};
+use crate::ai::{self, Action, JobKind, SaveError, Settings};
 use crate::items::{
     self, ItemPatch, ItemQuery, MarkReadScope, decode_component, filter_text, parse_id,
 };
@@ -153,6 +153,8 @@ enum AiRoute {
     Config,
     SaveConfig,
     Item(String),
+    Generate(String, JobKind),
+    Ask(String),
 }
 
 impl AiRoute {
@@ -174,6 +176,19 @@ impl AiRoute {
                 if !id.is_empty() && segments.next().is_none() =>
             {
                 Some(Self::Item(decode_component(id).into_owned()))
+            }
+            (&Method::POST, "items", Some(id)) if can_write && !id.is_empty() => {
+                let action = decode_component(segments.next()?);
+                if segments.next().is_some() {
+                    return None;
+                }
+                let id = decode_component(id).into_owned();
+                match action.as_ref() {
+                    "summary" => Some(Self::Generate(id, JobKind::Summary)),
+                    "tags" => Some(Self::Generate(id, JobKind::Tags)),
+                    "ask" => Some(Self::Ask(id)),
+                    _ => None,
+                }
             }
             _ => None,
         }
@@ -1513,7 +1528,16 @@ async fn ai_request(auth: Auth, route: AiRoute, request: Request, api_port: u16)
     }
     let body = match to_bytes(body, API_BODY_LIMIT).await {
         Ok(body) => body,
-        Err(error) => return body_error(&error, INVALID),
+        Err(error) => {
+            return body_error(
+                &error,
+                if matches!(route, AiRoute::Ask(_)) {
+                    "Enter a question"
+                } else {
+                    INVALID
+                },
+            );
+        }
     };
     let json_content = is_json(&parts.headers);
     let actor = match tokio::task::spawn_blocking({
@@ -1526,8 +1550,46 @@ async fn ai_request(auth: Auth, route: AiRoute, request: Request, api_port: u16)
         Ok(Ok(None)) => return api_error(StatusCode::UNAUTHORIZED, "Authentication required"),
         _ => return internal_error(),
     };
-    if !matches!(route, AiRoute::Item(_)) && !matches!(actor, Actor::Member(_)) {
+    let allowed = match (&route, &actor) {
+        (AiRoute::Config | AiRoute::SaveConfig, _) => matches!(actor, Actor::Member(_)),
+        (
+            AiRoute::Generate(..) | AiRoute::Ask(_),
+            Actor::Token {
+                scope: Scope::ReadOnly,
+                ..
+            },
+        ) => false,
+        _ => true,
+    };
+    if !allowed {
         return api_error(StatusCode::FORBIDDEN, "Insufficient permission");
+    }
+
+    if let AiRoute::Generate(id, _) | AiRoute::Ask(id) = &route {
+        let Some(id) = parse_id(id) else {
+            return api_error(StatusCode::NOT_FOUND, "Item not found");
+        };
+        let action = match route {
+            AiRoute::Generate(_, kind) => Action::Generate {
+                kind,
+                force: matches!(kind, JobKind::Summary)
+                    && parse_json(&body)
+                        .and_then(|input| input.get("force").and_then(Value::as_bool))
+                        == Some(true),
+            },
+            AiRoute::Ask(_) => {
+                let input = json_content.then(|| parse_json(&body)).flatten();
+                let Some(action) = input.as_ref().and_then(Action::ask) else {
+                    return api_error(StatusCode::BAD_REQUEST, "Enter a question");
+                };
+                action
+            }
+            _ => unreachable!(),
+        };
+        return match ai::run(auth, actor.tenant_id().to_owned(), id, action, api_port).await {
+            Ok(value) => Json(value).into_response(),
+            Err(error) => api_error(error.status, error.message),
+        };
     }
 
     if matches!(route, AiRoute::SaveConfig) {
@@ -1594,7 +1656,7 @@ async fn ai_request(auth: Auth, route: AiRoute, request: Request, api_port: u16)
                     Err(_) => failed(),
                 }
             }
-            AiRoute::SaveConfig => unreachable!(),
+            AiRoute::SaveConfig | AiRoute::Generate(..) | AiRoute::Ask(_) => unreachable!(),
         }
     })
     .await

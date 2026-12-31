@@ -9,7 +9,7 @@ use std::{
 
 use async_compression::tokio::bufread::{BrotliDecoder, GzipDecoder, ZlibDecoder};
 use futures_util::StreamExt;
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Full};
 use hyper::{
     Request, StatusCode, Uri,
     body::{Bytes, Incoming},
@@ -34,16 +34,16 @@ use url::{Host, Url};
 
 const USER_AGENT: &str = "Mozilla/5.0 (compatible; Snatch Reader/1.0)";
 
-#[derive(Clone, Copy)]
-pub enum ReadMethod {
+pub enum RequestMethod {
     Get,
     Head,
+    Post(Bytes),
 }
 
 pub struct PinnedRequest {
     pub url: Url,
     pub addresses: Vec<IpAddr>,
-    pub method: ReadMethod,
+    pub method: RequestMethod,
     pub headers: HeaderMap,
     pub limit: usize,
 }
@@ -170,12 +170,14 @@ impl HttpClient {
         let target: Uri = url[url::Position::BeforePath..url::Position::AfterQuery]
             .parse()
             .map_err(io::Error::other)?;
-        let mut outgoing = Request::new(Empty::<Bytes>::new());
-        *outgoing.uri_mut() = target;
-        *outgoing.method_mut() = match request.method {
-            ReadMethod::Get => hyper::Method::GET,
-            ReadMethod::Head => hyper::Method::HEAD,
+        let (method, body) = match request.method {
+            RequestMethod::Get => (hyper::Method::GET, Bytes::new()),
+            RequestMethod::Head => (hyper::Method::HEAD, Bytes::new()),
+            RequestMethod::Post(body) => (hyper::Method::POST, body),
         };
+        let mut outgoing = Request::new(Full::new(body));
+        *outgoing.uri_mut() = target;
+        *outgoing.method_mut() = method;
         *outgoing.headers_mut() = request.headers;
         outgoing.headers_mut().insert(
             header::HOST,
@@ -232,7 +234,7 @@ async fn connect(addresses: &[IpAddr], port: u16) -> io::Result<TcpStream> {
 
 async fn read_http(
     stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    request: Request<Empty<Bytes>>,
+    request: Request<Full<Bytes>>,
     limit: usize,
     budget: &TransferBudget,
     output: &mut (impl AsyncWrite + Unpin),
@@ -245,6 +247,7 @@ async fn read_http(
         .map_err(io::Error::other)?;
     let _connection = AbortOnDropHandle::new(tokio::spawn(connection));
     let head = request.method() == hyper::Method::HEAD;
+    let post = request.method() == hyper::Method::POST;
     let (parts, body) = sender
         .send_request(request)
         .await
@@ -255,7 +258,7 @@ async fn read_http(
             .headers
             .get(header::LOCATION)
             .is_some_and(|value| !value.is_empty());
-    if !redirect {
+    if !redirect && (!post || parts.status.is_success()) {
         read_body(
             body,
             &parts.headers,

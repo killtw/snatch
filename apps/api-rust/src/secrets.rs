@@ -43,4 +43,24 @@ impl Sealer {
         let envelope = [iv.as_slice(), tag.as_ref(), ciphertext.as_slice()].concat();
         Ok(BASE64.encode(&envelope))
     }
+
+    pub fn open(&self, sealed: &str, context: &str) -> Result<String, SecretError> {
+        let envelope = BASE64
+            .decode(sealed.as_bytes())
+            .map_err(|_| SecretError::InvalidKey)?;
+        let (iv, rest) = envelope
+            .split_at_checked(12)
+            .ok_or(SecretError::InvalidKey)?;
+        let (tag, ciphertext) = rest.split_at_checked(16).ok_or(SecretError::InvalidKey)?;
+        let mut buffer = [ciphertext, tag].concat();
+        let plaintext = self
+            .0
+            .open_in_place(
+                Nonce::try_assume_unique_for_key(iv).map_err(|_| SecretError::InvalidKey)?,
+                Aad::from(context),
+                &mut buffer,
+            )
+            .map_err(|_| SecretError::InvalidKey)?;
+        String::from_utf8(plaintext.to_vec()).map_err(|_| SecretError::InvalidKey)
+    }
 }
