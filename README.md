@@ -98,6 +98,10 @@ To switch back to Node, unset `SNATCH_RUST_OUTBOUND_WORKER` and restart with the
 
 ## AI
 
+Run 'pnpm build:rust-migrations' in Devbox to build 'packages/sqlite-migrations/target/release/snatch-ai-worker'. To opt in on a file-backed database, set 'SNATCH_RUST_AI_WORKER' to its absolute path before starting the API. For Compose, mount an executable built for the container's platform and set the variable to its path inside the container using a Compose override.
+
+Rust claims background jobs and records results and retries in SQLite. Node starts the worker only when a job appears due or its outcome needs recording. Node handles manual requests, reads provider settings, and calls the provider outside the job transactions. To switch back to Node, unset 'SNATCH_RUST_AI_WORKER' and restart with the same database. Both backends can reclaim expired automatic leases.
+
 Set `APP_ENCRYPTION_KEY` to the base64 encoding of 32 random bytes before saving provider credentials or creating webhook targets. Keep this key with your deployment secrets and back it up separately from the data volume. Changing it makes existing encrypted credentials unreadable.
 
 In Settings, enter the provider's OpenAI-compatible base URL, chat model and API key. Use HTTPS when supplying a key. HTTP with a key is supported only on literal loopback with private fetch enabled. Open an item and expand its AI panel to summarize it, ask a question or request tags. These actions send item content to your configured provider. Enable the inbox automation settings to run summary or tag jobs when an item enters Inbox.

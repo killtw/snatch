@@ -8,12 +8,21 @@ type Target = { tenantId: string; itemId: string; kind: JobKind; token: string }
 type Claim = Target & { automatic: boolean; attempts: number };
 type Article = ArticleText & { status: string; location: string };
 type Result = { summary: string } | { tags: string[] };
+type Disposition = 'drop' | 'retry' | 'superseded';
+export type AiJobQueue = {
+  claim: () => Promise<Claim | null>;
+  complete: (job: Claim, revision: string, result: Result) => Promise<boolean>;
+  discard: (job: Claim, disposition: Disposition) => Promise<void>;
+};
 export type ItemAi = { summary: string | null; tags: string[]; pending?: boolean };
 
 const maxAttempts = 3;
 const leaseSeconds = 90;
 const targetWhere = 'tenant_id = $1 AND item_id = $2 AND kind = $3';
 const claimWhere = targetWhere + ' AND lease_token = $4';
+const currentClaim = claimWhere + ' AND lease_until > now() ' +
+  'AND EXISTS (SELECT 1 FROM ai_configs WHERE tenant_id = $1 AND revision = $5)';
+const due = 'automatic AND available_at <= now() AND (lease_until IS NULL OR lease_until <= now())';
 const targetParams = ({ tenantId, itemId, kind, token }: Target) => [tenantId, itemId, kind, token];
 const readArticle = async (db: Database, tenantId: string, itemId: string) => {
   const { rows: [item] } = await db.query<Article>(
@@ -64,11 +73,9 @@ async function generate(job: Claim, article: ArticleText, config: AiConfig): Pro
   return { tags: parseTags(await chat(tenantId, config, article, 'tags')) };
 }
 
-async function complete(db: Database, job: Claim, config: AiConfig, result: Result) {
+async function complete(db: Database, job: Claim, revision: string, result: Result) {
   return transaction(db, async (client) => {
-    const current = await readConfig(client, job.tenantId);
-    if (!current || current.revision !== config.revision) return false;
-    const { rowCount } = await client.query('DELETE FROM ai_jobs WHERE ' + claimWhere + ' AND lease_until > now()', targetParams(job));
+    const { rowCount } = await client.query('DELETE FROM ai_jobs WHERE ' + currentClaim, [...targetParams(job), revision]);
     if (!rowCount) return false;
     const [column, value] = 'summary' in result ? ['summary', result.summary] : ['suggested_tags', result.tags];
     await client.query(
@@ -80,8 +87,9 @@ async function complete(db: Database, job: Claim, config: AiConfig, result: Resu
   });
 }
 
-async function discard(db: Database, job: Claim, retry: boolean, superseded = false) {
-  if (job.automatic && (superseded || (retry && job.attempts < maxAttempts))) {
+async function discard(db: Database, job: Claim, disposition: Disposition) {
+  const superseded = disposition === 'superseded';
+  if (job.automatic && (superseded || (disposition === 'retry' && job.attempts < maxAttempts))) {
     await db.query(
       'UPDATE ai_jobs SET lease_token = NULL, lease_until = NULL, ' +
       "available_at = strftime('%Y-%m-%dT%H:%M:%f000Z', now(), $5 || ' seconds'), " +
@@ -92,6 +100,8 @@ async function discard(db: Database, job: Claim, retry: boolean, superseded = fa
     await db.query('DELETE FROM ai_jobs WHERE ' + claimWhere, targetParams(job));
   }
 }
+
+const failureDisposition = (error: unknown) => error instanceof AiError && error.retry ? 'retry' : 'drop';
 
 export async function manualAi(db: Database, tenantId: string, itemId: string, kind: JobKind, force = false) {
   const job: Claim = { tenantId, itemId, kind, token: randomUUID(), automatic: false, attempts: 1 };
@@ -120,11 +130,11 @@ export async function manualAi(db: Database, tenantId: string, itemId: string, k
   try {
     result = await generate(job, planned.item, planned.config);
   } catch (error) {
-    await discard(db, job, error instanceof AiError && error.retry);
+    await discard(db, job, failureDisposition(error));
     throw error;
   }
-  if (!await complete(db, job, planned.config, result)) {
-    await discard(db, job, false, true);
+  if (!await complete(db, job, planned.config.revision, result)) {
+    await discard(db, job, 'superseded');
     throw new AiError('Item or AI settings changed during generation', 409);
   }
   return result;
@@ -136,31 +146,44 @@ export async function askAi(db: Database, tenantId: string, itemId: string, ques
   return chat(tenantId, config, item, 'ask', question);
 }
 
-export async function workAi(db: Database): Promise<boolean> {
+export async function hasDueAiJob(db: Database) {
+  const { rowCount } = await db.query('SELECT 1 FROM ai_jobs WHERE ' + due + ' LIMIT 1');
+  return rowCount > 0;
+}
+
+async function claimAiJob(db: Database): Promise<Claim | null> {
   const token = randomUUID();
   const { rows: [job] } = await db.query<Claim>(
     "UPDATE ai_jobs SET lease_token = $1, lease_until = strftime('%Y-%m-%dT%H:%M:%f000Z', now(), $2 || ' seconds'), " +
     'attempts = attempts + 1 WHERE (tenant_id, item_id, kind) = (SELECT tenant_id, item_id, kind FROM ai_jobs ' +
-    'WHERE automatic AND available_at <= now() AND (lease_until IS NULL OR lease_until <= now()) ' +
+    'WHERE ' + due + ' ' +
     'ORDER BY available_at, tenant_id, item_id, kind LIMIT 1) ' +
     'RETURNING tenant_id AS "tenantId", item_id AS "itemId", kind, automatic, attempts, lease_token AS token',
     [token, leaseSeconds],
   );
+  return job ?? null;
+}
+
+export async function workAi(db: Database, queue: AiJobQueue = {
+  claim: () => claimAiJob(db),
+  complete: (job, revision, result) => complete(db, job, revision, result),
+  discard: (job, disposition) => discard(db, job, disposition),
+}): Promise<boolean> {
+  const job = await queue.claim();
   if (!job) return false;
 
   const config = await readConfig(db, job.tenantId);
   const item = await readArticle(db, job.tenantId, job.itemId);
   if (!item || !config?.baseUrl || item.status !== 'ready' || !item.markdown.trim() || !enabled(job, item, config) || job.attempts > maxAttempts) {
-    await discard(db, job, false);
+    await queue.discard(job, 'drop');
     return true;
   }
   const { rowCount } = await db.query(
-    'SELECT 1 FROM ai_jobs WHERE ' + claimWhere + ' AND lease_until > now() ' +
-    'AND EXISTS (SELECT 1 FROM ai_configs WHERE tenant_id = $1 AND revision = $5)',
+    'SELECT 1 FROM ai_jobs WHERE ' + currentClaim,
     [...targetParams(job), config.revision],
   );
   if (!rowCount) {
-    await discard(db, job, false, true);
+    await queue.discard(job, 'superseded');
     return true;
   }
   let result: Result;
@@ -168,9 +191,9 @@ export async function workAi(db: Database): Promise<boolean> {
     result = await generate(job, item, config);
   } catch (error) {
     if (!(error instanceof AiError)) throw error;
-    await discard(db, job, error.retry);
+    await queue.discard(job, failureDisposition(error));
     return true;
   }
-  if (!await complete(db, job, config, result)) await discard(db, job, false, true);
+  if (!await queue.complete(job, config.revision, result)) await queue.discard(job, 'superseded');
   return true;
 }

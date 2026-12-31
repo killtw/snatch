@@ -1,27 +1,37 @@
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { workAi } from '../src/ai.js';
+import { createRustAiQueue } from '../src/ai-rust.js';
 import { createApp } from '../src/app.js';
 import { createSession, createToken } from '../src/auth.js';
 import { Database, migrate } from '../src/db.js';
 import { workOne } from '../src/worker.js';
 
-test('BYOK with SQLite and an OpenAI-compatible HTTP provider', { timeout: 20_000 }, async (t) => {
+const runner = process.env.SNATCH_RUST_AI_WORKER;
+
+test('BYOK with SQLite and an OpenAI-compatible HTTP provider (' + (runner ? 'Rust' : 'Node') + ')', { timeout: 20_000 }, async (t) => {
   const previousAllowPrivate = process.env.ALLOW_PRIVATE_FETCH;
-  const previousMasterKey = process.env.APP_ENCRYPTION_KEY;
   const masterKey = randomBytes(32).toString('base64');
   process.env.APP_ENCRYPTION_KEY = masterKey;
   t.after(() => {
     if (previousAllowPrivate === undefined) delete process.env.ALLOW_PRIVATE_FETCH;
     else process.env.ALLOW_PRIVATE_FETCH = previousAllowPrivate;
-    if (previousMasterKey === undefined) delete process.env.APP_ENCRYPTION_KEY;
-    else process.env.APP_ENCRYPTION_KEY = previousMasterKey;
+    delete process.env.APP_ENCRYPTION_KEY;
   });
-  const db = new Database(':memory:');
-  t.after(() => db.end());
+  const dir = runner ? await mkdtemp(join(tmpdir(), 'snatch-ai-')) : undefined;
+  const db = new Database(dir ? join(dir, 'snatch.db') : ':memory:');
+  t.after(async () => {
+    await db.end();
+    if (dir) await rm(dir, { recursive: true, force: true });
+  });
   await migrate(db);
+  const queue = runner ? createRustAiQueue(db, runner) : undefined;
+  const work = () => workAi(db, queue);
 
   type Call = { url: string; authorization?: string; body: {
     model: string; messages: [{ content: string }, { content: string }];
@@ -76,8 +86,8 @@ test('BYOK with SQLite and an OpenAI-compatible HTTP provider', { timeout: 20_00
     assert.equal(res.status, status, JSON.stringify(payload));
     return payload as T;
   }
-  async function item(markdown: string, opts: { tenantId?: string; location?: string; pending?: boolean } = {}) {
-    const id = randomUUID();
+  async function item(markdown: string, opts: { id?: string; tenantId?: string; location?: string; pending?: boolean } = {}) {
+    const id = opts.id ?? randomUUID();
     await db.query(
       'INSERT INTO items (tenant_id, id, url, title, markdown, location, status) VALUES ($1, $2, $3, $4, $5, $6, $7)',
       [opts.tenantId ?? a.tenantId, id, 'https://notes.example.test', 'Notes', markdown, opts.location ?? 'inbox', opts.pending ? 'pending' : 'ready'],
@@ -131,7 +141,7 @@ test('BYOK with SQLite and an OpenAI-compatible HTTP provider', { timeout: 20_00
     const id = await item('Selected article ' + 'x'.repeat(18_000) + ' beyond the bound');
     const path = itemPath(id);
     await item('Other private article', { tenantId: b.tenantId });
-    assert.equal(await workAi(db), false);
+    assert.equal(await work(), false);
     assert.deepEqual(await json(request(path)), { summary: null, tags: [] });
     await json(request(path, 'GET', undefined, b.cookie), 404);
     await json(request(path + '/summary', 'POST', undefined, b.cookie), 404);
@@ -174,35 +184,35 @@ test('BYOK with SQLite and an OpenAI-compatible HTTP provider', { timeout: 20_00
     const feed = await item('Feed article', { location: 'feed' });
     const later = await item('Later article', { location: 'later' });
     const pending = await item('', { pending: true });
-    assert.equal(await workAi(db), false);
+    assert.equal(await work(), false);
     assert.equal(calls.length, before);
 
     const started = Promise.withResolvers<void>();
     const response = Promise.withResolvers<unknown>();
     requests.push(() => { started.resolve(); return response.promise; });
     await json(request('/items/' + feed, 'PATCH', { location: 'inbox' }));
-    const task = workAi(db);
+    const task = Promise.all([work(), work()]);
     await Promise.race([started.promise, task.then(() => assert.fail('worker did not send an Inbox request'))]);
     try {
-      assert.equal(await workAi(db), false);
+      assert.equal(await work(), false);
       await json(request(itemPath(feed) + '/summary', 'POST'), 409);
       await json(request('/items/' + feed, 'PATCH', { location: 'feed' }));
     } finally {
       response.resolve({ choices: [{ message: { content: 'Stale summary' } }] });
-      await task;
+      assert.deepEqual((await task).sort(), [false, true]);
     }
     assert.deepEqual(await json(request(itemPath(feed))), { summary: null, tags: [] });
-    assert.equal(await workAi(db), false);
+    assert.equal(await work(), false);
     assert.equal(calls.length, before + 1);
 
     await json(request('/items/' + pending + '/paste', 'POST', { text: 'Now ready' }));
-    assert.equal(await workAi(db), true);
-    assert.equal(await workAi(db), false);
+    assert.equal(await work(), true);
+    assert.equal(await work(), false);
     assert.deepEqual(await json(request(itemPath(pending))), { summary: 'A fixture summary', tags: [] });
     await json(request(configPath, 'PUT', { ...settings, autoTag: true }));
     await json(request('/items/' + later, 'PATCH', { location: 'inbox' }));
-    assert.equal(await workAi(db), true);
-    assert.equal(await workAi(db), false);
+    assert.equal(await work(), true);
+    assert.equal(await work(), false);
     assert.deepEqual(await json(request(itemPath(later))), { summary: null, tags: ['topic', 'reading'] });
   });
 
@@ -241,15 +251,89 @@ test('BYOK with SQLite and an OpenAI-compatible HTTP provider', { timeout: 20_00
     const before = calls.length;
     for (let attempt = 1; attempt <= 3; attempt++) {
       requests.push(() => 429);
-      assert.equal(await workAi(db), true);
+      assert.equal(await work(), true);
       assert.equal(calls.length, before + attempt);
-      assert.equal(await workAi(db), false);
+      assert.equal(await work(), false);
       if (attempt < 3) {
         assert.deepEqual(await json(request(path)), { summary: null, tags: [], pending: true });
         await db.query('UPDATE ai_jobs SET available_at = now() WHERE tenant_id = $1 AND item_id = $2', [a.tenantId, id]);
       }
     }
     assert.deepEqual(await json(request(path)), { summary: null, tags: [] });
+    await json(request(configPath, 'PUT', settings));
+  });
+
+  await t.test('expired leases reject late results before and after a worker takes over', async () => {
+    await json(request(configPath, 'PUT', { ...settings, autoSummarize: true }));
+    const nodeWork = () => workAi(db);
+    const cases = [
+      { first: work, next: nodeWork, reclaimFirst: false },
+      { first: work, next: nodeWork, reclaimFirst: true },
+      ...(runner ? [{ first: nodeWork, next: work, reclaimFirst: true }] : []),
+    ];
+    for (const { first, next, reclaimFirst } of cases) {
+      const id = await item('Article with an expired lease');
+      const path = itemPath(id);
+      await item('Other tenant has the same item ID', { id, tenantId: b.tenantId });
+      const started = Promise.withResolvers<void>();
+      const response = Promise.withResolvers<unknown>();
+      const before = calls.length;
+      requests.push(() => { started.resolve(); return response.promise; });
+      const task = first();
+      const takeover = Promise.withResolvers<void>();
+      const replacement = Promise.withResolvers<unknown>();
+      let nextTask: Promise<boolean> | undefined;
+      try {
+        await Promise.race([started.promise, task.then(() => assert.fail('first worker did not reach provider'))]);
+        await db.query("UPDATE ai_jobs SET lease_until = '2000-01-01T00:00:00.000000Z' WHERE tenant_id = $1 AND item_id = $2", [a.tenantId, id]);
+        if (reclaimFirst) {
+          requests.push(() => { takeover.resolve(); return replacement.promise; });
+          nextTask = next();
+          await Promise.race([takeover.promise, nextTask.then(() => assert.fail('second worker did not reach provider'))]);
+        }
+        response.resolve({ choices: [{ message: { content: 'Late summary' } }] });
+        assert.equal(await task, true);
+        assert.deepEqual(await json(request(path)), { summary: null, tags: [], pending: true });
+        replacement.resolve({ choices: [{ message: { content: 'A fixture summary' } }] });
+        assert.equal(await (nextTask ?? next()), true);
+      } finally {
+        response.resolve(null);
+        replacement.resolve(null);
+        await Promise.all([task, nextTask]);
+      }
+      assert.deepEqual(await json(request(path)), { summary: 'A fixture summary', tags: [] });
+      assert.deepEqual(await json(request(path, 'GET', undefined, b.cookie)), { summary: null, tags: [] });
+      assert.equal(await work(), false);
+      assert.equal(calls.length, before + 2);
+    }
+    await json(request(configPath, 'PUT', settings));
+  });
+
+  await t.test('changing provider settings during background work resets the retry budget', async () => {
+    await json(request(configPath, 'PUT', { ...settings, autoSummarize: true }));
+    const id = await item('Article with changing provider settings');
+    const path = itemPath(id);
+    const started = Promise.withResolvers<void>();
+    const response = Promise.withResolvers<unknown>();
+    requests.push(() => { started.resolve(); return response.promise; });
+    const task = work();
+    await Promise.race([started.promise, task.then(() => assert.fail('worker did not reach provider'))]);
+    try {
+      await json(request(configPath, 'PUT', { ...settings, autoSummarize: true, chatModel: 'replacement-model' }));
+    } finally {
+      response.resolve({ choices: [{ message: { content: 'Superseded summary' } }] });
+      assert.equal(await task, true);
+    }
+    assert.deepEqual(await json(request(path)), { summary: null, tags: [], pending: true });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      requests.push(() => 429);
+      assert.equal(await work(), true);
+      assert.equal(calls.at(-1)?.body.model, 'replacement-model');
+      assert.equal(await work(), false);
+      await db.query('UPDATE ai_jobs SET available_at = now() WHERE tenant_id = $1 AND item_id = $2', [a.tenantId, id]);
+    }
+    assert.equal(await work(), true);
+    assert.deepEqual(await json(request(path)), { summary: 'A fixture summary', tags: [] });
     await json(request(configPath, 'PUT', settings));
   });
 
@@ -287,18 +371,31 @@ test('BYOK with SQLite and an OpenAI-compatible HTTP provider', { timeout: 20_00
     assert.ok(await workOne(db, async () => ({ status: 'ready', title: '', html: '', markdown: 'Revised story' })));
     assert.deepEqual(await json(request(path)), { summary: null, tags: [], pending: true });
     const start = calls.length;
-    assert.ok(await workAi(db));
-    assert.ok(await workAi(db));
-    assert.equal(await workAi(db), false);
+    assert.ok(await work());
+    assert.ok(await work());
+    assert.equal(await work(), false);
     const generated = calls.slice(start).map(({ body }) => JSON.parse(body.messages[1].content).article);
     assert.deepEqual(generated, ['Revised story', 'Revised story']);
     const saved = await json(request(path));
     assert.deepEqual(saved, { summary: 'A fixture summary', tags: ['topic', 'reading'] });
     await json(request(fetchPath, 'POST', { browserOnly: true }), 202);
-    assert.equal(await workAi(db), false);
+    assert.equal(await work(), false);
     assert.ok(await workOne(db, async () => ({ status: 'ready', title: '', html: '', markdown: 'Revised story' })));
-    assert.equal(await workAi(db), false);
+    assert.equal(await work(), false);
     assert.deepEqual(await json(request(path)), saved);
     assert.equal(calls.length, start + 2);
   });
+});
+
+test('idle AI polling does not launch the Rust executable', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'snatch-ai-idle-'));
+  const db = new Database(join(dir, 'snatch.db'));
+  t.after(async () => {
+    await db.end();
+    await rm(dir, { recursive: true, force: true });
+  });
+  await migrate(db);
+  const executable = join(dir, 'fail-if-launched');
+  await writeFile(executable, '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+  assert.equal(await workAi(db, createRustAiQueue(db, executable)), false);
 });

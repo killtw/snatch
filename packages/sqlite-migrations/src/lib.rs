@@ -7,6 +7,7 @@ use rusqlite::{
 };
 use uuid::Uuid;
 
+pub mod ai_jobs;
 pub mod ingestion;
 pub mod outbound;
 pub mod rss;
