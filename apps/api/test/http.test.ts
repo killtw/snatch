@@ -351,7 +351,7 @@ test('Rust and Node agree on tenant-scoped Reader queries in both database modes
   await seed(reader.tenantId, pdf, 'pdf', 'book', 'later', false, ['books']);
   await seed(other.tenantId, web, 'epub', 'Foreign book sharing an ID', 'later', false, ['private']);
   await seed(other.tenantId, foreign, 'rss', 'Foreign feed', 'feed', false, ['private'], { sourceId: source });
-  for (const [tenantId, itemId, author] of [[reader.tenantId, epub, 'Ada Writer'], [other.tenantId, web, 'Hidden Writer']]) {
+  for (const [tenantId, itemId, author] of [[reader.tenantId, epub, 'Ada Writer ÉLAN ΚΟΣ'], [other.tenantId, web, 'Hidden Writer']]) {
     await db.query("INSERT INTO ebooks (tenant_id, item_id, filename, byte_length, author) VALUES ($1, $2, 'test.epub', 1, $3)",
       [tenantId, itemId, author]);
   }
@@ -391,6 +391,7 @@ test('Rust and Node agree on tenant-scoped Reader queries in both database modes
   assert.deepEqual(ids(await compare('/items?tag=news&tag=private&q=%25', 200)), [rss]);
   assert.deepEqual(ids(await compare('/items?q=%2Fitem%2F' + pdf.toUpperCase(), 200)), [pdf]);
   assert.deepEqual(ids(await compare('/items?q=+aDa+WRITER+', 200, read)), [epub]);
+  assert.deepEqual(ids(await compare('/items?q=' + encodeURIComponent('élan κος'), 200, read)), [epub]);
   assert.deepEqual(await compare('/items?q=Hidden+Writer', 200), []);
   assert.deepEqual(ids(await compare('/items?sourceId=' + source, 200, write)), [foreign]);
   assert.deepEqual(await compare('/tags', 200, read), ['A+B', 'books', 'news']);

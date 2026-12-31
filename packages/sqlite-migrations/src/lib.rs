@@ -31,6 +31,16 @@ pub fn open_database(path: &Path) -> rusqlite::Result<Connection> {
 pub fn open_read_only_database(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.busy_timeout(Duration::from_secs(5))?;
+    conn.create_scalar_function(
+        "lower",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            Ok(ctx
+                .get::<Option<String>>(0)?
+                .map(|text| text.to_lowercase().replace('ς', "σ")))
+        },
+    )?;
     Ok(conn)
 }
 
