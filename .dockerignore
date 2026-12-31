@@ -11,6 +11,7 @@
 **/node_modules
 **/dist
 packages/article-extractor/target
+packages/sqlite-migrations/target
 **/.env*
 **/*.pfx
 **/*.key

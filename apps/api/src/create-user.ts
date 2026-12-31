@@ -14,7 +14,7 @@ async function main() {
 
   const db = new Database();
   try {
-    await migrate(db);
+    await migrate(db, process.env.SNATCH_RUST_MIGRATIONS);
     const member = await signup(db, input.data);
     if (!member) throw new Error('Email is already registered');
     console.log('Created Snatch account for ' + member.email);

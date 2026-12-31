@@ -22,7 +22,7 @@ async function main() {
   };
   const db = new Database();
   try {
-    await migrate(db);
+    await migrate(db, process.env.SNATCH_RUST_MIGRATIONS);
     if (config.singleUser) await seedAdmin(db, { email: process.env.ADMIN_EMAIL, password: process.env.ADMIN_PASSWORD });
   } catch (error) {
     await db.end();

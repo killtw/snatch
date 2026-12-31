@@ -22,6 +22,11 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: sudo apt-get update && sudo apt-get install -y poppler-utils
       - run: pnpm verify
+      - run: pnpm build:rust-migrations
+      - name: Verify SQLite migrations across Rust and Node
+        run: |
+          SNATCH_RUST_MIGRATIONS="$PWD/packages/sqlite-migrations/target/release/snatch-sqlite-migrations" \
+            pnpm --filter @snatch/api exec tsx --test test/sqlite-migrations.test.ts
       - name: Test Rust article extraction, feed parsing and transport
         working-directory: packages/article-extractor
         run: cargo test --locked

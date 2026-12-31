@@ -70,6 +70,12 @@ For an HTTPS reverse proxy, preserve the public Host header and overwrite X-Forw
 
 With signup disabled in multi-tenant mode, run `docker compose exec -T app node dist/create-user.js reader@example.org` with the new password on standard input. Signed-in users can create a PAT with `POST /api/tokens` and a JSON body containing `name` and `scope`. The response includes the token once. Use `GET /api/tokens` to list tokens and `DELETE /api/tokens/:id` to revoke one.
 
+### Try Rust SQLite migrations
+
+Run `pnpm build:rust-migrations` in Devbox with a stable Rust toolchain. Set `SNATCH_RUST_MIGRATIONS` to the absolute path of `packages/sqlite-migrations/target/release/snatch-sqlite-migrations` before starting the API or running `create-user`. The runner needs a file-backed database. The stock Compose image uses Node migrations. To opt in there, provide the executable for the container's platform and set the variable to its path inside the container.
+
+Both runners read the same SQL files and share `schema_migrations`. Rust applies all pending files on a dedicated connection in one write transaction. A runner error stops startup. Unset `SNATCH_RUST_MIGRATIONS` and restart to use the default Node runner with the same database. SQL migrations must leave transaction control to the runner.
+
 ## AI
 
 Set `APP_ENCRYPTION_KEY` to the base64 encoding of 32 random bytes before saving provider credentials or creating webhook targets. Keep this key with your deployment secrets and back it up separately from the data volume. Changing it makes existing encrypted credentials unreadable.
