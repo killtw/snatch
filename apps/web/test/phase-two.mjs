@@ -284,9 +284,13 @@ test('Inbox opening preserves unread items, explicit triage removes them, and so
 test('paging reaches older items and returns to the first page', async (t) => {
   const extraItems = Array.from({ length: 50 }, (_, i) => ({ ...baseItem, kind: 'web', id: String(i), title: 'Link ' + i }));
   const { page, listQueries } = await fixture(t, undefined, { extraItems });
+  const inbox = page.getByRole('complementary').getByRole('button', { name: 'Inbox' });
+  await page.getByText('50 unread', { exact: true }).waitFor();
+  assert.equal(await inbox.textContent(), 'Inbox');
   await page.getByRole('button', { name: 'Next page' }).click();
   await page.getByRole('button', { name: /PDF Test Book/ }).waitFor();
   assert.equal(listQueries.at(-1).get('offset'), '50');
+  assert.equal(await inbox.textContent(), 'Inbox');
   await page.getByRole('button', { name: 'Previous page' }).click();
   await page.getByRole('button', { name: /Link 49/ }).waitFor();
   assert.equal(listQueries.at(-1).get('offset'), '0');
@@ -614,6 +618,53 @@ test('Inbox keeps auto-read rows in order across navigation and polling until le
   await list.getByText('3 unread', { exact: true }).waitFor();
   assert.equal(await rows.count(), 3);
   assert.equal(await first.count(), 0);
+});
+
+test('Inbox polling keeps a retained middle row in its calendar group across a DST gap', async (t) => {
+  const older = { ...rssArticle, id: 'older', title: 'Older', createdAt: '2024-03-30T12:00:00Z' };
+  const middle = { ...rssArticle, id: 'middle', title: 'Middle', publishedAt: '2024-03-30T19:00:00Z' };
+  const latest = { ...rssArticle, id: 'latest', title: 'Latest', createdAt: '2024-03-31T01:05:00Z' };
+  const { page, items } = await fixture(t, undefined, { extraItems: [older, middle, latest] });
+  const session = await page.context().newCDPSession(page);
+  await session.send('Emulation.setTimezoneOverride', { timezoneId: 'America/Nuuk' });
+  await page.clock.setFixedTime(new Date('2024-03-31T01:30:00Z'));
+  await page.reload();
+  const list = page.getByRole('region', { name: 'Reading list' });
+  await list.getByRole('button', { name: 'Middle' }).click();
+  await list.getByText('5 unread').waitFor();
+  items.push({ ...latest, id: 'new', title: 'New' });
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await list.getByText('New', { exact: true }).waitFor();
+  assert.deepEqual((await list.locator('li strong').allTextContents()).slice(0, 4), ['New', 'Latest', 'Middle', 'Older']);
+  assert.deepEqual(await list.locator('h2').allTextContents(), ['Today', 'Yesterday']);
+});
+
+test('Unread uses filtered neighbors for toolbar and J/K navigation', async (t) => {
+  const stories = ['Last', 'Read', 'First'].map((title) => ({
+    ...baseItem, id: title, title, kind: 'web', location: 'feed', isRead: title === 'Read',
+  }));
+  const { page } = await fixture(t, undefined, { extraItems: stories });
+  const list = page.getByRole('region', { name: 'Reading list' });
+  const reader = page.getByRole('main');
+  await page.getByRole('complementary').getByRole('button', { name: 'Feed', exact: true }).click();
+  const read = list.getByRole('button', { name: 'Read', exact: true });
+  await read.waitFor();
+  await list.getByRole('button', { name: 'Unread', exact: true }).click();
+  assert.equal(await read.count(), 0);
+  await list.getByRole('button', { name: 'First', exact: true }).click();
+  const first = reader.getByRole('heading', { name: 'First' });
+  const last = reader.getByRole('heading', { name: 'Last' });
+  await first.waitFor();
+  await reader.getByRole('button', { name: 'Next item' }).click();
+  await last.waitFor();
+  await reader.getByRole('button', { name: 'Previous item' }).click();
+  await first.waitFor();
+  await page.keyboard.press('j');
+  await last.waitFor();
+  await page.keyboard.press('k');
+  await first.waitFor();
+  await list.getByRole('button', { name: 'All', exact: true }).click();
+  await read.waitFor();
 });
 
 test('search sends a literal substring and displays title, URL and book author matches', async (t) => {

@@ -40,13 +40,12 @@ const sourceGroups = [
   { kind: 'rss', name: 'RSS', icon: 'feed' },
   { kind: 'email', name: 'Newsletters', icon: 'mail' },
 ] as const;
-const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
-const timeFormat = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 
 function datedRows(items: ItemMetadata[], group: boolean) {
+  const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
+  const timeFormat = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
   const today = new Date();
-  const yesterday = new Date(today);
-  yesterday.setDate(today.getDate() - 1);
+  const yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1, 12);
   let lastDay: string | undefined;
   return items.map((entry) => {
     const timestamp = entry.publishedAt ?? entry.createdAt;
@@ -61,12 +60,21 @@ function datedRows(items: ItemMetadata[], group: boolean) {
   });
 }
 
-function mergeInboxRows(previous: ItemMetadata[], incoming: ItemMetadata[]) {
-  const rows = [...incoming];
-  previous.forEach((row, index) => {
-    if (row.isRead && !incoming.some(({ id }) => id === row.id)) rows.splice(index, 0, row);
+function mergeInboxRows(previous: ItemMetadata[], incoming: ItemMetadata[], sort: ItemSort) {
+  const rows = new Map(previous.filter((row) => row.isRead).map((row) => [row.id, row]));
+  for (const row of incoming) rows.set(row.id, row);
+  const merged = [...rows.values()];
+  const key = (row: ItemMetadata) => sort === 'title' ? row.title.toLowerCase().replaceAll('ς', 'σ') : row.publishedAt ?? row.createdAt;
+  const direction = sort === 'newest' ? -1 : 1;
+  merged.sort((a, b) => {
+    const left = key(a);
+    const right = key(b);
+    if (left === undefined) return right === undefined ? 0 : 1;
+    if (right === undefined) return -1;
+    if (left === right) return a.id < b.id ? -direction : direction;
+    return left < right ? -direction : direction;
   });
-  return rows.slice(0, pageSize + 1);
+  return merged.slice(0, pageSize + 1);
 }
 
 function useResource<T>(path: string | null, version: number, interval: number, onUnauthorized: () => void,
@@ -173,6 +181,8 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   const offset = pageOffsets[pageOffsets.length - 1];
   const inbox = !query && !filter.tag && !filter.sourceId && filter.location === 'inbox';
   const listScope = useMemo(() => ({}), [filter, sort, query, version, pageOffsets]);
+  const mergeRows = useCallback((previous: ItemMetadata[], incoming: ItemMetadata[]) =>
+    mergeInboxRows(previous, incoming, sort), [sort]);
   const params = new URLSearchParams();
   if (query) params.set('q', query);
   else if (filter.tag) params.set('tag', filter.tag);
@@ -185,7 +195,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   params.set('offset', String(offset));
   const itemsPath = '/items?' + params;
   const [list, updateList] = useResource<ItemMetadata[]>(itemsPath, version + listVersion,
-    !singlePane || panel === 'list' ? pendingPoll ? 2200 : 5000 : 0, ended, inbox ? listScope : undefined, inbox ? mergeInboxRows : undefined);
+    !singlePane || panel === 'list' ? pendingPoll ? 2200 : 5000 : 0, ended, inbox ? listScope : undefined, inbox ? mergeRows : undefined);
   const [detail, updateDetail] = useResource<Item>(id ? itemPath(id) : null, version + detailVersion, pendingPoll ? 2200 : 0, ended);
   const [tagList] = useResource<string[]>('/tags', version + tagsVersion, 0, ended);
   const [sourceList] = useResource<Source[]>('/feeds', version, 0, ended);
@@ -334,7 +344,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   const savePatch = useCallback(async (current: Item, value: Triage, autoRead = false) => {
     const rows = data(list);
     const retain = inbox && (autoRead || (current.isRead && value.tags !== undefined));
-    const retainedIndex = retain ? rows?.slice(0, pageSize).findIndex(({ id }) => id === current.id) ?? -1 : -1;
+    const retained = retain && rows?.slice(0, pageSize).some(({ id }) => id === current.id);
     const updated = await write<ItemMetadata>(itemPath(current.id) + '?fields=summary', 'PATCH', value);
     updateDetail((loaded) => ({ ...loaded, ...updated }));
     const visible = query ? !filter.sourceId || updated.location !== 'archive'
@@ -342,13 +352,9 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
       : filter.sourceId ? updated.location !== 'archive'
       : filter.location === 'inbox' ? !updated.isRead && ['inbox', 'feed'].includes(updated.location)
       : updated.location === filter.location;
-    if (retainedIndex >= 0 && updated.isRead && ['inbox', 'feed'].includes(updated.location)) {
-      updateList((loaded) => {
-        const index = loaded.findIndex(({ id }) => id === updated.id);
-        const next = loaded.filter((row) => row.id !== updated.id);
-        next.splice(index >= 0 && index < pageSize ? index : retainedIndex, 0, updated);
-        return next.slice(0, pageSize + 1);
-      });
+    if (retained && updated.isRead && ['inbox', 'feed'].includes(updated.location)) {
+      updateList((loaded) => loaded.some((row) => row.id === updated.id)
+        ? loaded.map((row) => row.id === updated.id ? updated : row) : mergeRows([updated], loaded));
     } else if (!rows || (visible && !rows.some((entry) => entry.id === updated.id))) {
       setListVersion((n) => n + 1);
     } else {
@@ -357,7 +363,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
       if (!visible && rows.length > pageSize) setListVersion((n) => n + 1);
     }
     if (value.tags && JSON.stringify(current.tags) !== JSON.stringify(updated.tags)) setTagsVersion((n) => n + 1);
-  }, [filter, query, inbox, list, updateDetail, updateList]);
+  }, [filter, query, inbox, list, mergeRows, updateDetail, updateList]);
 
   useEffect(() => {
     if (readOnOpen.current.id !== id) readOnOpen.current = { id, handled: false };
@@ -542,7 +548,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
       {!drawerLayout && searchBox}
       <nav>
         {sections.slice(0, 3).map(({ id, name }) => <button key={id} className="nav-item" aria-current={!query && filter.location === id ? 'page' : undefined} onClick={() => browse({ location: id })}><Icon name={id} size="small" />{name}
-          {inbox && id === 'inbox' && unreadCount > 0 && <span className="nav-count" aria-hidden="true">{unreadCount}</span>}
+          {inbox && id === 'inbox' && offset === 0 && data(list)?.length === items?.length && unreadCount > 0 && <span className="nav-count" aria-hidden="true">{unreadCount}</span>}
         </button>)}
         <h2 className="eyebrow">Sources</h2>
         <button className="nav-item" aria-current={!query && filter.location === 'feed' ? 'page' : undefined} onClick={() => browse({ location: 'feed' })}><Icon name="feed" size="small" />Feed</button>
