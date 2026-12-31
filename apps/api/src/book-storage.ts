@@ -7,7 +7,8 @@ import { pipeline } from 'node:stream/promises';
 import type { ReadableStream } from 'node:stream/web';
 
 export type BookFile = { size: number; stream: ReadableStream<Uint8Array> };
-export type BookAddress = { tenantId: string; id: string; variant: 'original' | 'cover' };
+export type BookIdentity = { tenantId: string; id: string };
+export type BookAddress = BookIdentity & ({ variant: 'original' } | { variant: 'cover'; key?: string });
 
 export interface StorageAdapter {
   get(address: BookAddress): Promise<BookFile | null>;
@@ -15,8 +16,15 @@ export interface StorageAdapter {
   remove(address: BookAddress): Promise<void>;
 }
 
-const objectPath = ({ tenantId, id, variant }: BookAddress) =>
-  resolve(process.env.STORAGE_DIR || '/data', 'books', tenantId, id, variant);
+const bookDirectory = ({ tenantId, id }: BookIdentity) =>
+  resolve(process.env.STORAGE_DIR || '/data', 'books', tenantId, id);
+
+const objectPath = (address: BookAddress) =>
+  resolve(bookDirectory(address), address.variant === 'cover' && address.key ? 'cover.' + address.key : address.variant);
+
+export async function removeBookFiles(book: BookIdentity) {
+  await rm(bookDirectory(book), { recursive: true, force: true });
+}
 
 export const bookStorage: StorageAdapter = {
   async get(address) {
@@ -34,7 +42,7 @@ export const bookStorage: StorageAdapter = {
     const pending = path + '.' + randomUUID();
     const source = Readable.fromWeb(file.stream);
     try {
-      await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+      if (address.variant === 'original') await mkdir(dirname(path), { recursive: true, mode: 0o700 });
       await pipeline(source, createWriteStream(pending, { flags: 'wx', mode: 0o600 }), { signal: AbortSignal.timeout(120_000) });
       await rename(pending, path);
     } finally {

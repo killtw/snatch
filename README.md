@@ -96,6 +96,12 @@ Rust claims deliveries and records results and retries in SQLite. Node reads the
 
 To switch back to Node, unset `SNATCH_RUST_OUTBOUND_WORKER` and restart with the same database. Both workers can reclaim expired leases and reuse the same `X-Snatch-Delivery` identifier on retry.
 
+### Try the Rust ebook worker
+
+Run `pnpm build:rust-migrations` in Devbox to build `packages/sqlite-migrations/target/release/snatch-ebook-worker`. Set `SNATCH_RUST_EBOOK_WORKER` to the executable's absolute path before starting the API with a file-backed database. For Compose, mount an executable built for the container's platform and set the variable to its path inside the container.
+
+Rust claims ebook jobs and records retries or results in SQLite. Node extracts PDF and EPUB content and stores cover files outside the job transactions. Node starts the Rust worker only when a job appears due or its outcome needs recording. To switch back to Node, unset `SNATCH_RUST_EBOOK_WORKER` and restart the same API version with the same database. Both backends can reclaim expired leases.
+
 ## AI
 
 Run 'pnpm build:rust-migrations' in Devbox to build 'packages/sqlite-migrations/target/release/snatch-ai-worker'. To opt in on a file-backed database, set 'SNATCH_RUST_AI_WORKER' to its absolute path before starting the API. For Compose, mount an executable built for the container's platform and set the variable to its path inside the container using a Compose override.

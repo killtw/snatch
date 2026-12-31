@@ -43,6 +43,10 @@ jobs:
         run: |
           SNATCH_RUST_AI_WORKER="$PWD/packages/sqlite-migrations/target/release/snatch-ai-worker" \
             pnpm --filter @snatch/api exec tsx --test test/ai.test.ts
+      - name: Verify the Rust ebook worker and Node lease interoperability
+        run: |
+          SNATCH_RUST_EBOOK_WORKER="$PWD/packages/sqlite-migrations/target/release/snatch-ebook-worker" \
+            pnpm --filter @snatch/api exec tsx --test test/books.test.ts
       - name: Test Rust article extraction, feed parsing and transport
         working-directory: packages/article-extractor
         run: cargo test --locked

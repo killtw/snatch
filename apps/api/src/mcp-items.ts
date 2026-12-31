@@ -1,4 +1,4 @@
-import { bookStorage } from './book-storage.js';
+import { removeBookFiles } from './book-storage.js';
 import { transaction } from './db.js';
 import type { Database } from './db.js';
 import type { Item } from './items.js';
@@ -65,8 +65,7 @@ export async function cleanDeletedBook(db: Database) {
     );
     if (!job) return false;
     try {
-      await bookStorage.remove({ ...job, variant: 'cover' });
-      await bookStorage.remove({ ...job, variant: 'original' });
+      await removeBookFiles(job);
     } catch {
       await client.query(
         "UPDATE book_cleanup_jobs SET available_at = strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', '+1 minute') " +

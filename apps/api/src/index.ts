@@ -10,6 +10,8 @@ import { createRustIngestionClaim } from './ingestion-rust.js';
 import { createRustRssClaim } from './rss-rust.js';
 import { createRustOutboundClaim } from './outbound-rust.js';
 import { createRustAiQueue } from './ai-rust.js';
+import { createRustEbookQueue } from './ebook-rust.js';
+import { createNodeEbookQueue, type EbookQueue } from './ebook-jobs.js';
 
 import { rssConcurrency } from './feeds.js';
 import { extractOne } from './books.js';
@@ -29,7 +31,11 @@ async function main() {
   let claimRss;
   let claimOutbound: ClaimOutbound | undefined;
   let aiQueue: AiJobQueue | undefined;
+  let ebookQueue: EbookQueue;
   try {
+    ebookQueue = process.env.SNATCH_RUST_EBOOK_WORKER
+      ? createRustEbookQueue(db, process.env.SNATCH_RUST_EBOOK_WORKER)
+      : createNodeEbookQueue(db);
     if (process.env.SNATCH_RUST_INGESTION_WORKER) {
       claimIngestion = createRustIngestionClaim(db, process.env.SNATCH_RUST_INGESTION_WORKER);
     }
@@ -54,7 +60,7 @@ async function main() {
 
   const server = serve({ fetch: app.fetch, port: 3000 });
   const stopWorker = startWorker(db, ingest, {
-    interactive: [() => extractOne(db), () => workAi(db, aiQueue), () => deliverOne(db, claimOutbound)],
+    interactive: [() => extractOne(db, undefined, ebookQueue), () => workAi(db, aiQueue), () => deliverOne(db, claimOutbound)],
     maintenance: [() => cleanDeletedBook(db)],
     rss,
     claimIngestion,
