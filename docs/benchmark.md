@@ -133,7 +133,7 @@ API 啟動時讀取 `SNATCH_RUST_EXTRACTOR`。設定值須為可信任的 `.node
 
 ### Release 量測
 
-以 `5115d3bfbdafcad68fd166ebe90acee18105d45f` 的程式執行。主機是 Mac16,10，arm64，10 個邏輯核心，Darwin 27.2.0。兩版使用 Node.js 24.24.0 和 Playwright 1.66.0，Rust 使用 rustc 1.101.0 release。先建置，再交錯執行 TypeScript 和 Rust 各五輪，使用同一組 Phase 0 場景。各輪起始的 1 分鐘 load average 為 2.1 至 5.8。全部十輪均通過六個場景的驗證，共驗證 6,130 個工作單位，失敗數為 0。120 篇全文各只向 fixture 取一次，動態頁面也查驗 JavaScript 請求及讀回的 HTML、Markdown。
+以 `d1caa399d872be362067cf3ff3be620e4376f1c4` 的程式執行。主機是 Mac16,10，arm64，10 個邏輯核心，Darwin 27.2.0。兩版使用 Node.js 24.24.0 和 Playwright 1.66.0，Rust 使用 rustc 1.101.0 release。先建置，再交錯執行 TypeScript 和 Rust 各五輪，使用同一組 Phase 0 場景。各輪起始的 1 分鐘 load average 為 2.1 至 5.8。全部十輪均通過六個場景的驗證，共驗證 6,130 個工作單位，失敗數為 0。120 篇全文各只向 fixture 取一次，動態頁面也查驗 JavaScript 請求及讀回的 HTML、Markdown。
 
 | 指標 | TypeScript 中位數（範圍） | Rust 中位數（範圍） |
 | --- | ---: | ---: |
