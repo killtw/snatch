@@ -80,6 +80,8 @@ Set `SNATCH_RUST_API_DATABASE_WRITE=true` with the database path to enable `POST
 
 The same switch enables `POST /api/items`, `PATCH /api/items/:id`, and `POST /api/items/mark-all-read` for member sessions and read-write API tokens. It also enables `POST` requests to `/api/items/:id/full-content`, `/api/items/:id/refetch`, and `/api/items/:id/paste`. Run the Node background workers to process ingestion jobs queued in SQLite.
 
+Authenticated readers can fetch their tenant's book details with `GET /api/books/:id` in either database mode. With writes enabled, members and read-write API tokens can save progress with `PATCH /api/books/:id/progress`. Send JSON with a `page` for PDF or a `cfi` for EPUB.
+
 Signed-in members can list their tenant's personal access tokens with `GET /api/tokens` in either database mode. With writes enabled, members can create tokens with `POST /api/tokens` and revoke them with `DELETE /api/tokens/:id`. Node and Rust accept tokens created by either server against the same SQLite file. The plaintext token appears only in the creation response.
 
 Authenticated readers can list RSS and email sources with `GET /api/sources` or `GET /api/feeds` in either database mode. Export RSS subscriptions with `GET /api/feeds/opml`. With writes enabled, members and read-write API tokens can subscribe with `POST /api/feeds`, import OPML with `POST /api/feeds/opml`, update source settings with `PATCH /api/sources/:id` or `PATCH /api/feeds/:id`, and unsubscribe with `DELETE /api/feeds/:id`. Send JSON with a `url` and an optional `title` to subscribe. When you supply a title, the API saves the URL without fetching it. Otherwise, the API reads an RSS or Atom feed or discovers one from an HTML page.

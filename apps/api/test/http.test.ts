@@ -685,6 +685,121 @@ test('Rust and Node agree on tenant-scoped Reader queries and writes', { skip: !
   }
 });
 
+test('Rust and Node share tenant-scoped book details and reading progress', { skip: !rustBinary, timeout: 15_000 }, async (t) => {
+  const root = await readerRoot(t);
+  const data = await mkdtemp(join(tmpdir(), 'snatch-http-books-'));
+  const path = join(data, 'test.db');
+  const db = new Database(path);
+  t.after(async () => {
+    await db.end();
+    await rm(data, { recursive: true, force: true });
+  });
+  await migrate(db);
+  const reader = await signup(db, { email: 'reader@example.test', password: 'synthetic test password' });
+  const other = await signup(db, { email: 'other@example.test', password: 'synthetic test password' });
+  assert.ok(reader && other);
+  const read = { Authorization: 'Bearer ' + (await createToken(db, reader.tenantId, 'reader', 'read_only')).token };
+  const write = { Authorization: 'Bearer ' + (await createToken(db, reader.tenantId, 'writer', 'read_write')).token };
+  const foreign = { Authorization: 'Bearer ' + (await createToken(db, other.tenantId, 'other', 'read_write')).token };
+  const pdf = 'abcdef00-0000-4000-8000-000000000001';
+  const epub = randomUUID();
+  const article = randomUUID();
+  const pdfDetails = { id: pdf, kind: 'pdf', title: 'PDF fixture', filename: 'fixture.pdf', author: null,
+    page: null, cfi: null, pageCount: 8, hasCover: false };
+  const foreignDetails = { ...pdfDetails, title: 'Foreign PDF fixture', pageCount: null };
+  const epubDetails = { id: epub, kind: 'epub', title: 'EPUB fixture', filename: 'fixture.epub', author: 'Fixture author',
+    page: null, cfi: null, pageCount: null, hasCover: true };
+  for (const [tenant, book] of [[reader, pdfDetails], [reader, epubDetails], [other, foreignDetails]] as const) {
+    await db.query("INSERT INTO items (tenant_id, id, kind, title, url, progress) VALUES ($1, $2, $3, $4, '', 0.25)",
+      [tenant.tenantId, book.id, book.kind, book.title]);
+    await db.query('INSERT INTO ebooks (tenant_id, item_id, filename, byte_length, page_count, author, cover_type) VALUES ($1, $2, $3, 1, $4, $5, $6)',
+      [tenant.tenantId, book.id, book.filename, book.pageCount, book.author, book.hasCover ? 'image/png' : null]);
+  }
+  await db.query("INSERT INTO items (tenant_id, id, title, url) VALUES ($1, $2, 'Article fixture', 'https://example.test/article')",
+    [reader.tenantId, article]);
+
+  const env = { SNATCH_RUST_API_DATABASE_PATH: path, SINGLE_USER_MODE: 'false' };
+  const node = await startNodeListener(t, root, db, { singleUser: false, autoLogin: false, allowSignup: false });
+  const ro = (await startRustListener(t, root, env)).port;
+  const rw = (await startRustListener(t, root, { ...env, SNATCH_RUST_API_DATABASE_WRITE: 'true' })).port;
+  const bookPath = (id: string) => '/api/books/' + id;
+  async function jsonRequest(port: number, endpoint: string, status: number, options: RequestOptions) {
+    const response = await getResponse(port, endpoint, options);
+    assert.equal(response.status, status, port + ' ' + endpoint + ' ' + response.body.slice(0, 300));
+    assert.equal(response.headers.get('Cache-Control'), 'no-store');
+    assert.equal(response.headers.get('Content-Type')?.split(';')[0], 'application/json');
+    return JSON.parse(response.body);
+  }
+  const get = (port: number, id: string, status = 200, headers: RequestOptions['headers'] = read) =>
+    jsonRequest(port, bookPath(id), status, { headers });
+  const patch = (port: number, id: string, body: string, status: number, headers: RequestOptions['headers'] = write) =>
+    jsonRequest(port, bookPath(id) + '/progress', status, { method: 'PATCH', body, headers: { 'Content-Type': 'application/json', ...headers } });
+  const itemProgress = async (port: number, id: string, headers: RequestOptions['headers'] = read) =>
+    (await jsonRequest(port, '/api/items/' + id, 200, { headers })).progress;
+  const missing = { error: 'Book not found' };
+  const unauthorized = { error: 'Authentication required' };
+  const invalid = { error: 'Invalid book progress' };
+  const mismatch = { error: 'Progress does not match this book' };
+
+  for (const port of [node, ro, rw]) {
+    assert.deepEqual(await get(port, pdf.toUpperCase()), pdfDetails);
+    assert.deepEqual(await get(port, epub), epubDetails);
+    assert.deepEqual(await get(port, pdf, 200, foreign), foreignDetails);
+    assert.deepEqual(await get(port, epub, 404, foreign), missing);
+    assert.deepEqual(await get(port, article, 404), missing);
+    assert.deepEqual(await get(port, 'invalid', 404), missing);
+    assert.deepEqual(await get(port, pdf, 401, {}), unauthorized);
+    const head = await getResponse(port, bookPath(pdf), { headers: read, method: 'HEAD' });
+    assert.equal(head.status, 200);
+    assert.equal(head.body, '');
+  }
+  assert.deepEqual(await patch(ro, pdf, '{"page":1}', 404), { error: 'API endpoint not found' });
+  assert.deepEqual(await get(ro, pdf), pdfDetails);
+  assert.equal(await itemProgress(ro, pdf), 0.25);
+
+  for (const [port, observer, page] of [[node, ro, 3], [rw, node, 8]] as const) {
+    const cfi = 'epubcfi(/6/' + page + '!/4/1:0)';
+    const cfiBody = JSON.stringify({ cfi });
+    assert.deepEqual(await patch(port, pdf, '{"page":1}', 401, {}), unauthorized);
+    assert.deepEqual(await patch(port, pdf, '{"page":1}', 403, read), { error: 'Insufficient permission' });
+    assert.deepEqual(await patch(port, pdf, '{"page":1}', 403, { ...write, Origin: 'https://cross-origin.example.test' }),
+      { error: 'Cross-origin request' });
+    assert.deepEqual(await patch(port, pdf, '{"page":1}', 400, { ...write, 'Content-Type': 'text/plain' }), invalid);
+    assert.deepEqual(await patch(port, pdf, '', 413, { ...write, 'Content-Length': '1250001' }), { error: 'Request too large' });
+    for (const body of ['{', '{}', '[]', '{"page":"1"}', '{"page":0}', '{"page":1.5}', '{"page":100001}',
+      '{"page":1,"cfi":null}', '{"page":1,"extra":true}', ...['epubcfi()', '/6/2', 'epubcfi(x\n)', 'epubcfi(x\u0085)',
+        'epubcfi(' + '\u{1f600}'.repeat(2040) + ')'].map(cfi => JSON.stringify({ cfi }))]) {
+      assert.deepEqual(await patch(port, pdf, body, 400), invalid, (port === node ? 'Node ' : 'Rust ') + body.slice(0, 80));
+    }
+    assert.deepEqual(await patch(port, 'invalid', '{}', 404), missing);
+    assert.deepEqual(await patch(port, article, '{}', 400), invalid);
+    assert.deepEqual(await patch(port, article, '{"page":1}', 404), missing);
+    assert.deepEqual(await patch(port, epub, cfiBody, 404, foreign), missing);
+    for (const [id, body, headers] of [[pdf, '{"page":9}', write], [pdf, cfiBody, write], [epub, '{"page":1}', write],
+      [pdf, '{"page":1}', foreign]] as const) {
+      assert.deepEqual(await patch(port, id, body, 400, headers), mismatch);
+    }
+    assert.deepEqual(await patch(port, pdf.toUpperCase(), '{"page":' + page + '.0}', 200,
+      { ...write, Origin: 'http://127.0.0.1:' + port, 'Content-Type': 'application/json; charset=utf-8' }), { page, cfi: null });
+    assert.deepEqual(await get(observer, pdf), { ...pdfDetails, page });
+    assert.equal(await itemProgress(observer, pdf), page / 8);
+    assert.deepEqual(await get(observer, pdf, 200, foreign), foreignDetails);
+    assert.equal(await itemProgress(observer, pdf, foreign), 0.25);
+    assert.deepEqual(await patch(port, epub, cfiBody, 200), { page: null, cfi });
+    assert.deepEqual(await get(observer, epub), { ...epubDetails, cfi });
+    assert.equal(await itemProgress(observer, epub), 0.25);
+    const boundaryCfi = 'epubcfi(' + '\u{1f600}'.repeat(2039) + ')';
+    assert.deepEqual(await patch(port, epub, JSON.stringify({ cfi: boundaryCfi }), 200), { page: null, cfi: boundaryCfi });
+  }
+
+  await db.query("CREATE TRIGGER reject_book_progress BEFORE UPDATE OF page ON ebooks BEGIN SELECT RAISE(ABORT, 'fixture failure'); END");
+  for (const port of [node, rw]) {
+    assert.deepEqual(await patch(port, pdf, '{"page":1}', 500), { error: 'Internal server error' });
+    assert.deepEqual(await get(ro, pdf), { ...pdfDetails, page: 8 });
+    assert.equal(await itemProgress(ro, pdf), 1);
+  }
+});
+
 test('Rust auth writes share accounts and sessions with Node', { skip: !rustBinary, timeout: 20_000 }, async (t) => {
   const root = await readerRoot(t);
   const data = await mkdtemp(join(tmpdir(), 'snatch-http-auth-'));

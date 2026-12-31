@@ -1,3 +1,4 @@
+mod books;
 mod email;
 mod feed_fetch;
 mod http;

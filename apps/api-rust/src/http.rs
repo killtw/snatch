@@ -22,6 +22,7 @@ use tower::ServiceExt;
 use tower_http::{compression::CompressionLayer, services::ServeFile};
 use url::Url;
 
+use crate::books::{self, Progress, ProgressUpdate};
 use crate::email::{Email, EmailConfig, MailgunDelivery, MailgunForm, StoreEmail};
 
 use crate::items::{
@@ -212,6 +213,32 @@ impl ItemRead {
     }
 }
 
+enum BookRoute {
+    Detail(String),
+    Progress(String),
+}
+
+impl BookRoute {
+    fn from_request(request: &Request, can_write: bool) -> Option<Self> {
+        let (namespace, rest) = request.uri().path().strip_prefix('/')?.split_once('/')?;
+        let (resource, id) = rest.split_once('/')?;
+        if decode_component(namespace) != "api" || decode_component(resource) != "books" {
+            return None;
+        }
+        match (request.method(), id.split_once('/')) {
+            (&Method::GET | &Method::HEAD, None) if !id.is_empty() => {
+                Some(Self::Detail(decode_component(id).into_owned()))
+            }
+            (&Method::PATCH, Some((id, action)))
+                if can_write && !id.is_empty() && decode_component(action) == "progress" =>
+            {
+                Some(Self::Progress(decode_component(id).into_owned()))
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
     root: PathBuf,
@@ -304,6 +331,10 @@ async fn api(auth: Option<Auth>, api_port: u16, email: EmailConfig, request: Req
         && let Some(route) = SourceRoute::from_request(&request, auth.can_write())
     {
         source_request(auth.clone(), route, request, api_port).await
+    } else if let Some(auth) = auth.as_ref()
+        && let Some(route) = BookRoute::from_request(&request, auth.can_write())
+    {
+        book_request(auth.clone(), route, request).await
     } else if matches!(*request.method(), Method::GET | Method::HEAD)
         && let Some(auth) = auth.as_ref()
         && let Some(route) = ItemRead::from_path(request.uri().path())
@@ -711,6 +742,84 @@ async fn subscribe_feed(
         Ok(Ok(None)) => conflict(),
         _ => internal_error(),
     }
+}
+
+async fn book_request(auth: Auth, route: BookRoute, request: Request) -> Response {
+    const INVALID: &str = "Invalid book progress";
+    let (parts, body) = request.into_parts();
+    let body = if matches!(route, BookRoute::Progress(_)) {
+        if parts
+            .headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+            .is_some_and(|length| length > API_BODY_LIMIT as u64)
+        {
+            return api_error(StatusCode::PAYLOAD_TOO_LARGE, "Request too large");
+        }
+        match to_bytes(body, API_BODY_LIMIT).await {
+            Ok(body) => body,
+            Err(error) => return body_error(&error, INVALID),
+        }
+    } else {
+        Default::default()
+    };
+    tokio::task::spawn_blocking(move || {
+        let actor = match auth.authenticate(&parts.headers) {
+            Ok(Some(actor)) => actor,
+            Ok(None) => return api_error(StatusCode::UNAUTHORIZED, "Authentication required"),
+            Err(_) => return internal_error(),
+        };
+        let tenant_id = actor.tenant_id();
+        let not_found = || api_error(StatusCode::NOT_FOUND, "Book not found");
+        match route {
+            BookRoute::Detail(id) => {
+                let Some(id) = parse_id(&id) else {
+                    return not_found();
+                };
+                match auth
+                    .read_connection()
+                    .and_then(|conn| books::get(&conn, tenant_id, &id))
+                {
+                    Ok(Some(book)) => Json(book.into_json()).into_response(),
+                    Ok(None) => not_found(),
+                    Err(_) => internal_error(),
+                }
+            }
+            BookRoute::Progress(id) => {
+                if matches!(
+                    actor,
+                    Actor::Token {
+                        scope: Scope::ReadOnly,
+                        ..
+                    }
+                ) {
+                    return api_error(StatusCode::FORBIDDEN, "Insufficient permission");
+                }
+                let Some(id) = parse_id(&id) else {
+                    return not_found();
+                };
+                let progress = is_json(&parts.headers)
+                    .then(|| parse_json(&body))
+                    .flatten()
+                    .and_then(Progress::parse);
+                let Some(progress) = progress else {
+                    return api_error(StatusCode::BAD_REQUEST, INVALID);
+                };
+                match auth.write_connection().and_then(|mut conn| {
+                    Ok(books::save_progress(&mut conn, tenant_id, &id, progress)?)
+                }) {
+                    Ok(ProgressUpdate::Saved(position)) => Json(position).into_response(),
+                    Ok(ProgressUpdate::Missing) => not_found(),
+                    Ok(ProgressUpdate::Mismatch) => {
+                        api_error(StatusCode::BAD_REQUEST, "Progress does not match this book")
+                    }
+                    Err(_) => internal_error(),
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| internal_error())
 }
 
 async fn item_read(auth: Auth, route: ItemRead, request: Request) -> Response {
