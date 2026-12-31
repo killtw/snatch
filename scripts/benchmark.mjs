@@ -285,6 +285,8 @@ async function main() {
     workload: { feedCount, dynamicCount, idleMs, concurrency, readRounds, sampleIntervalMs, pollIntervalMs, timeoutMs },
     scenes: [],
   };
+  const rustPath = process.env.SNATCH_RUST_EXTRACTOR;
+  report.extractor = rustPath === undefined ? 'typescript' : 'rust';
   const children = [];
   let fixture;
   let db;
@@ -303,6 +305,7 @@ async function main() {
     const databasePath = join(directory, 'snatch.db');
     const app = startChild('app', {
       ...env, STORAGE_DIR: directory,
+      ...(rustPath !== undefined && { SNATCH_RUST_EXTRACTOR: rustPath }),
       BROWSER_URL: browserInfo.endpoint, ALLOW_PRIVATE_FETCH: 'true',
     }, children, run);
     const [{ port }] = await once(app, 'message', { signal: AbortSignal.any([run.signal, AbortSignal.timeout(30_000)]) });

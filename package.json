@@ -4,6 +4,7 @@
   "engines": {"node": ">=22.18"},
   "scripts": {
     "build": "pnpm -r build",
+    "build:rust-extractor": "sh packages/article-extractor/build-node.sh",
     "benchmark": "pnpm --filter @snatch/ingest build >&2 && pnpm --filter @snatch/api build >&2 && node scripts/benchmark.mjs",
     "verify": "pnpm typecheck && pnpm lint && pnpm -r test && pnpm --filter './apps/*' build",
     "typecheck": "pnpm --filter @snatch/ingest build && pnpm -r typecheck",
