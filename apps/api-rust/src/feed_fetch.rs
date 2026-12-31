@@ -168,15 +168,11 @@ impl ResourceTransport {
 
     async fn fetch_to(
         &self,
-        mut url: Url,
+        url: Url,
         limit: usize,
         output: &mut (impl AsyncWrite + Unpin),
         conditional: Option<(&Url, &HeaderMap)>,
     ) -> io::Result<(Url, HopHead)> {
-        url.set_fragment(None);
-        if url.as_str().encode_utf16().count() > 8192 {
-            return Err(blocked());
-        }
         timeout(FETCH_TIMEOUT, self.follow(url, limit, output, conditional))
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
@@ -192,6 +188,10 @@ impl ResourceTransport {
         let budget = TransferBudget::new(limit);
         let mut service_addresses = None;
         for redirects in 0..=REDIRECT_LIMIT {
+            url.set_fragment(None);
+            if !is_http_url(&url) || url.as_str().encode_utf16().count() > 8192 {
+                return Err(blocked());
+            }
             let addresses = self
                 .destination
                 .targets(&url, &mut service_addresses)
@@ -231,10 +231,6 @@ impl ResourceTransport {
                 return Err(blocked());
             }
             url = url.join(&location).map_err(io::Error::other)?;
-            url.set_fragment(None);
-            if !is_http_url(&url) || url.as_str().encode_utf16().count() > 8192 {
-                return Err(blocked());
-            }
         }
         Err(io::Error::other("Redirect limit exceeded"))
     }

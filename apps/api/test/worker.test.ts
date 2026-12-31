@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { copyFile, mkdtemp, rm } from 'node:fs/promises';
+import { once } from 'node:events';
+import { copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { setImmediate } from 'node:timers/promises';
+import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import { Database, migrate } from '../src/db.js';
 import { createRustIngestionClaim } from '../src/ingestion-rust.js';
 import { startWorker, workOne } from '../src/worker.js';
@@ -80,6 +83,7 @@ test('shutdown cancels pending interactive and maintenance timers', { timeout: 2
 
 const runner = process.env.SNATCH_RUST_INGESTION_WORKER;
 const rustOnly = { skip: !runner, timeout: 10_000 };
+const rustApi = process.env.SNATCH_TEST_RUST_API;
 
 async function fileDatabase(t: TestContext) {
   const directory = await mkdtemp(join(tmpdir(), 'snatch-ingestion-worker-'));
@@ -99,6 +103,83 @@ async function enqueue(db: Database, tenant: string, id: string) {
     [tenant, id, 'https://example.com/' + tenant]);
   await db.query('INSERT INTO ingestion_jobs (tenant_id, item_id, browser_only) VALUES ($1, $2, true)', [tenant, id]);
 }
+
+test('the Rust API hands off static fallback without spending a Node browser attempt', {
+  skip: !rustApi,
+  timeout: 10_000,
+}, async t => {
+  const { db, directory, path } = await fileDatabase(t);
+  const webRoot = join(directory, 'web');
+  await mkdir(webRoot);
+  const requests: string[] = [];
+  const server = createServer((req, res) => {
+    requests.push(req.url!);
+    if (req.url === '/blocked') {
+      res.writeHead(302, { location: 'http://app./internal' }).end();
+    } else {
+      res.writeHead(200, { 'content-type': 'text/html' }).end('<title>Fixture</title><p>Loading</p>');
+    }
+  });
+  server.listen(0, '127.0.0.1');
+  t.after(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const origin = 'http://127.0.0.1:' + address.port;
+  await db.query("INSERT INTO tenants VALUES ('fixture')");
+  for (const [id, browserOnly] of [['browser-only', true], ['fallback', false], ['blocked', false]] as const) {
+    await db.query("INSERT INTO items (tenant_id, id, url, title) VALUES ('fixture', $1, $2, 'Pending')", [id, origin + '/' + id]);
+    await db.query("INSERT INTO ingestion_jobs (tenant_id, item_id, browser_only) VALUES ('fixture', $1, $2)", [id, browserOnly]);
+  }
+
+  const child = spawn(rustApi!, [], {
+    env: {
+      SNATCH_WEB_ROOT: webRoot,
+      SNATCH_RUST_API_PORT: '0',
+      SNATCH_RUST_API_DATABASE_PATH: path,
+      SNATCH_RUST_API_DATABASE_WRITE: 'true',
+      SNATCH_RUST_API_INGESTION_WORKER: 'true',
+      ALLOW_PRIVATE_FETCH: 'true',
+    },
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  const exit = once(child, 'exit');
+  let stderr = '';
+  child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+  t.after(async () => {
+    child.kill('SIGTERM');
+    assert.deepEqual(await exit, [0, null], stderr);
+  });
+  const pendingJobs = () => db.query('SELECT item_id, browser_only, attempts, lease_until FROM ingestion_jobs ORDER BY item_id');
+  const deadline = AbortSignal.timeout(5_000);
+  let jobs = (await pendingJobs()).rows;
+  while (!jobs.some(job => job.item_id === 'fallback' && job.browser_only) || jobs.some(job => job.item_id === 'blocked')) {
+    assert.equal(child.exitCode, null, stderr);
+    await delay(25, undefined, { signal: deadline });
+    jobs = (await pendingJobs()).rows;
+  }
+  assert.deepEqual(jobs, [
+    { item_id: 'browser-only', browser_only: true, attempts: 0, lease_until: null },
+    { item_id: 'fallback', browser_only: true, attempts: 0, lease_until: null },
+  ]);
+  assert.deepEqual(requests.sort(), ['/blocked', '/fallback']);
+
+  const nodeCalls: string[] = [];
+  const ingest: Ingest = async (url, browserOnly) => {
+    assert.equal(browserOnly, true);
+    nodeCalls.push(new URL(url).pathname);
+    return { status: 'ready', title: 'Rendered', html: '<p>Fixture</p>', markdown: 'Fixture' };
+  };
+  assert.equal(await workOne(db, ingest), true);
+  assert.equal(await workOne(db, ingest), true);
+  assert.equal(await workOne(db, ingest), false);
+  assert.deepEqual(nodeCalls.sort(), ['/browser-only', '/fallback']);
+  assert.deepEqual((await db.query('SELECT id, status FROM items ORDER BY id')).rows, [
+    { id: 'blocked', status: 'blocked' },
+    { id: 'browser-only', status: 'ready' },
+    { id: 'fallback', status: 'ready' },
+  ]);
+});
 
 test('concurrent Rust workers claim once and reclaiming fences stale writes', rustOnly, async t => {
   const { db, path } = await fileDatabase(t);
