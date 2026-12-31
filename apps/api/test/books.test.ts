@@ -325,10 +325,25 @@ test('Ebook upload, extraction, search, import, download and progress (' + (runn
     assert.equal(details.author, null);
     assert.equal(details.hasCover, false);
     assert.equal((await request('/books/' + id + '/cover')).status, 404);
+    assert.deepEqual(await readdir(join(config.STORAGE_DIR, 'books', tenantId, id)), ['original']);
     await db.query("UPDATE ebook_jobs SET lease_until = '2000-01-01T00:00:00.000000Z' WHERE tenant_id = $1 AND item_id = $2",
       [tenantId, id]);
     assert.equal(await work(), true);
     assert.equal((await json<{ status: string }>(request('/items/' + id))).status, 'ready');
+  });
+
+  await t.test('a lost acknowledgement after commit preserves the published cover', async () => {
+    const id = await uploadFixture();
+    await assert.rejects(work(undefined, {
+      claim: queue.claim,
+      async finish(job, result) {
+        assert.equal(await queue.finish(job, result), true);
+        throw new Error('Lost acknowledgement');
+      },
+    }), /Lost acknowledgement/);
+    const thumbnail = await request('/books/' + id + '/cover');
+    assert.equal(thumbnail.status, 200);
+    assert.deepEqual(Buffer.from(await thumbnail.arrayBuffer()), cover);
   });
 
   await t.test('deleting a book while storing its cover cannot publish or restore the book', async () => {

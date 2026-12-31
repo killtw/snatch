@@ -237,8 +237,20 @@ export async function extractOne(db: Database, storage: StorageAdapter = bookSto
     }
     return { title, author, text, coverType: cover?.type ?? null };
   })().catch(() => null) : null;
-  if (!await queue.finish(job, result) && result?.coverType) {
-    await storage.remove(coverAddress);
+  let accepted: boolean;
+  try {
+    accepted = await queue.finish(job, result);
+  } catch (error) {
+    if (result?.coverType) {
+      // A worker can commit before its acknowledgement reaches Node.
+      const { rowCount } = await db.query(
+        'SELECT 1 FROM ebooks WHERE tenant_id = $1 AND item_id = $2 AND cover_key = $3',
+        [job.tenantId, job.itemId, job.token],
+      );
+      if (!rowCount) await storage.remove(coverAddress);
+    }
+    throw error;
   }
+  if (!accepted && result?.coverType) await storage.remove(coverAddress);
   return true;
 }
