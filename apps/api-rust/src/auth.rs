@@ -1,10 +1,19 @@
-use std::path::{Path, PathBuf};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 use axum::http::{HeaderMap, header};
+use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 use percent_encoding::percent_decode_str;
 use ring::digest::{SHA256, digest};
 use rusqlite::{Connection, OptionalExtension, Row, params, types::FromSql};
-use snatch_sqlite_migrations::open_read_only_database;
+use snatch_sqlite_migrations::{open_database, open_read_only_database};
+
+use crate::password;
+
+pub const SESSION_COOKIE: &str = "snatch_session";
+pub const SESSION_LIFETIME: u32 = 30 * 24 * 60 * 60;
 
 const ADMIN_MEMBER: &str = "SELECT a.tenant_id, a.user_id, u.email
     FROM single_user_admin a JOIN users u ON u.id = a.user_id";
@@ -17,6 +26,23 @@ const SESSION_MEMBER: &str = "SELECT m.tenant_id, u.id, u.email FROM sessions s
 const TOKEN_ACTOR: &str = "SELECT p.tenant_id, p.scope FROM personal_access_tokens p
     WHERE p.token_hash = ?1 AND (NOT ?2 OR EXISTS (SELECT 1 FROM single_user_admin a
         WHERE a.tenant_id = p.tenant_id))";
+const LOGIN_MEMBER: &str = "SELECT m.tenant_id, u.id, u.email, u.password_hash FROM users u
+    JOIN tenant_members m ON m.user_id = u.id AND m.tenant_id = u.tenant_id
+    WHERE u.email = ?1 AND (NOT ?2 OR EXISTS (SELECT 1 FROM single_user_admin a
+        WHERE a.tenant_id = m.tenant_id AND a.user_id = m.user_id))";
+
+type AuthResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+pub struct Session {
+    pub email: String,
+    pub secret: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DatabaseAccess {
+    ReadOnly,
+    ReadWrite,
+}
 
 #[derive(Clone, Copy)]
 pub struct AuthConfig {
@@ -68,10 +94,19 @@ pub enum Actor {
 pub struct Auth {
     path: PathBuf,
     config: AuthConfig,
+    access: DatabaseAccess,
 }
 
 impl Auth {
     pub fn open(path: &Path, config: AuthConfig) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_with_access(path, config, DatabaseAccess::ReadOnly)
+    }
+
+    pub fn open_with_access(
+        path: &Path,
+        config: AuthConfig,
+        access: DatabaseAccess,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let path = path.canonicalize()?;
         if !path.metadata()?.is_file() {
             return Err(std::io::Error::new(
@@ -80,11 +115,25 @@ impl Auth {
             )
             .into());
         }
-        let conn = open_read_only_database(&path)?;
+        let conn = match access {
+            DatabaseAccess::ReadOnly => open_read_only_database(&path)?,
+            DatabaseAccess::ReadWrite => open_database(&path)?,
+        };
         for sql in [ADMIN_MEMBER, SESSION_MEMBER, TOKEN_ACTOR] {
             conn.prepare(sql)?;
         }
-        Ok(Self { path, config })
+        if access == DatabaseAccess::ReadWrite {
+            conn.prepare(LOGIN_MEMBER)?;
+        }
+        Ok(Self {
+            path,
+            config,
+            access,
+        })
+    }
+
+    pub fn can_write(&self) -> bool {
+        self.access == DatabaseAccess::ReadWrite
     }
 
     pub fn signup_enabled(&self) -> bool {
@@ -140,9 +189,111 @@ impl Auth {
         Ok(None)
     }
 
+    pub fn signup(&self, email: String, password: &str) -> AuthResult<Option<Session>> {
+        if !self.can_write() || !self.signup_enabled() {
+            return Err(
+                io::Error::new(io::ErrorKind::PermissionDenied, "Signup is disabled").into(),
+            );
+        }
+        let hash = password::hash(password)?;
+        let mut conn = self.write_connection()?;
+        let tx = conn.transaction()?;
+        let tenant_id: String = tx.query_row(
+            "INSERT INTO tenants (tenant_id) VALUES (random_uuid()) RETURNING tenant_id",
+            [],
+            |row| row.get(0),
+        )?;
+        let user_id: Option<String> = tx.query_row(
+            "INSERT INTO users (id, tenant_id, email, password_hash) VALUES (random_uuid(), ?1, ?2, ?3)
+             ON CONFLICT (email) DO NOTHING RETURNING id",
+            params![tenant_id, email, hash],
+            |row| row.get(0),
+        ).optional()?;
+        let Some(user_id) = user_id else {
+            tx.rollback()?;
+            return Ok(None);
+        };
+        tx.execute(
+            "INSERT INTO tenant_members (tenant_id, user_id) VALUES (?1, ?2)",
+            params![tenant_id, user_id],
+        )?;
+        let session = create_session(
+            &tx,
+            Member {
+                tenant_id,
+                user_id,
+                email,
+            },
+        )?;
+        tx.commit()?;
+        Ok(Some(session))
+    }
+
+    pub fn login(&self, email: &str, password: &str) -> AuthResult<Option<Session>> {
+        let mut conn = self.write_connection()?;
+        let record = conn
+            .query_row(
+                LOGIN_MEMBER,
+                params![email, self.config.single_user],
+                |row| Ok((Member::from_row(row)?, row.get::<_, String>(3)?)),
+            )
+            .optional()?;
+        if !password::verify(password, record.as_ref().map(|(_, hash)| hash.as_str()))? {
+            return Ok(None);
+        }
+        let Some((member, _)) = record else {
+            return Ok(None);
+        };
+        let tx = conn.transaction()?;
+        let session = create_session(&tx, member)?;
+        tx.commit()?;
+        Ok(Some(session))
+    }
+
+    pub fn logout(&self, headers: &HeaderMap) -> AuthResult<()> {
+        if let Some(secret) = session_cookie(headers).filter(|value| opaque_secret(value)) {
+            self.write_connection()?.execute(
+                "DELETE FROM sessions WHERE token_hash = ?1",
+                [token_hash(&secret)],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn write_connection(&self) -> AuthResult<Connection> {
+        if !self.can_write() {
+            return Err(
+                io::Error::new(io::ErrorKind::PermissionDenied, "SQLite is read-only").into(),
+            );
+        }
+        Ok(open_database(&self.path)?)
+    }
+
     fn connection(&self) -> rusqlite::Result<Connection> {
         open_read_only_database(&self.path)
     }
+}
+
+fn create_session(conn: &Connection, member: Member) -> AuthResult<Session> {
+    let secret = BASE64URL_NOPAD.encode(&password::random_bytes::<32>()?);
+    conn.execute(
+        "DELETE FROM sessions WHERE expires_at <= strftime('%Y-%m-%dT%H:%M:%f000Z', 'now')",
+        [],
+    )?;
+    conn.execute(
+        "INSERT INTO sessions (token_hash, tenant_id, user_id, expires_at)
+         VALUES (?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', ?4))",
+        params![
+            token_hash(&secret),
+            member.tenant_id,
+            member.user_id,
+            format!("+{SESSION_LIFETIME} seconds")
+        ],
+    )?;
+    Ok(Session {
+        email: member.email,
+        secret,
+    })
 }
 
 fn opaque_secret(value: &str) -> bool {
@@ -162,10 +313,10 @@ fn session_cookie(headers: &HeaderMap) -> Option<std::borrow::Cow<'_, str>> {
     headers
         .get_all(header::COOKIE)
         .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(';'))
+        .flat_map(|value| value.as_bytes().split(|byte| *byte == b';'))
+        .filter_map(|pair| std::str::from_utf8(pair).ok())
         .filter_map(|pair| pair.split_once('='))
-        .filter(|(name, _)| name.trim_matches([' ', '\t']) == "snatch_session")
+        .filter(|(name, _)| name.trim_matches([' ', '\t']) == SESSION_COOKIE)
         .map(|(_, value)| {
             let value = value.trim_matches([' ', '\t']);
             value
@@ -182,11 +333,5 @@ fn session_cookie(headers: &HeaderMap) -> Option<std::borrow::Cow<'_, str>> {
 }
 
 fn token_hash(value: &str) -> String {
-    use std::fmt::Write;
-
-    let mut hex = String::with_capacity(64);
-    for byte in digest(&SHA256, value.as_bytes()).as_ref() {
-        write!(hex, "{byte:02x}").unwrap();
-    }
-    hex
+    HEXLOWER.encode(digest(&SHA256, value.as_bytes()).as_ref())
 }

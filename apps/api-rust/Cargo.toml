@@ -6,13 +6,18 @@ publish = false
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+data-encoding = "2"
+http-body-util = "0.1"
 percent-encoding = "2"
 regex = "1"
 ring = "0.17"
 rusqlite = "0.44"
 serde_json = "1"
 snatch-sqlite-migrations = { path = "../../packages/sqlite-migrations" }
-tokio = { version = "1", features = ["fs", "macros", "net", "rt-multi-thread", "signal"] }
+tokio = { version = "1", features = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["compression-deflate", "compression-gzip", "fs"] }
 url = "2"
+
+[build-dependencies]
+pkg-config = "0.3"

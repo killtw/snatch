@@ -150,6 +150,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "data-encoding"
+version = "2.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "759826d540d3707afbe81a6bf65c19d99a57c83859d0b79679db04f0513c2a92"
+
+[[package]]
 name = "displaydoc"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -791,7 +797,10 @@ name = "snatch-api"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "data-encoding",
+ "http-body-util",
  "percent-encoding",
+ "pkg-config",
  "regex",
  "ring",
  "rusqlite",

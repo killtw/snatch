@@ -5,22 +5,36 @@ use std::{
 
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, to_bytes},
     extract::{Request, State},
-    http::{Extensions, HeaderMap, HeaderValue, Method, StatusCode, Version, header},
+    http::{Extensions, HeaderMap, HeaderValue, Method, StatusCode, Uri, Version, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
 use percent_encoding::percent_decode_str;
 use regex::Regex;
 use serde_json::json;
-use snatch_api::auth::{Actor, Auth};
+use snatch_api::auth::{Actor, Auth, SESSION_COOKIE, SESSION_LIFETIME};
+use tokio::sync::Semaphore;
 use tower::ServiceExt;
 use tower_http::{compression::CompressionLayer, services::ServeFile};
 use url::Url;
 
 static VITE_ASSET: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/assets/[^/]+-[A-Za-z0-9_-]{8}\.[^/.]+$").unwrap());
+static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:[a-z0-9_'+-]+\.)*[a-z0-9_'+-]*[a-z0-9_+-]@(?:[a-z0-9][a-z0-9-]*\.)+[a-z]{2,}$")
+        .unwrap()
+});
+const AUTH_BODY_LIMIT: usize = 1_250_000;
+static PASSWORD_WORK: Semaphore = Semaphore::const_new(4);
+
+#[derive(Clone, Copy)]
+enum AuthWrite {
+    Signup,
+    Login,
+    Logout,
+}
 
 #[derive(Clone)]
 struct AppState {
@@ -71,7 +85,7 @@ async fn api(auth: Option<Auth>, request: Request) -> Response {
     let response = if !matches!(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS
-    ) && !same_origin(request.headers())
+    ) && !same_origin(&request)
     {
         (
             StatusCode::FORBIDDEN,
@@ -87,12 +101,18 @@ async fn api(auth: Option<Auth>, request: Request) -> Response {
         && let Some(auth) = auth
     {
         auth_me(auth, request.headers().clone()).await
+    } else if request.method() == Method::POST
+        && let Some(auth) = auth.filter(Auth::can_write)
+        && let Some(route) = match request.uri().path() {
+            "/api/auth/signup" => Some(AuthWrite::Signup),
+            "/api/auth/login" => Some(AuthWrite::Login),
+            "/api/auth/logout" => Some(AuthWrite::Logout),
+            _ => None,
+        }
+    {
+        auth_write(auth, route, request).await
     } else {
-        (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "API endpoint not found" })),
-        )
-            .into_response()
+        api_error(StatusCode::NOT_FOUND, "API endpoint not found")
     };
     no_store(response)
 }
@@ -107,30 +127,155 @@ async fn auth_me(auth: Auth, headers: HeaderMap) -> Response {
             };
             Json(json!({ "user": user, "allowSignup": allow_signup })).into_response()
         }
-        _ => (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response(),
+        _ => internal_error(),
     }
 }
 
-fn same_origin(headers: &HeaderMap) -> bool {
-    if let Some(site) = headers.get("sec-fetch-site") {
+async fn auth_write(auth: Auth, route: AuthWrite, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let secure = is_https(&parts.uri, &parts.headers);
+    let json_content_type = parts
+        .headers
+        .get_all(header::CONTENT_TYPE)
+        .iter()
+        .map(|value| value.to_str().unwrap_or("invalid"))
+        .collect::<Vec<_>>()
+        .join(", ")
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .eq_ignore_ascii_case("application/json");
+    let body = match to_bytes(body, AUTH_BODY_LIMIT).await {
+        Ok(body) => body,
+        Err(error)
+            if std::error::Error::source(&error)
+                .is_some_and(|source| source.is::<http_body_util::LengthLimitError>()) =>
+        {
+            return api_error(StatusCode::PAYLOAD_TOO_LARGE, "Request too large");
+        }
+        Err(_) => return api_error(StatusCode::BAD_REQUEST, "Invalid credentials"),
+    };
+
+    if matches!(route, AuthWrite::Logout) {
+        return match tokio::task::spawn_blocking(move || auth.logout(&parts.headers)).await {
+            Ok(Ok(())) => with_cookie(StatusCode::NO_CONTENT.into_response(), "", secure),
+            _ => internal_error(),
+        };
+    }
+    let signup = matches!(route, AuthWrite::Signup);
+    if signup && !auth.signup_enabled() {
+        return api_error(StatusCode::FORBIDDEN, "Signup is disabled");
+    }
+    let Some((email, password)) = json_content_type.then(|| credentials(&body)).flatten() else {
+        return api_error(StatusCode::BAD_REQUEST, "Invalid credentials");
+    };
+    let permit = PASSWORD_WORK
+        .acquire()
+        .await
+        .expect("password semaphore is never closed");
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        if signup {
+            auth.signup(email, &password)
+        } else {
+            auth.login(&email, &password)
+        }
+    })
+    .await
+    {
+        Ok(Ok(Some(session))) => {
+            let status = if signup {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            let response =
+                (status, Json(json!({ "user": { "email": session.email } }))).into_response();
+            with_cookie(response, &session.secret, secure)
+        }
+        Ok(Ok(None)) if signup => api_error(StatusCode::CONFLICT, "Email is already registered"),
+        Ok(Ok(None)) => api_error(StatusCode::UNAUTHORIZED, "Invalid email or password"),
+        _ => internal_error(),
+    }
+}
+
+fn credentials(body: &[u8]) -> Option<(String, String)> {
+    let text = String::from_utf8_lossy(body);
+    let input: serde_json::Value =
+        serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text)).ok()?;
+    let email = input
+        .get("email")?
+        .as_str()?
+        .trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
+        .to_lowercase();
+    let password = input.get("password")?.as_str()?;
+    (email.len() <= 254 && EMAIL.is_match(&email) && (1..=1024).contains(&password.chars().count()))
+        .then(|| (email, password.to_owned()))
+}
+
+fn with_cookie(mut response: Response, value: &str, secure: bool) -> Response {
+    let (age, http_only) = if value.is_empty() {
+        (0, "")
+    } else {
+        (SESSION_LIFETIME, "; HttpOnly")
+    };
+    let secure = if secure { "; Secure" } else { "" };
+    let cookie = format!(
+        "{SESSION_COOKIE}={value}; Max-Age={age}; Path=/{http_only}{secure}; SameSite=Strict"
+    );
+    let mut cookie = HeaderValue::from_str(&cookie).expect("session cookie is ASCII");
+    cookie.set_sensitive(true);
+    response.headers_mut().insert(header::SET_COOKIE, cookie);
+    response
+}
+
+fn api_error(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({ "error": message }))).into_response()
+}
+
+fn internal_error() -> Response {
+    (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response()
+}
+
+fn same_origin(request: &Request) -> bool {
+    let headers = request.headers();
+    let mut sites = headers.get_all("sec-fetch-site").iter();
+    let site = sites.next();
+    if sites.next().is_some() {
+        return false;
+    }
+    if let Some(site) = site.filter(|value| !value.is_empty()) {
         return site == "same-origin" || site == "none";
     }
-    let Some(origin) = headers.get(header::ORIGIN) else {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let origin = origins.next();
+    if origins.next().is_some() {
+        return false;
+    }
+    let Some(origin) = origin.filter(|value| !value.is_empty()) else {
         return true;
     };
-    let scheme = if headers
-        .get("x-forwarded-proto")
-        .is_some_and(|value| value == "https")
-    {
-        "https"
-    } else {
-        "http"
-    };
-    headers
-        .get(header::HOST)
-        .and_then(|host| host.to_str().ok())
-        .and_then(|host| Url::parse(&format!("{scheme}://{host}")).ok())
-        .is_some_and(|url| origin == url.origin().ascii_serialization().as_str())
+    let uri = request.uri();
+    let host = uri
+        .authority()
+        .map(|value| value.as_str())
+        .or_else(|| headers.get(header::HOST)?.to_str().ok());
+    host.and_then(|host| {
+        Url::parse(&format!("{}://{host}", uri.scheme_str().unwrap_or("http"))).ok()
+    })
+    .is_some_and(|mut url| {
+        if is_https(uri, headers) && url.set_scheme("https").is_err() {
+            return false;
+        }
+        origin == url.origin().ascii_serialization().as_str()
+    })
+}
+
+fn is_https(uri: &Uri, headers: &HeaderMap) -> bool {
+    let mut protocols = headers.get_all("x-forwarded-proto").iter();
+    uri.scheme_str() == Some("https")
+        || (protocols.next().is_some_and(|value| value == "https") && protocols.next().is_none())
 }
 
 fn no_store(mut response: Response) -> Response {

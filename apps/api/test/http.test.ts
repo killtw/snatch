@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { request } from 'node:http';
@@ -108,10 +109,10 @@ test('uses no-cache for index.html and HTML fallbacks, including missing hashed 
 
 const rustBinary = process.env.SNATCH_RUST_API_BINARY;
 
-type RequestOptions = { method?: string; headers?: Record<string, string> };
+type RequestOptions = { method?: string; headers?: Record<string, string | string[]>; body?: string };
 type HttpResponse = { status: number | undefined; headers: Headers; body: string };
 
-function getResponse(port: number, path: string, options: RequestOptions = {}) {
+function getResponse(port: number, path: string, { body: requestBody, ...options }: RequestOptions = {}) {
   return new Promise<HttpResponse>((resolve, reject) => {
     const req = request({ host: '127.0.0.1', port, path, agent: false, ...options }, async (res) => {
       try {
@@ -130,7 +131,7 @@ function getResponse(port: number, path: string, options: RequestOptions = {}) {
       }
     });
     req.on('error', reject);
-    req.end();
+    req.end(requestBody);
   });
 }
 
@@ -283,6 +284,12 @@ test('Rust and Node agree on identity from the same SQLite file', { skip: !rustB
     headers: { Cookie: 'other=1; snatch_session="%' + readerCookie.charCodeAt(0).toString(16) + readerCookie.slice(1) + '"' },
   });
   await multi('malformed cookie', null, { headers: { Cookie: 'snatch_session=%FF' } });
+  await multi('first cookie across repeated headers', reader.email, {
+    headers: { Cookie: [active.headers.Cookie, administrator.headers.Cookie] },
+  });
+  await multi('duplicate Authorization blocks the cookie', null, {
+    headers: { ...active.headers, Authorization: ['Bearer ' + read.token, ''] },
+  });
   await multi('invalid Authorization blocks session', null, withAuthorization('Basic invalid'));
   await multi('read-only bearer is not a member', null, withAuthorization('bEaReR ' + read.token));
   await multi('read-write bearer is not a member', null, withAuthorization('Bearer ' + write.token));
@@ -304,6 +311,128 @@ test('Rust and Node agree on identity from the same SQLite file', { skip: !rustB
   await auto('revoked bearer cannot use auto-login', null, withAuthorization('Bearer ' + write.token));
 });
 
+test('Rust auth writes share accounts and sessions with Node', { skip: !rustBinary, timeout: 20_000 }, async (t) => {
+  const root = await readerRoot(t);
+  const data = await mkdtemp(join(tmpdir(), 'snatch-http-auth-'));
+  const path = join(data, 'test.db');
+  const db = new Database(path);
+  t.after(async () => {
+    await db.end();
+    await rm(data, { recursive: true, force: true });
+  });
+  await migrate(db);
+  const env = { SNATCH_RUST_API_DATABASE_PATH: path, SINGLE_USER_MODE: 'false', ALLOW_SIGNUP: 'true' };
+  const writeEnv = { ...env, SNATCH_RUST_API_DATABASE_WRITE: 'true' };
+  const { port: rust } = await startRustListener(t, root, writeEnv);
+  const { port: readOnly } = await startRustListener(t, root, env);
+  const node = await startNodeListener(t, root, db, { singleUser: false, autoLogin: false, allowSignup: true });
+  const password = randomBytes(24).toString('base64url') + '\u{1FAB4}\u0000';
+  const email = randomUUID() + '@example.test';
+  const input = JSON.stringify({ email: ' \uFEFF' + email.toUpperCase() + ' ', password });
+  const post = (port: number, route: string, body = '', headers: RequestOptions['headers'] = {}) =>
+    getResponse(port, '/api/auth/' + route, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body });
+  const identify = async (port: number, cookie: string, expectedEmail: string | null) => {
+    const response = await getResponse(port, '/api/auth/me', { headers: { Cookie: cookie } });
+    assert.equal(response.status, 200);
+    const { user } = JSON.parse(response.body);
+    assert.equal((user === null ? null : user.email) === expectedEmail, true);
+  };
+  const error = (response: HttpResponse, status: number, message: string) => {
+    assert.equal(response.status, status);
+    assert.deepEqual(JSON.parse(response.body), { error: message });
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.equal(response.headers.has('set-cookie'), false);
+  };
+  const session = (response: HttpResponse, status: number, expectedEmail: string, secure = false) => {
+    assert.equal(response.status, status);
+    assert.equal(JSON.parse(response.body).user.email === expectedEmail, true);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    const cookie = response.headers.get('set-cookie') ?? '';
+    assert.equal(/^snatch_session=[A-Za-z0-9_-]{43}; Max-Age=2592000; Path=\/; HttpOnly(?:; Secure)?; SameSite=Strict$/.test(cookie), true);
+    assert.equal(cookie.includes('; Secure;'), secure);
+    return cookie.split(';')[0]!;
+  };
+  const logout = (response: HttpResponse, secure = false) => {
+    assert.equal(response.status, 204);
+    assert.equal(response.body, '');
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.equal(response.headers.get('set-cookie') === 'snatch_session=; Max-Age=0; Path=/' + (secure ? '; Secure' : '') + '; SameSite=Strict', true);
+  };
+  const counts = async () => (await db.query(
+    'SELECT (SELECT count(*) FROM tenants) AS tenants, (SELECT count(*) FROM users) AS users, ' +
+    '(SELECT count(*) FROM tenant_members) AS members, (SELECT count(*) FROM sessions) AS sessions',
+  )).rows[0];
+
+  for (const route of ['signup', 'login', 'logout']) {
+    error(await post(readOnly, route, input), 404, 'API endpoint not found');
+  }
+  for (const port of [rust, node]) {
+    error(await post(port, 'signup', input, { 'Sec-Fetch-Site': '', Origin: 'http://localhost:' + port }), 403, 'Cross-origin request');
+    error(await post(port, 'signup', input, { 'Sec-Fetch-Site': ['none', 'cross-site'] }), 403, 'Cross-origin request');
+    error(await post(port, 'login', input, { 'Content-Type': 'text/plain' }), 400, 'Invalid credentials');
+    error(await post(port, 'login', '{'), 400, 'Invalid credentials');
+    error(await post(port, 'login', JSON.stringify({ email, password: '\u{1FAB4}'.repeat(1025) })), 400, 'Invalid credentials');
+    error(await post(port, 'login', JSON.stringify({ email, password: '\u{1FAB4}'.repeat(1024) })), 401, 'Invalid email or password');
+    error(await post(port, 'login', input, { 'Content-Type': ['application/json', 'text/plain'] }), 400, 'Invalid credentials');
+  }
+  error(await post(rust, 'signup', ' '.repeat(1_250_001)), 413, 'Request too large');
+  assert.deepEqual(await counts(), { tenants: 0, users: 0, members: 0, sessions: 0 });
+
+  const secureHeaders = { 'Sec-Fetch-Site': '', 'X-Forwarded-Proto': 'https', Origin: 'https://127.0.0.1:' + rust };
+  const responses = await Promise.all([post(rust, 'signup', input, secureHeaders), post(rust, 'signup', input, secureHeaders)]);
+  assert.deepEqual(responses.map(response => response.status).sort(), [201, 409]);
+  error(responses.find(response => response.status === 409)!, 409, 'Email is already registered');
+  const rustCookie = session(responses.find(response => response.status === 201)!, 201, email, true);
+  assert.deepEqual(await counts(), { tenants: 1, users: 1, members: 1, sessions: 1 });
+  await identify(node, rustCookie, email);
+  await identify(readOnly, rustCookie, email);
+  const nodeCookie = session(await post(node, 'login', input), 200, email);
+  await identify(rust, nodeCookie, email);
+  error(await post(rust, 'logout', '', { Cookie: nodeCookie, 'Sec-Fetch-Site': 'cross-site' }), 403, 'Cross-origin request');
+  await identify(node, nodeCookie, email);
+  logout(await post(rust, 'logout', '', { ...secureHeaders, Cookie: [nodeCookie, rustCookie], Authorization: ['Basic invalid', ''] }), true);
+  await identify(node, nodeCookie, null);
+  await identify(node, rustCookie, email);
+  logout(await post(node, 'logout', '', { Cookie: rustCookie }));
+  await identify(rust, rustCookie, null);
+  logout(await post(rust, 'logout', '', { Cookie: 'snatch_session=' + encodeURIComponent('%') }));
+
+  const noSignup = await startRustListener(t, root, { ...writeEnv, ALLOW_SIGNUP: 'false' });
+  error(await post(noSignup.port, 'signup', '{'), 403, 'Signup is disabled');
+  const nodeEmail = randomUUID() + '@example.test';
+  const nodeInput = JSON.stringify({ email: nodeEmail, password });
+  const originalCookie = session(await post(node, 'signup', nodeInput), 201, nodeEmail);
+  const { rows: [expired] } = await db.query<{ expires_at: Date }>(
+    'UPDATE sessions SET expires_at = $1 RETURNING expires_at', [new Date(0)],
+  );
+  assert.equal(expired?.expires_at.getTime(), 0);
+  const loginCookie = session(await post(noSignup.port, 'login', nodeInput), 200, nodeEmail);
+  assert.equal((await counts())?.sessions, 1);
+  await identify(node, originalCookie, null);
+  await identify(node, loginCookie, nodeEmail);
+  error(await post(rust, 'login', JSON.stringify({ email: nodeEmail, password: randomUUID() })), 401, 'Invalid email or password');
+  error(await post(rust, 'login', JSON.stringify({ email: randomUUID() + '@example.test', password })), 401, 'Invalid email or password');
+
+  const adminEmail = randomUUID() + '@example.test';
+  await seedAdmin(db, { email: adminEmail, password });
+  const single = await startRustListener(t, root, { ...writeEnv, SINGLE_USER_MODE: 'true' });
+  error(await post(single.port, 'signup', input), 403, 'Signup is disabled');
+  error(await post(single.port, 'login', nodeInput), 401, 'Invalid email or password');
+  const adminCookie = session(await post(single.port, 'login', JSON.stringify({ email: adminEmail, password })), 200, adminEmail);
+  await identify(single.port, adminCookie, adminEmail);
+
+  const before = await counts();
+  const rolledBackEmail = randomUUID() + '@example.test';
+  const rolledBackInput = JSON.stringify({ email: rolledBackEmail, password });
+  await db.query("CREATE TRIGGER reject_session BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT, 'fixture failure'); END");
+  const failed = await post(rust, 'signup', rolledBackInput);
+  assert.equal(failed.status, 500);
+  assert.equal(failed.headers.has('set-cookie'), false);
+  assert.deepEqual(await counts(), before);
+  await db.query('DROP TRIGGER reject_session');
+  session(await post(rust, 'signup', rolledBackInput), 201, rolledBackEmail);
+});
+
 test('Rust requires an explicit existing development SQLite file', { skip: !rustBinary, timeout: 10_000 }, async (t) => {
   const root = await readerRoot(t);
   const data = await mkdtemp(join(tmpdir(), 'snatch-http-invalid-db-'));
@@ -314,6 +443,10 @@ test('Rust requires an explicit existing development SQLite file', { skip: !rust
   assert.equal(response.status, 404);
   assert.equal(response.headers.get('cache-control'), 'no-store');
   assert.deepEqual(await readdir(data), []);
+  const noPath = startRust(t, root, 0, { SNATCH_RUST_API_DATABASE_WRITE: 'true', DATABASE_PATH: path });
+  const [code, signal] = await noPath.closed;
+  assert.equal(signal, null);
+  assert.ok(typeof code === 'number' && code !== 0);
   const rejectStartup = async (databasePath: string) => {
     const { closed } = startRust(t, root, 0, { SNATCH_RUST_API_DATABASE_PATH: databasePath }, data);
     const [code, signal] = await closed;

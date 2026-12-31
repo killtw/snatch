@@ -1,6 +1,6 @@
 mod http;
 
-use snatch_api::auth::{Auth, AuthConfig};
+use snatch_api::auth::{Auth, AuthConfig, DatabaseAccess};
 use std::{env, io, path::PathBuf};
 use tokio::{
     net::TcpListener,
@@ -24,7 +24,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
 
-    let auth = env::var_os("SNATCH_RUST_API_DATABASE_PATH")
+    let database_path = env::var_os("SNATCH_RUST_API_DATABASE_PATH");
+    let access = if env::var("SNATCH_RUST_API_DATABASE_WRITE").as_deref() == Ok("true") {
+        if database_path.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SQLite writes require SNATCH_RUST_API_DATABASE_PATH",
+            )
+            .into());
+        }
+        DatabaseAccess::ReadWrite
+    } else {
+        DatabaseAccess::ReadOnly
+    };
+    let auth = database_path
         .map(|path| {
             let path = PathBuf::from(path).canonicalize()?;
             if path.starts_with(&root) {
@@ -34,13 +47,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .into());
             }
-            Auth::open(
+            Auth::open_with_access(
                 &path,
                 AuthConfig {
                     single_user: env::var("SINGLE_USER_MODE").as_deref() != Ok("false"),
                     allow_signup: env::var("ALLOW_SIGNUP").as_deref() == Ok("true"),
                     auto_login: env::var("AUTO_LOGIN_SINGLE_USER").as_deref() == Ok("true"),
                 },
+                access,
             )
         })
         .transpose()?;

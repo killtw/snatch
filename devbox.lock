@@ -1,6 +1,12 @@
 {
   "lockfile_version": "1",
   "packages": {
+    "github:NixOS/nixpkgs/c844c734907996d0ba3628f9b4815934b41e6248#openssl": {
+      "resolved": "github:NixOS/nixpkgs/c844c734907996d0ba3628f9b4815934b41e6248#openssl"
+    },
+    "github:NixOS/nixpkgs/c844c734907996d0ba3628f9b4815934b41e6248#pkg-config": {
+      "resolved": "github:NixOS/nixpkgs/c844c734907996d0ba3628f9b4815934b41e6248#pkg-config"
+    },
     "github:NixOS/nixpkgs/nixpkgs-unstable": {
       "last_modified": "2026-12-30T06:52:16Z",
       "resolved": "github:NixOS/nixpkgs/c844c734907996d0ba3628f9b4815934b41e6248?lastModified=1798613536&narHash=sha256-rI7bDbY2rfK1YowuoHYtnbwXe7WD2nwa%2BHBCUgoArbw%3D"
