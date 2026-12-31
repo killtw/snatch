@@ -21,6 +21,7 @@ import { createSession, createToken, revokeSession, revokeToken, seedAdmin, sign
 import { createNodeBookCleanupQueue } from '../src/book-cleanup-jobs.js';
 import { extractOne } from '../src/books.js';
 import { Database, migrate } from '../src/db.js';
+import { createNodeEbookQueue } from '../src/ebook-jobs.js';
 import { pollOne } from '../src/feeds.js';
 import { createHttpApp } from '../src/http.js';
 import { cleanDeletedBook } from '../src/mcp-items.js';
@@ -812,31 +813,37 @@ test('Rust and Node share tenant-scoped book details and reading progress', { sk
 
 function uploadPdf() {
   let pdf = '%PDF-1.4\n';
+  const content = 'BT /F1 12 Tf 20 100 Td (PDF search fixture) Tj ET';
   const offsets = [
     '<< /Type /Catalog /Pages 2 0 R >>',
     '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
-    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    '<< /Length ' + content.length + ' >>\nstream\n' + content + '\nendstream',
+    '<< /Title (PDF fixture) /Author (PDF Author) >>',
   ].map((object, index) => {
     const offset = pdf.length;
     pdf += (index + 1) + ' 0 obj\n' + object + '\nendobj\n';
     return String(offset).padStart(10, '0') + ' 00000 n \n';
   });
-  return Buffer.from(pdf + 'xref\n0 4\n0000000000 65535 f \n' + offsets.join('') +
-    'trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n' + pdf.length + '\n%%EOF\n');
+  return Buffer.from(pdf + 'xref\n0 7\n0000000000 65535 f \n' + offsets.join('') +
+    'trailer\n<< /Size 7 /Root 1 0 R /Info 6 0 R >>\nstartxref\n' + pdf.length + '\n%%EOF\n');
 }
 
-function uploadEpub({ chapter = 'chapter%20one.xhtml', corrupt = false, extra }: {
-  chapter?: string; corrupt?: boolean; extra?: [string, Buffer][];
+function uploadEpub({ chapter = 'chapter%20one.xhtml', corrupt = false, cover, extra }: {
+  chapter?: string; corrupt?: boolean; cover?: Buffer; extra?: [string, Buffer][];
 } = {}) {
   const entries: [string, Buffer][] = [
     ['mimetype', Buffer.from('application/epub+zip')],
     ['META-INF/container.xml', Buffer.from('<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container">' +
       '<rootfiles><rootfile full-path="content/book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')],
-    ['content/book.opf', Buffer.from('<package xmlns="http://www.idpf.org/2007/opf"><metadata>' +
-      '<dc:title xmlns:dc="http://purl.org/dc/elements/1.1/">HTTP fixture</dc:title></metadata>' +
-      '<manifest><item id="one" href="' + chapter + '" media-type="application/xhtml+xml"/></manifest>' +
-      '<spine><itemref idref="one"/></spine></package>')],
-    ['content/chapter one.xhtml', Buffer.from('<p>Extracted through the Node worker.</p>')],
+    ['content/book.opf', Buffer.from('<package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/"><metadata>' +
+      '<dc:title>HTTP fixture</dc:title><dc:creator>Fixture Author</dc:creator></metadata>' +
+      '<manifest><item id="one" href="' + chapter + '" media-type="application/xhtml+xml"/>' +
+      (cover ? '<item id="cover" href="cover.png" properties="cover-image" media-type="image/png"/>' : '') +
+      '</manifest><spine><itemref idref="one"/></spine></package>')],
+    ['content/chapter one.xhtml', Buffer.from('<p>Extracted through the Node worker.</p><script>Exclude this.</script>')],
+    ...(cover ? [['content/cover.png', cover] as [string, Buffer]] : []),
     ...(extra ?? []),
   ];
   const local: Buffer[] = [];
@@ -1115,6 +1122,113 @@ test('Rust and Node accept book uploads and imports with the shared extraction q
   assert.equal(JSON.parse(rustEpub.body).status, 'ready');
   assert.equal(JSON.parse(rustEpub.body).title, 'HTTP fixture');
   assert.match(JSON.parse(rustEpub.body).markdown, /Extracted through the Node worker/);
+});
+
+test('Rust extracts ebooks with the shared Node queue and library', { skip: !rustBinary, timeout: 25_000 }, async (t) => {
+  const root = await readerRoot(t);
+  const storage = await mkdtemp(join(tmpdir(), 'snatch-http-ebook-worker-'));
+  const path = join(storage, 'test.db');
+  const db = new Database(path);
+  const priorStorage = process.env.STORAGE_DIR;
+  process.env.STORAGE_DIR = storage;
+  t.after(async () => {
+    if (priorStorage === undefined) delete process.env.STORAGE_DIR;
+    else process.env.STORAGE_DIR = priorStorage;
+    await db.end();
+    await rm(storage, { recursive: true, force: true });
+  });
+  await migrate(db);
+  const reader = await signup(db, { email: 'ebook@example.test', password: 'Fixture ebook password' });
+  const other = await signup(db, { email: 'other-ebook@example.test', password: 'Fixture ebook password' });
+  assert.ok(reader && other);
+  const tenant = reader.tenantId;
+  const headers = { Authorization: 'Bearer ' + (await createToken(db, tenant, 'ebook test', 'read_write')).token };
+  const env = {
+    SINGLE_USER_MODE: 'false', PATH: process.env.PATH ?? '', SNATCH_RUST_API_DATABASE_PATH: path,
+    SNATCH_RUST_API_DATABASE_WRITE: 'true', SNATCH_RUST_API_STORAGE_DIR: storage,
+  };
+  const disabled = await startRustListener(t, root, env);
+  const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const upload = async (kind: string, body: Buffer) => {
+    const response = await getResponse(disabled.port, '/api/books/upload', {
+      method: 'POST', headers: { ...headers, 'X-Filename': 'fixture.' + kind }, body,
+    });
+    assert.equal(response.status, 201, response.body);
+    return (JSON.parse(response.body) as { id: string }).id;
+  };
+  const epub = await upload('epub', uploadEpub({ cover: png }));
+  const pdf = await upload('pdf', uploadPdf());
+  const bad = await upload('epub', uploadEpub());
+  const rejected = await upload('epub', uploadEpub({ cover: png }));
+  const directory = (id: string) => join(storage, 'books', tenant, id);
+  const state = async (id: string) => (await db.query<{ status: string; title: string; markdown: string }>(
+    'SELECT status, title, markdown FROM items WHERE tenant_id = $1 AND id = $2', [tenant, id])).rows[0];
+  const job = async (id: string) => (await db.query<{ attempts: number; lease_token: string | null; deferred: number }>(
+    "SELECT attempts, lease_token, available_at > strftime('%Y-%m-%dT%H:%M:%f000Z', 'now') AS deferred FROM ebook_jobs WHERE tenant_id = $1 AND item_id = $2", [tenant, id])).rows[0];
+  const waitFor = async (condition: () => Promise<boolean>) => {
+    while (!await condition()) await delay(25, undefined, { signal: t.signal });
+  };
+  assert.deepEqual(await job(epub), { attempts: 0, lease_token: null, deferred: 0 });
+  assert.equal((await state(pdf))?.status, 'pending');
+  const outside = join(storage, 'outside');
+  const valid = uploadEpub({ cover: png });
+  await writeFile(outside, valid);
+  await unlink(join(directory(bad), 'original'));
+  await symlink(outside, join(directory(bad), 'original'));
+  await db.query('UPDATE ebooks SET byte_length = $3 WHERE tenant_id = $1 AND item_id = $2', [tenant, bad, valid.length]);
+  await db.query("INSERT INTO items (tenant_id, id, kind, url, title, status) VALUES ($1, $2, 'epub', '', 'Other tenant', 'pending')", [other.tenantId, epub]);
+  await db.query("INSERT INTO ebooks (tenant_id, item_id, filename, byte_length) VALUES ($1, $2, 'foreign.epub', 1)", [other.tenantId, epub]);
+  await db.query("INSERT INTO ebook_jobs (tenant_id, item_id, available_at) VALUES ($1, $2, '2099-01-01T00:00:00.000000Z')", [other.tenantId, epub]);
+  const expired = '2000-01-01T00:00:00.000000Z';
+  await db.query('UPDATE ebook_jobs SET available_at = $3 WHERE tenant_id = $1 AND item_id = $2', [tenant, epub, expired]);
+  const nodeQueue = createNodeEbookQueue(db);
+  const lease = await nodeQueue.claim();
+  assert.ok(lease && lease.itemId === epub && lease.tenantId === tenant);
+  await db.query("CREATE TRIGGER reject_ebook_result BEFORE UPDATE OF markdown ON items WHEN old.id = '" + rejected +
+    "' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END");
+
+  const worker = await startRustListener(t, root, { ...env, SNATCH_RUST_API_EBOOK_WORKER: 'true' });
+  const [failure] = await once(worker.child.stderr, 'data', { signal: t.signal });
+  assert.match(String(failure), /Could not process a SQLite ebook job/);
+  await waitFor(async () => (await state(pdf))?.status === 'ready');
+  assert.equal((await job(epub))?.lease_token, lease.token);
+  assert.equal((await state(epub))?.status, 'pending');
+  assert.deepEqual(await state(pdf), { status: 'ready', title: 'PDF fixture', markdown: 'PDF search fixture' });
+  assert.deepEqual(await readdir(directory(rejected)), ['original']);
+  assert.equal((await state(rejected))?.status, 'pending');
+  assert.ok((await job(rejected))?.lease_token);
+  await waitFor(async () => (await job(bad))?.deferred === 1);
+  assert.deepEqual(await job(bad), { attempts: 1, lease_token: null, deferred: 1 });
+  await db.query('UPDATE ebook_jobs SET lease_until = $3 WHERE tenant_id = $1 AND item_id = $2', [tenant, epub, expired]);
+  await db.query('UPDATE ebook_jobs SET attempts = 2, available_at = $3 WHERE tenant_id = $1 AND item_id = $2', [tenant, bad, expired]);
+  await waitFor(async () => (await state(epub))?.status === 'ready' && (await state(bad))?.status === 'blocked');
+  assert.equal(await nodeQueue.finish(lease, null), false);
+  assert.equal(await job(epub), undefined);
+  assert.equal(await job(bad), undefined);
+  assert.deepEqual(await readdir(directory(bad)), ['original']);
+  assert.deepEqual(await readFile(outside), valid);
+  assert.deepEqual(await state(epub), { status: 'ready', title: 'HTTP fixture', markdown: 'Extracted through the Node worker.' });
+  assert.deepEqual((await db.query('SELECT title, status FROM items WHERE tenant_id = $1 AND id = $2', [other.tenantId, epub])).rows,
+    [{ title: 'Other tenant', status: 'pending' }]);
+
+  const config = { singleUser: false, allowSignup: false, autoLogin: false };
+  const node = await startNodeListener(t, root, db, config);
+  for (const [id, author] of [[pdf, 'PDF Author'], [epub, 'Fixture Author']] as const) {
+    const details = await getResponse(node, '/api/books/' + id, { headers });
+    assert.equal(details.status, 200, details.body);
+    const book = JSON.parse(details.body);
+    assert.equal(book.author, author);
+    assert.equal(book.hasCover, true);
+    for (const port of [node, worker.port]) {
+      const cover = await getResponse(port, '/api/books/' + id + '/cover', { headers });
+      assert.equal(cover.status, 200);
+      assert.equal(cover.headers.get('Content-Type'), 'image/png');
+      if (id === epub) assert.deepEqual(cover.bytes, png);
+      else assert.deepEqual(cover.bytes.subarray(0, png.length), png);
+    }
+  }
+  worker.child.kill('SIGTERM');
+  assert.deepEqual(await worker.closed, [0, null]);
 });
 
 test('Rust and Node serve tenant-scoped book originals and covers', { skip: !rustBinary, timeout: 15_000 }, async (t) => {
@@ -3327,6 +3441,12 @@ test('Rust requires an explicit existing development SQLite file', { skip: !rust
   await rejectStartup(path, { ...cleanup, ...storage });
   await rejectStartup(path, { ...cleanup, ...write, STORAGE_DIR: data });
   await rejectStartup(path, { ...cleanup, ...write, SNATCH_RUST_API_STORAGE_DIR: root });
+  const ebook = { SNATCH_RUST_API_EBOOK_WORKER: 'true' };
+  await rejectStartup(path, { ...ebook, ...storage });
+  await rejectStartup(path, { ...ebook, ...write, STORAGE_DIR: data });
+  await rejectStartup(path, { ...ebook, ...write, SNATCH_RUST_API_STORAGE_DIR: root });
+  await symlink(root, join(data, 'books'));
+  await rejectStartup(path, { ...ebook, ...write, ...storage });
 });
 
 test('Rust and Node serve stateless MCP with tenant-scoped PATs', { skip: !rustBinary, timeout: 30_000 }, async (t) => {

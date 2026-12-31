@@ -112,6 +112,10 @@ The Rust `/mcp` endpoint accepts personal access tokens in either database mode.
 
 To let the Rust API clean up deleted book files, set `SNATCH_RUST_API_BOOK_CLEANUP=true` along with `SNATCH_RUST_API_DATABASE_WRITE=true` and `SNATCH_RUST_API_STORAGE_DIR` pointing to the existing development storage directory. Rust and Node can both process jobs in the shared cleanup queue. If you leave the Rust worker disabled, run the Node background workers to clean up deleted book files.
 
+The Rust API's ebook extraction worker is off by default. To enable it, set `SNATCH_RUST_API_EBOOK_WORKER=true` and `SNATCH_RUST_API_DATABASE_WRITE=true`. Point `SNATCH_RUST_API_DATABASE_PATH` at the existing, migrated SQLite database and `SNATCH_RUST_API_STORAGE_DIR` at the existing development storage directory shared with Node. For PDF extraction, put `pdfinfo`, `pdftotext` and `pdftoppm` on `PATH`. Linux also requires `prlimit`.
+
+Rust processes one PDF or EPUB at a time. Node and Rust use the same 90-second SQLite leases and retry failed jobs up to three total extraction attempts. Rust finishes the current job on shutdown. To return to Node-only ebook extraction, unset `SNATCH_RUST_API_EBOOK_WORKER`, restart the Rust API, and run the Node worker with the same database and storage directory.
+
 With `SNATCH_RUST_API_DATABASE_PATH` unset, the entry point runs without a database. Unavailable `/api` routes return JSON 404 errors, and `/mcp` returns a JSON-RPC 501 error.
 
 Outside Devbox, install OpenSSL development files and `pkg-config` before building. The Rust executable links to OpenSSL's `libcrypto`.

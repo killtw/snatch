@@ -2,17 +2,18 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     fs::File,
-    io::{self, BufReader, Read},
+    io::{self, BufReader, Read, Seek},
     path::Path,
     process::Stdio,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
+use dom_query::{Document as Html, NodeRef};
 use flate2::bufread::DeflateDecoder;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use rawzip::{
-    CompressionMethod, RECOMMENDED_BUFFER_SIZE, ZipArchive, ZipFileHeaderRecord,
-    extra_fields::ExtraFieldId,
+    CompressionMethod, FileReader, RECOMMENDED_BUFFER_SIZE, ZipArchive, ZipArchiveEntryWayfinder,
+    ZipFileHeaderRecord, extra_fields::ExtraFieldId,
 };
 use roxmltree::{Document, ParsingOptions};
 use tokio::{
@@ -26,6 +27,9 @@ const MIB: u64 = 1024 * 1024;
 const EPUB_TYPE: &[u8] = b"application/epub+zip";
 const CONTAINER_PATH: &str = "META-INF/container.xml";
 const CONTAINER_NS: &str = "urn:oasis:names:tc:opendocument:xmlns:container";
+const DC_NS: &str = "http://purl.org/dc/elements/1.1/";
+const TEXT_LIMIT: usize = 500_000;
+const COVER_LIMIT: u64 = 4 * MIB;
 const OPF_NS: &str = "http://www.idpf.org/2007/opf";
 
 pub enum BookFormat {
@@ -63,7 +67,9 @@ pub async fn validate(path: &Path) -> io::Result<Option<BookFormat>> {
         &prefix,
         [b'%', b'P', b'D', b'F', b'-', b'1' | b'2', b'.', b'0'..=b'9']
     ) {
-        return Ok(pdf_pages(path).await.map(BookFormat::Pdf));
+        return Ok(pdf_info(path.as_os_str(), Stdio::null())
+            .await
+            .map(|info| BookFormat::Pdf(info.pages)));
     }
     if prefix.starts_with(b"PK\x03\x04") {
         let file = file.into_std().await;
@@ -76,35 +82,35 @@ pub async fn validate(path: &Path) -> io::Result<Option<BookFormat>> {
     Ok(None)
 }
 
-async fn pdf_pages(path: &Path) -> Option<u32> {
-    const OUTPUT_LIMIT: u64 = 64 * 1024;
-
-    async fn read_output(stream: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
+async fn poppler(
+    command: &str,
+    args: &[&std::ffi::OsStr],
+    stdin: Stdio,
+    limit: u64,
+) -> Option<Vec<u8>> {
+    async fn read_output(stream: impl AsyncRead + Unpin, limit: u64) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
-        stream
-            .take(OUTPUT_LIMIT + 1)
-            .read_to_end(&mut bytes)
-            .await?;
-        if bytes.len() as u64 > OUTPUT_LIMIT {
-            return Err(io::Error::other("pdfinfo output too large"));
+        stream.take(limit + 1).read_to_end(&mut bytes).await?;
+        if bytes.len() as u64 > limit {
+            return Err(io::Error::other("Poppler output too large"));
         }
         Ok(bytes)
     }
 
+    let executable = command;
     let mut command = if cfg!(target_os = "linux") {
         let mut command = Command::new("prlimit");
-        command.args(["--as=1073741824", "--", "pdfinfo"]);
+        command.args(["--as=1073741824", "--", executable]);
         command
     } else {
-        Command::new("pdfinfo")
+        Command::new(executable)
     };
     let mut child = command
-        .args(["-enc", "UTF-8"])
-        .arg(path)
+        .args(args)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("LC_ALL", "C")
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -113,14 +119,32 @@ async fn pdf_pages(path: &Path) -> Option<u32> {
     let stdout = child.stdout.take()?;
     let stderr = child.stderr.take()?;
     let (status, output, _) = timeout(Duration::from_secs(12), async {
-        tokio::try_join!(child.wait(), read_output(stdout), read_output(stderr))
+        tokio::try_join!(
+            child.wait(),
+            read_output(stdout, limit),
+            read_output(stderr, 64 * 1024)
+        )
     })
     .await
     .ok()?
     .ok()?;
-    if !status.success() {
-        return None;
-    }
+    status.success().then_some(output)
+}
+
+struct PdfInfo {
+    pages: u32,
+    title: Option<String>,
+    author: Option<String>,
+}
+
+async fn pdf_info(path: &std::ffi::OsStr, stdin: Stdio) -> Option<PdfInfo> {
+    let output = poppler(
+        "pdfinfo",
+        &["-enc".as_ref(), "UTF-8".as_ref(), path],
+        stdin,
+        64 * 1024,
+    )
+    .await?;
     let output = String::from_utf8_lossy(&output);
     let field = |key| {
         output
@@ -130,7 +154,11 @@ async fn pdf_pages(path: &Path) -> Option<u32> {
             .map(|value| value.trim_start_matches([' ', '\t']))
     };
     let pages: u32 = field("Pages:")?.trim().parse().ok()?;
-    (field("Encrypted:")? == "no" && (1..=100_000).contains(&pages)).then_some(pages)
+    (field("Encrypted:")? == "no" && (1..=100_000).contains(&pages)).then(|| PdfInfo {
+        pages,
+        title: field("Title:").and_then(metadata),
+        author: field("Author:").and_then(metadata),
+    })
 }
 
 fn zip_name<'a>(entry: &'a ZipFileHeaderRecord<'_>) -> Option<Cow<'a, str>> {
@@ -181,54 +209,65 @@ fn valid_zip_path(name: &str) -> bool {
             .all(|part| !matches!(part, "" | "." | ".."))
 }
 
-fn validate_epub(file: File) -> Option<()> {
-    let mut buffer = vec![0; RECOMMENDED_BUFFER_SIZE];
-    let archive = ZipArchive::from_file(file, &mut buffer).ok()?;
-    let count = archive.entries_hint();
-    if count > 2048 {
-        return None;
-    }
-    let mut entries = archive.entries(&mut buffer);
-    let mut files = HashMap::new();
-    let mut total = 0;
-    while let Some(entry) = entries.next_entry().ok()? {
-        let name = zip_name(&entry)?;
-        let size = entry.uncompressed_size_hint();
-        let method = entry.compression_method();
-        let mode = (entry.external_attributes() >> 16) & 0o170000;
-        if files.len() as u64 >= count
-            || !valid_zip_path(&name)
-            || (name == "mimetype" && entry.local_header_offset() != 0)
-            || size > 32 * MIB
-            || entry.flags().is_encrypted()
-            || entry.flags().has_strong_encryption()
-            || !matches!(mode, 0 | 0o100000 | 0o040000)
-            || !matches!(
-                method,
-                CompressionMethod::STORE | CompressionMethod::DEFLATE
-            )
-            || (method == CompressionMethod::STORE && entry.compressed_size_hint() != size)
-        {
+type ZipEntries = HashMap<String, (ZipArchiveEntryWayfinder, CompressionMethod)>;
+
+struct EpubArchive {
+    archive: ZipArchive<FileReader>,
+    files: ZipEntries,
+}
+
+impl EpubArchive {
+    fn open(file: File) -> Option<Self> {
+        let mut buffer = vec![0; RECOMMENDED_BUFFER_SIZE];
+        let archive = ZipArchive::from_file(file, &mut buffer).ok()?;
+        let count = archive.entries_hint();
+        if count > 2048 {
             return None;
         }
-        total += size;
-        if total > 256 * MIB
-            || files
-                .insert(name.into_owned(), (entry.wayfinder(), method))
-                .is_some()
-        {
+        let mut entries = archive.entries(&mut buffer);
+        let mut files = HashMap::new();
+        let mut total = 0;
+        while let Some(entry) = entries.next_entry().ok()? {
+            let name = zip_name(&entry)?;
+            let size = entry.uncompressed_size_hint();
+            let method = entry.compression_method();
+            let mode = (entry.external_attributes() >> 16) & 0o170000;
+            if files.len() as u64 >= count
+                || !valid_zip_path(&name)
+                || (name == "mimetype" && entry.local_header_offset() != 0)
+                || size > 32 * MIB
+                || entry.flags().is_encrypted()
+                || entry.flags().has_strong_encryption()
+                || !matches!(mode, 0 | 0o100000 | 0o040000)
+                || !matches!(
+                    method,
+                    CompressionMethod::STORE | CompressionMethod::DEFLATE
+                )
+                || (method == CompressionMethod::STORE && entry.compressed_size_hint() != size)
+            {
+                return None;
+            }
+            total += size;
+            if total > 256 * MIB
+                || files
+                    .insert(name.into_owned(), (entry.wayfinder(), method))
+                    .is_some()
+            {
+                return None;
+            }
+        }
+        if files.len() as u64 != count {
             return None;
         }
-    }
-    if files.len() as u64 != count {
-        return None;
+
+        Some(Self { archive, files })
     }
 
-    let read_entry = |name: &str, capture_limit: u64| -> Option<Vec<u8>> {
-        let &(locator, method) = files.get(name)?;
-        let entry = archive.get_entry(locator).ok()?;
+    fn read_entry(&self, name: &str, capture_limit: u64) -> Option<Vec<u8>> {
+        let &(locator, method) = self.files.get(name)?;
+        let entry = self.archive.get_entry(locator).ok()?;
         let size = locator.uncompressed_size_hint();
-        if entry.compressed_data_range().1 > archive.directory_offset()
+        if entry.compressed_data_range().1 > self.archive.directory_offset()
             || (capture_limit != 0 && !(1..=capture_limit).contains(&size))
         {
             return None;
@@ -246,65 +285,367 @@ fn validate_epub(file: File) -> Option<()> {
             reader.read_to_end(&mut output).ok()? as u64
         };
         (read == size).then_some(output)
-    };
-    let (_, method) = files.get("mimetype")?;
-    if *method != CompressionMethod::STORE
-        || read_entry("mimetype", EPUB_TYPE.len() as u64)? != EPUB_TYPE
-    {
-        return None;
     }
-    let container = read_entry(CONTAINER_PATH, 64 * 1024)?;
-    let container = xml(&container, CONTAINER_NS, "container")?;
-    let package_path = container
-        .root_element()
-        .children()
-        .flat_map(|node| node.children())
-        .filter(|node| {
-            node.has_tag_name((CONTAINER_NS, "rootfile"))
-                && node.attribute("media-type") == Some("application/oebps-package+xml")
-        })
-        .find_map(|node| internal_path(node.attribute("full-path")?, ""))?;
-    let package = read_entry(&package_path, MIB)?;
-    let package = xml(&package, OPF_NS, "package")?;
-    let mut manifest = HashMap::new();
-    let mut spine = Vec::new();
-    for section in package.root_element().children() {
-        if section.has_tag_name((OPF_NS, "manifest")) {
-            for item in section
-                .children()
-                .filter(|node| node.has_tag_name((OPF_NS, "item")))
-            {
-                if let Some(id) = item.attribute("id").filter(|id| !id.is_empty())
-                    && let Some(path) = item
-                        .attribute("href")
-                        .and_then(|href| internal_path(href, &package_path))
+
+    fn entry_size(&self, name: &str) -> Option<u64> {
+        Some(self.files.get(name)?.0.uncompressed_size_hint())
+    }
+
+    fn package(&self) -> Option<EpubPackage> {
+        let (_, method) = self.files.get("mimetype")?;
+        if *method != CompressionMethod::STORE
+            || self.read_entry("mimetype", EPUB_TYPE.len() as u64)? != EPUB_TYPE
+        {
+            return None;
+        }
+        let container = self.read_entry(CONTAINER_PATH, 64 * 1024)?;
+        let container = xml(&container, CONTAINER_NS, "container")?;
+        let package_path = container
+            .root_element()
+            .children()
+            .flat_map(|node| node.children())
+            .filter(|node| {
+                node.has_tag_name((CONTAINER_NS, "rootfile"))
+                    && node.attribute("media-type") == Some("application/oebps-package+xml")
+            })
+            .find_map(|node| internal_path(node.attribute("full-path")?, ""))?;
+        let package = self.read_entry(&package_path, MIB)?;
+        let package = xml(&package, OPF_NS, "package")?;
+        let mut manifest = Vec::new();
+        let mut spine = Vec::new();
+        let mut title = None;
+        let mut author = None;
+        let mut cover_id = None;
+        for section in package.root_element().children() {
+            if section.has_tag_name((OPF_NS, "manifest")) {
+                for item in section
+                    .children()
+                    .filter(|node| node.has_tag_name((OPF_NS, "item")))
                 {
-                    manifest.insert(id, (path, item.attribute("media-type")));
+                    if let Some(id) = item.attribute("id").filter(|id| !id.is_empty())
+                        && let Some(path) = item
+                            .attribute("href")
+                            .and_then(|href| internal_path(href, &package_path))
+                    {
+                        manifest.push((
+                            id,
+                            ManifestItem {
+                                path,
+                                mime: item.attribute("media-type"),
+                                cover: item.attribute("properties").is_some_and(|value| {
+                                    value
+                                        .split_whitespace()
+                                        .any(|property| property == "cover-image")
+                                }),
+                            },
+                        ));
+                    }
+                }
+            } else if section.has_tag_name((OPF_NS, "spine")) {
+                spine.extend(
+                    section
+                        .children()
+                        .filter(|node| node.has_tag_name((OPF_NS, "itemref")))
+                        .filter_map(|node| node.attribute("idref")),
+                );
+            } else if section.has_tag_name((OPF_NS, "metadata")) {
+                for node in section.children() {
+                    if title.is_none() && node.has_tag_name((DC_NS, "title")) {
+                        title = metadata(
+                            &node
+                                .descendants()
+                                .filter(|node| node.is_text())
+                                .filter_map(|node| node.text())
+                                .collect::<String>(),
+                        );
+                    } else if author.is_none() && node.has_tag_name((DC_NS, "creator")) {
+                        author = metadata(
+                            &node
+                                .descendants()
+                                .filter(|node| node.is_text())
+                                .filter_map(|node| node.text())
+                                .collect::<String>(),
+                        );
+                    } else if node.has_tag_name((OPF_NS, "meta"))
+                        && node.attribute("name") == Some("cover")
+                    {
+                        cover_id = node.attribute("content");
+                    }
                 }
             }
-        } else if section.has_tag_name((OPF_NS, "spine")) {
-            spine.extend(
-                section
-                    .children()
-                    .filter(|node| node.has_tag_name((OPF_NS, "itemref")))
-                    .filter_map(|node| node.attribute("idref")),
-            );
         }
-    }
-    if !spine.iter().any(|id| {
-        manifest.get(id).is_some_and(|(path, mime)| {
-            matches!(mime, Some("application/xhtml+xml" | "text/html")) && files.contains_key(path)
+        let by_id: HashMap<_, _> = manifest.iter().map(|(id, item)| (*id, item)).collect();
+        let mut seen = std::collections::HashSet::new();
+        let chapters: Vec<_> = spine
+            .into_iter()
+            .filter_map(|id| by_id.get(id))
+            .filter(|item| {
+                matches!(item.mime, Some("application/xhtml+xml" | "text/html"))
+                    && self.files.contains_key(&item.path)
+                    && seen.insert(&item.path)
+            })
+            .map(|item| item.path.clone())
+            .collect();
+        if chapters.is_empty() {
+            return None;
+        }
+        let cover_path = manifest
+            .iter()
+            .find(|(_, item)| item.cover)
+            .map(|(_, item)| item)
+            .or_else(|| by_id.get(cover_id?).copied())
+            .map(|item| item.path.clone());
+        Some(EpubPackage {
+            package_path,
+            title,
+            author,
+            chapters,
+            cover_path,
         })
-    }) {
-        return None;
     }
-    for name in files
-        .keys()
-        .filter(|name| !["mimetype", CONTAINER_PATH, &package_path].contains(&name.as_str()))
-    {
-        read_entry(name, 0)?;
+}
+
+struct ManifestItem<'a> {
+    path: String,
+    mime: Option<&'a str>,
+    cover: bool,
+}
+
+struct EpubPackage {
+    package_path: String,
+    title: Option<String>,
+    author: Option<String>,
+    chapters: Vec<String>,
+    cover_path: Option<String>,
+}
+
+fn validate_epub(file: File) -> Option<()> {
+    let archive = EpubArchive::open(file)?;
+    let package = archive.package()?;
+    for name in archive.files.keys().filter(|name| {
+        !["mimetype", CONTAINER_PATH, &package.package_path].contains(&name.as_str())
+    }) {
+        archive.read_entry(name, 0)?;
     }
     Some(())
+}
+
+pub struct Cover {
+    pub bytes: Vec<u8>,
+    pub mime: &'static str,
+}
+
+impl Cover {
+    fn raster(bytes: Vec<u8>) -> Option<Self> {
+        let mime = match bytes.as_slice() {
+            [137, 80, 78, 71, 13, 10, 26, 10, ..] => "image/png",
+            [255, 216, 255, ..] => "image/jpeg",
+            [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => "image/gif",
+            [
+                b'R',
+                b'I',
+                b'F',
+                b'F',
+                _,
+                _,
+                _,
+                _,
+                b'W',
+                b'E',
+                b'B',
+                b'P',
+                ..,
+            ] => "image/webp",
+            _ => return None,
+        };
+        Some(Self { bytes, mime })
+    }
+}
+
+pub struct ExtractedBook {
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub text: String,
+    pub cover: Option<Cover>,
+}
+
+fn limited_chars(text: &str, limit: usize) -> String {
+    let mut units = 0;
+    text.chars()
+        .take_while(|ch| {
+            units += ch.len_utf16();
+            units <= limit
+        })
+        .collect()
+}
+
+fn metadata(text: &str) -> Option<String> {
+    let text = limited_chars(
+        &text
+            .replace('\0', "")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+        512,
+    );
+    (!text.is_empty()).then_some(text)
+}
+
+pub async fn extract_pdf(mut file: File) -> Option<ExtractedBook> {
+    let mut prefix = [0; 8];
+    file.read_exact(&mut prefix).ok()?;
+    if !matches!(
+        &prefix,
+        [b'%', b'P', b'D', b'F', b'-', b'1' | b'2', b'.', b'0'..=b'9']
+    ) {
+        return None;
+    }
+    let mut stdin = || {
+        file.rewind().ok()?;
+        Some(Stdio::from(file.try_clone().ok()?))
+    };
+    let info = pdf_info("-".as_ref(), stdin()?).await?;
+    let text = pdf_filter(
+        "pdftotext",
+        &["-enc", "UTF-8", "-nopgbrk", "-", "-"],
+        stdin()?,
+        16 * MIB,
+    )
+    .await?;
+    let cover = pdf_filter(
+        "pdftoppm",
+        &[
+            "-f",
+            "1",
+            "-l",
+            "1",
+            "-singlefile",
+            "-scale-to",
+            "480",
+            "-png",
+            "-",
+        ],
+        stdin()?,
+        COVER_LIMIT,
+    )
+    .await
+    .and_then(Cover::raster);
+    let text = String::from_utf8_lossy(&text).replace('\0', "");
+    Some(ExtractedBook {
+        title: info.title,
+        author: info.author,
+        text: limited_chars(text.trim(), TEXT_LIMIT),
+        cover,
+    })
+}
+
+async fn pdf_filter(command: &str, args: &[&str], stdin: Stdio, limit: u64) -> Option<Vec<u8>> {
+    let args: Vec<_> = args.iter().map(|arg| std::ffi::OsStr::new(*arg)).collect();
+    poppler(command, &args, stdin, limit).await
+}
+
+pub fn extract_epub(file: File) -> Option<ExtractedBook> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let archive = EpubArchive::open(file)?;
+    let package = archive.package()?;
+    let mut text = String::new();
+    let mut units = 0;
+    let mut bytes = 0;
+    for path in package.chapters {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let size = archive.entry_size(&path)?;
+        if size == 0 || size > 2 * MIB {
+            continue;
+        }
+        bytes += size;
+        if bytes > 24 * MIB || units >= TEXT_LIMIT {
+            break;
+        }
+        let chapter = archive.read_entry(&path, 2 * MIB)?;
+        let chapter = chapter_text(&chapter, TEXT_LIMIT - units);
+        units += chapter.encode_utf16().count() + 2;
+        text.push_str(&chapter);
+        text.push_str("\n\n");
+    }
+    let mut cover = None;
+    if let Some(path) = package.cover_path
+        && archive
+            .entry_size(&path)
+            .is_some_and(|size| (1..=COVER_LIMIT).contains(&size))
+    {
+        cover = Cover::raster(archive.read_entry(&path, COVER_LIMIT)?);
+    }
+    (Instant::now() < deadline).then(|| ExtractedBook {
+        title: package.title,
+        author: package.author,
+        text: limited_chars(text.trim(), TEXT_LIMIT),
+        cover,
+    })
+}
+
+fn chapter_text(bytes: &[u8], limit: usize) -> String {
+    enum Event<'a> {
+        Node(NodeRef<'a>),
+        Break,
+    }
+    let source = String::from_utf8_lossy(bytes);
+    let doc = Html::from(source.as_ref());
+    let mut pending = vec![Event::Node(doc.root())];
+    let mut text = String::new();
+    let mut units = 0;
+    while units < limit
+        && let Some(event) = pending.pop()
+    {
+        match event {
+            Event::Break => {
+                text.push('\n');
+                units += 1;
+            }
+            Event::Node(node) if node.is_text() => {
+                for ch in node.text().chars().filter(|&ch| ch != '\0') {
+                    units += ch.len_utf16();
+                    if units > limit {
+                        break;
+                    }
+                    text.push(ch);
+                }
+            }
+            Event::Node(node) => {
+                let name = node.node_name();
+                match name.as_deref() {
+                    Some(
+                        "head" | "script" | "style" | "svg" | "noscript" | "template" | "iframe"
+                        | "object",
+                    ) => continue,
+                    Some(
+                        "address" | "article" | "aside" | "blockquote" | "br" | "dd" | "div" | "dl"
+                        | "dt" | "figcaption" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "hr"
+                        | "li" | "ol" | "p" | "pre" | "section" | "td" | "th" | "tr" | "ul",
+                    ) => {
+                        text.push('\n');
+                        units += 1;
+                        pending.push(Event::Break);
+                    }
+                    _ => {}
+                }
+                pending.extend(node.children_it(true).map(Event::Node));
+            }
+        }
+    }
+    static WHITESPACE: std::sync::LazyLock<(regex::Regex, regex::Regex)> =
+        std::sync::LazyLock::new(|| {
+            (
+                regex::Regex::new(r"[\t\r ]+").unwrap(),
+                regex::Regex::new(r"\n\s*\n+").unwrap(),
+            )
+        });
+    let (horizontal, vertical) = &*WHITESPACE;
+    vertical
+        .replace_all(&horizontal.replace_all(&text, " "), "\n\n")
+        .trim()
+        .to_owned()
 }
 
 fn xml<'a>(bytes: &'a [u8], namespace: &str, root: &str) -> Option<Document<'a>> {

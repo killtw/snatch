@@ -4,6 +4,7 @@ mod book_format;
 mod book_upload;
 mod books;
 mod content;
+mod ebook_worker;
 mod email;
 mod feed_fetch;
 mod http;
@@ -173,6 +174,13 @@ async fn run() -> MainResult<()> {
         .into());
     }
     let storage_dir = env::var_os("SNATCH_RUST_API_STORAGE_DIR");
+    let ebook_enabled = env_enabled("SNATCH_RUST_API_EBOOK_WORKER");
+    if ebook_enabled && (!write || storage_dir.is_none()) {
+        return Err(invalid_input(
+            "Ebook background work requires SNATCH_RUST_API_DATABASE_WRITE=true and SNATCH_RUST_API_STORAGE_DIR",
+        )
+        .into());
+    }
     if cleanup_enabled && (!write || storage_dir.is_none()) {
         return Err(invalid_input(
             "Book cleanup requires SNATCH_RUST_API_DATABASE_WRITE=true and SNATCH_RUST_API_STORAGE_DIR",
@@ -232,6 +240,22 @@ async fn run() -> MainResult<()> {
                 .write_connection()
         })
         .transpose()?;
+    let ebook = if ebook_enabled {
+        let storage = Arc::clone(
+            book_storage
+                .as_ref()
+                .expect("ebook worker requires storage"),
+        );
+        storage.validate_library()?;
+        let conn = auth
+            .as_ref()
+            .expect("writes require a database path")
+            .write_connection()?;
+        ebook_worker::validate_queue(&conn)?;
+        Some((conn, storage))
+    } else {
+        None
+    };
     let (stop_cleanup, cleanup_stop) = mpsc::channel();
     let cleanup = if cleanup_enabled {
         let conn = auth
@@ -259,6 +283,11 @@ async fn run() -> MainResult<()> {
     let rss_worker = rss_conn.map(|conn| {
         tokio::task::spawn_blocking(move || rss::run_background(conn, address.port(), rss_stop))
     });
+    let (stop_ebook, ebook_stop) = mpsc::channel();
+    let ebook_worker = ebook.map(|(conn, storage)| {
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || ebook_worker::run(conn, &storage, ebook_stop, runtime))
+    });
     let app = http::app(root, auth, address.port(), email, book_storage);
     println!("Snatch Rust API listening on http://{}", address);
     let server = axum::serve(listener, app)
@@ -271,6 +300,7 @@ async fn run() -> MainResult<()> {
             let _ = stop_ai.send(());
             let _ = stop_outbound.send(());
             let _ = stop_rss.send(());
+            let _ = stop_ebook.send(());
         })
         .await;
     if let Some(cleanup) = cleanup {
@@ -284,6 +314,9 @@ async fn run() -> MainResult<()> {
     }
     if let Some(rss_worker) = rss_worker {
         rss_worker.await?;
+    }
+    if let Some(ebook_worker) = ebook_worker {
+        ebook_worker.await?;
     }
     server?;
     Ok(())

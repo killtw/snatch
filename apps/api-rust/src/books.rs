@@ -1,7 +1,7 @@
 use std::{
     ffi::{CStr, CString},
     fs::File,
-    io,
+    io::{self, Write},
     os::fd::AsFd,
     path::Path,
 };
@@ -97,6 +97,26 @@ pub struct BookAsset {
 
 pub struct BookStorage(File);
 
+pub struct PendingCover {
+    directory: File,
+    name: String,
+    committed: bool,
+}
+
+impl PendingCover {
+    pub fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for PendingCover {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = unlinkat(&self.directory, self.name.as_str(), AtFlags::empty());
+        }
+    }
+}
+
 pub struct PendingOriginal {
     tenant: File,
     directory: File,
@@ -139,6 +159,57 @@ impl BookStorage {
         Ok(Self(
             openat(CWD, root, Self::DIRECTORY, Mode::empty())?.into(),
         ))
+    }
+
+    pub fn validate_library(&self) -> io::Result<()> {
+        match openat(&self.0, "books", Self::DIRECTORY, Mode::empty()) {
+            Ok(_) | Err(Errno::NOENT) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn directory(&self, tenant: &str, id: &str) -> rustix::io::Result<File> {
+        if !path_component(tenant) || !path_component(id) {
+            return Err(Errno::INVAL);
+        }
+        let books = openat(&self.0, "books", Self::DIRECTORY, Mode::empty())?;
+        let tenant = openat(&books, tenant, Self::DIRECTORY, Mode::empty())?;
+        Ok(openat(&tenant, id, Self::DIRECTORY, Mode::empty())?.into())
+    }
+
+    pub fn extraction_input(&self, tenant: &str, id: &str) -> io::Result<(File, File)> {
+        let directory = self.directory(tenant, id)?;
+        Ok((Self::open_asset(&directory, "original")?, directory))
+    }
+
+    pub fn write_cover(directory: File, token: &str, bytes: &[u8]) -> io::Result<PendingCover> {
+        if !path_component(token) {
+            return Err(Errno::INVAL.into());
+        }
+        let name = format!("cover.{token}");
+        let mut file = File::from(openat(
+            &directory,
+            name.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        let pending = PendingCover {
+            directory,
+            name,
+            committed: false,
+        };
+        file.write_all(bytes)?;
+        Ok(pending)
+    }
+
+    fn open_asset(directory: &File, name: &str) -> rustix::io::Result<File> {
+        Ok(openat(
+            directory,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )?
+        .into())
     }
 
     pub fn remove(&self, tenant: &str, id: &str) -> io::Result<()> {
@@ -232,20 +303,11 @@ impl BookStorage {
         if !path_component(tenant) || !path_component(id) {
             return Ok(None);
         }
-        let open = || {
-            // Resolve each component relative to an open directory to avoid check/open races.
-            let books = openat(&self.0, "books", Self::DIRECTORY, Mode::empty())?;
-            let tenant = openat(&books, tenant, Self::DIRECTORY, Mode::empty())?;
-            let book = openat(&tenant, id, Self::DIRECTORY, Mode::empty())?;
-            openat(
-                &book,
-                asset.name.as_str(),
-                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-                Mode::empty(),
-            )
-        };
-        let file = match open() {
-            Ok(fd) => File::from(fd),
+        let file = match self
+            .directory(tenant, id)
+            .and_then(|directory| Self::open_asset(&directory, &asset.name))
+        {
+            Ok(file) => file,
             Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::NAMETOOLONG) => {
                 return Ok(None);
             }
