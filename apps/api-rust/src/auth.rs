@@ -1,13 +1,17 @@
 use std::{
     io,
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
 
 use axum::http::{HeaderMap, header};
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 use percent_encoding::percent_decode_str;
+use regex::Regex;
 use ring::digest::{SHA256, digest};
-use rusqlite::{Connection, OptionalExtension, Row, params, types::FromSql};
+use rusqlite::{
+    Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params, types::FromSql,
+};
 use snatch_sqlite_migrations::{open_database, open_read_only_database};
 
 use crate::password;
@@ -15,6 +19,18 @@ use crate::password;
 pub const SESSION_COOKIE: &str = "snatch_session";
 pub const SESSION_LIFETIME: u32 = 30 * 24 * 60 * 60;
 const TOKEN_PREFIX: &str = "snatch_";
+static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:[a-z0-9_'+-]+.)*[a-z0-9_'+-]*[a-z0-9_+-]@(?:[a-z0-9][a-z0-9-]*.)+[a-z]{2,}$")
+        .unwrap()
+});
+
+pub fn validate_credentials(email: &str, password: &str) -> Option<String> {
+    let email = email
+        .trim_matches(|c: char| (c.is_whitespace() && c != '') || c == '﻿')
+        .to_lowercase();
+    (email.len() <= 254 && EMAIL.is_match(&email) && (1..=1024).contains(&password.chars().count()))
+        .then_some(email)
+}
 
 const ADMIN_MEMBER: &str = "SELECT a.tenant_id, a.user_id, u.email
     FROM single_user_admin a JOIN users u ON u.id = a.user_id";
@@ -139,7 +155,7 @@ pub struct Auth {
 }
 
 impl Auth {
-    pub fn open(path: &Path, config: AuthConfig) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn open(path: &Path, config: AuthConfig) -> AuthResult<Self> {
         Self::open_with_access(path, config, DatabaseAccess::ReadOnly)
     }
 
@@ -147,7 +163,7 @@ impl Auth {
         path: &Path,
         config: AuthConfig,
         access: DatabaseAccess,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
+    ) -> AuthResult<Self> {
         let path = path.canonicalize()?;
         if !path.metadata()?.is_file() {
             return Err(std::io::Error::new(
@@ -239,35 +255,70 @@ impl Auth {
         let hash = password::hash(password)?;
         let mut conn = self.write_connection()?;
         let tx = conn.transaction()?;
-        let tenant_id: String = tx.query_row(
-            "INSERT INTO tenants (tenant_id) VALUES (random_uuid()) RETURNING tenant_id",
-            [],
-            |row| row.get(0),
-        )?;
-        let user_id: Option<String> = tx.query_row(
-            "INSERT INTO users (id, tenant_id, email, password_hash) VALUES (random_uuid(), ?1, ?2, ?3)
-             ON CONFLICT (email) DO NOTHING RETURNING id",
-            params![tenant_id, email, hash],
-            |row| row.get(0),
-        ).optional()?;
-        let Some(user_id) = user_id else {
+        let Some(member) = insert_account(&tx, email, &hash)? else {
             tx.rollback()?;
             return Ok(None);
         };
-        tx.execute(
-            "INSERT INTO tenant_members (tenant_id, user_id) VALUES (?1, ?2)",
-            params![tenant_id, user_id],
-        )?;
-        let session = create_session(
-            &tx,
-            Member {
-                tenant_id,
-                user_id,
-                email,
-            },
-        )?;
+        let session = create_session(&tx, member)?;
         tx.commit()?;
         Ok(Some(session))
+    }
+
+    pub fn create_user(&self, email: String, password: &str) -> AuthResult<Option<Member>> {
+        if self.config.single_user {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Set SINGLE_USER_MODE=false to create a multi-tenant account",
+            )
+            .into());
+        }
+        let mut conn = self.write_connection()?;
+        let hash = password::hash(password)?;
+        let tx = conn.transaction()?;
+        let member = insert_account(&tx, email, &hash)?;
+        if member.is_some() {
+            tx.commit()?;
+        } else {
+            tx.rollback()?;
+        }
+        Ok(member)
+    }
+
+    pub fn seed_admin(&self, email: &str, password: &str) -> AuthResult<()> {
+        if !self.config.single_user {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Admin seeding requires single-user mode",
+            )
+            .into());
+        }
+        let mut conn = self.write_connection()?;
+        if admin_exists(&conn)? {
+            return Ok(());
+        }
+        let email = validate_credentials(email, password).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Set valid ADMIN_EMAIL and ADMIN_PASSWORD to seed the single-user account",
+            )
+        })?;
+        let hash = password::hash(password)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if admin_exists(&tx)? {
+            return Ok(());
+        }
+        let member = insert_account(&tx, email, &hash)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "ADMIN_EMAIL is already registered as a multi-tenant account",
+            )
+        })?;
+        tx.execute(
+            "INSERT INTO single_user_admin (tenant_id, user_id) VALUES (?1, ?2)",
+            params![member.tenant_id, member.user_id],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn login(&self, email: &str, password: &str) -> AuthResult<Option<Session>> {
@@ -348,6 +399,44 @@ impl Auth {
     pub fn read_connection(&self) -> rusqlite::Result<Connection> {
         open_read_only_database(&self.path)
     }
+}
+
+fn admin_exists(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM single_user_admin)",
+        [],
+        |row| row.get(0),
+    )
+}
+
+fn insert_account(
+    tx: &Transaction<'_>,
+    email: String,
+    hash: &str,
+) -> rusqlite::Result<Option<Member>> {
+    let tenant_id: String = tx.query_row(
+        "INSERT INTO tenants (tenant_id) VALUES (random_uuid()) RETURNING tenant_id",
+        [],
+        |row| row.get(0),
+    )?;
+    let user_id: Option<String> = tx.query_row(
+        "INSERT INTO users (id, tenant_id, email, password_hash) VALUES (random_uuid(), ?1, ?2, ?3)
+         ON CONFLICT (email) DO NOTHING RETURNING id",
+        params![tenant_id, email, hash],
+        |row| row.get(0),
+    ).optional()?;
+    let Some(user_id) = user_id else {
+        return Ok(None);
+    };
+    tx.execute(
+        "INSERT INTO tenant_members (tenant_id, user_id) VALUES (?1, ?2)",
+        params![tenant_id, user_id],
+    )?;
+    Ok(Some(Member {
+        tenant_id,
+        user_id,
+        email,
+    }))
 }
 
 fn create_session(conn: &Connection, member: Member) -> AuthResult<Session> {

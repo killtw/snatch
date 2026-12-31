@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
@@ -7,6 +7,7 @@ import { createServer, request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { text } from 'node:stream/consumers';
 import test, { type TestContext } from 'node:test';
 import { gzipSync, gunzipSync, inflateSync } from 'node:zlib';
 import { serve } from '@hono/node-server';
@@ -804,6 +805,124 @@ test('Rust auth writes share accounts and sessions with Node', { skip: !rustBina
   assert.deepEqual(await counts(), before);
   await db.query('DROP TRIGGER reject_session');
   session(await post(rust, 'signup', rolledBackInput), 201, rolledBackEmail);
+});
+
+test('Rust provisions development accounts through create-user and opt-in admin seeding', { skip: !rustBinary, timeout: 30_000 }, async (t) => {
+  assert.ok(rustBinary);
+  const root = await readerRoot(t);
+  const data = await mkdtemp(join(tmpdir(), 'snatch-http-provision-'));
+  const path = join(data, 'test.db');
+  const db = new Database(path);
+  t.after(async () => {
+    await db.end();
+    await rm(data, { recursive: true, force: true });
+  });
+  await migrate(db);
+
+  const env = { SNATCH_RUST_API_DATABASE_PATH: path };
+  const write = { ...env, SNATCH_RUST_API_DATABASE_WRITE: 'true' };
+  const multi = { ...write, SINGLE_USER_MODE: 'false' };
+  const seed = { ...write, SNATCH_RUST_API_SEED_ADMIN: 'true' };
+  const email = 'reader@example.test';
+  const admin = 'admin@example.test';
+  const password = randomBytes(24).toString('base64url') + ' \u{1FAB4} ';
+  const otherPassword = randomBytes(24).toString('base64url');
+  const runCli = (args: string[], variables: Record<string, string>, input = password + '\r\n') => {
+    const result = spawnSync(rustBinary, ['create-user', ...args], {
+      cwd: data,
+      env: { SNATCH_RUST_API_PORT: 'invalid', ...variables },
+      input,
+      encoding: 'utf8',
+      timeout: 5000,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.signal, null);
+    assert.equal((result.stdout + result.stderr).includes(password), false);
+    return result;
+  };
+  const rejectCli = (args: string[], variables: Record<string, string>, message: RegExp, input?: string) => {
+    const result = runCli(args, variables, input);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.equal(message.test(result.stderr), true);
+  };
+  const rejectStartup = async (variables: Record<string, string>, message: RegExp) => {
+    const { child, closed } = startRust(t, root, 0, variables);
+    const [stdout, stderr, [code, signal]] = await Promise.all([text(child.stdout), text(child.stderr), closed]);
+    assert.equal(code, 1);
+    assert.equal(signal, null);
+    assert.equal(stdout, '');
+    assert.equal(message.test(stderr), true);
+    assert.equal(stderr.includes(password), false);
+  };
+  const counts = async () => (await db.query(
+    'SELECT (SELECT count(*) FROM tenants) AS tenants, (SELECT count(*) FROM users) AS users, ' +
+    '(SELECT count(*) FROM tenant_members) AS members, (SELECT count(*) FROM single_user_admin) AS admins, ' +
+    '(SELECT count(*) FROM sessions) AS sessions',
+  )).rows[0];
+  const post = (port: number, route: string, email: string, password: string) =>
+    getResponse(port, '/api/auth/' + route, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password }),
+    });
+  const login = async (port: number, email: string, password: string, status: number) => {
+    const response = await post(port, 'login', email, password);
+    assert.equal(response.status, status);
+    assert.equal(response.headers.has('set-cookie'), status === 200);
+    if (status === 200) assert.equal(JSON.parse(response.body).user.email === email, true);
+  };
+
+  rejectCli([email], write, /SINGLE_USER_MODE=false/);
+  rejectCli([email], { ...env, SINGLE_USER_MODE: 'false' }, /SNATCH_RUST_API_DATABASE_WRITE=true/);
+  rejectCli([email], { SINGLE_USER_MODE: 'false', SNATCH_RUST_API_DATABASE_WRITE: 'true', DATABASE_PATH: path }, /SNATCH_RUST_API_DATABASE_PATH/);
+  rejectCli([email, 'extra'], multi, /one email argument/);
+  rejectCli(['invalid'], multi, /valid email/);
+  rejectCli([email], multi, /valid email/, '');
+  rejectCli([email], multi, /valid email/, 'x'.repeat(1025));
+  await rejectStartup({ ...env, SNATCH_RUST_API_SEED_ADMIN: 'true' }, /requires single-user mode and/);
+  await rejectStartup({ ...multi, SNATCH_RUST_API_SEED_ADMIN: 'true' }, /requires single-user mode and/);
+  await rejectStartup(seed, /Set valid ADMIN_EMAIL and ADMIN_PASSWORD/);
+
+  const adminEnv = { ADMIN_EMAIL: ' ' + admin.toUpperCase() + ' ', ADMIN_PASSWORD: password };
+  const readOnly = await startRustListener(t, root, { ...env, ...adminEnv, AUTO_LOGIN_SINGLE_USER: 'true' });
+  const withoutSeed = await startRustListener(t, root, { ...write, ...adminEnv });
+  assert.equal(JSON.parse((await getResponse(readOnly.port, '/api/auth/me')).body).user, null);
+  await login(withoutSeed.port, admin, password, 401);
+  assert.deepEqual(await counts(), { tenants: 0, users: 0, members: 0, admins: 0, sessions: 0 });
+
+  const created = runCli([' ' + email.toUpperCase() + ' '], multi);
+  assert.equal(created.status, 0);
+  assert.equal(created.stdout, 'Created Snatch account for ' + email + '\n');
+  assert.equal(created.stderr, '');
+  rejectCli([email], multi, /already registered/, otherPassword);
+  await rejectStartup({ ...seed, ADMIN_EMAIL: email, ADMIN_PASSWORD: otherPassword }, /already registered as a multi-tenant account/);
+  assert.deepEqual(await counts(), { tenants: 1, users: 1, members: 1, admins: 0, sessions: 0 });
+
+  const [first, second] = await Promise.all([
+    startRustListener(t, root, { ...seed, ...adminEnv }),
+    startRustListener(t, root, { ...seed, ...adminEnv }),
+  ]);
+  for (const server of [first, second]) server.child.kill('SIGTERM');
+  assert.deepEqual(await Promise.all([first.closed, second.closed]), [[0, null], [0, null]]);
+  const restarted = await startRustListener(t, root, { ...seed, ...adminEnv, ADMIN_PASSWORD: otherPassword, AUTO_LOGIN_SINGLE_USER: 'true' });
+  await startRustListener(t, root, seed);
+  assert.deepEqual(await counts(), { tenants: 2, users: 2, members: 2, admins: 1, sessions: 0 });
+
+  for (const port of [readOnly.port, restarted.port]) {
+    const identity = await getResponse(port, '/api/auth/me');
+    assert.equal(identity.status, 200);
+    assert.equal(JSON.parse(identity.body).user.email === admin, true);
+  }
+  await login(readOnly.port, admin, password, 404);
+  const rustMulti = await startRustListener(t, root, multi);
+  assert.equal((await post(rustMulti.port, 'signup', 'blocked@example.test', password)).status, 403);
+  const nodeMulti = await startNodeListener(t, root, db, { singleUser: false, autoLogin: false, allowSignup: false });
+  const nodeSingle = await startNodeListener(t, root, db, { singleUser: true, autoLogin: false, allowSignup: false });
+  for (const port of [rustMulti.port, nodeMulti]) await login(port, email, password, 200);
+  for (const port of [restarted.port, nodeSingle]) {
+    await login(port, admin, password, 200);
+    await login(port, admin, otherPassword, 401);
+    await login(port, email, password, 401);
+  }
 });
 
 test('Rust and Node share tenant-scoped token management', { skip: !rustBinary, timeout: 15_000 }, async (t) => {

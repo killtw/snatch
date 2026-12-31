@@ -3,18 +3,122 @@ mod http;
 mod items;
 mod sources;
 
-use snatch_api::auth::{Auth, AuthConfig, DatabaseAccess};
-use std::{env, io, path::PathBuf};
+use snatch_api::auth::{Auth, AuthConfig, DatabaseAccess, validate_credentials};
+use std::{
+    env,
+    io::{self, IsTerminal, Read},
+    path::{Path, PathBuf},
+};
 use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
 };
 
+type MainResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+fn invalid_input(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn env_enabled(name: &str) -> bool {
+    env::var(name).as_deref() == Ok("true")
+}
+
+fn open_auth(root: Option<&Path>, config: AuthConfig, write: bool) -> MainResult<Option<Auth>> {
+    let Some(path) = env::var_os("SNATCH_RUST_API_DATABASE_PATH") else {
+        return if write {
+            Err(invalid_input("SQLite writes require SNATCH_RUST_API_DATABASE_PATH").into())
+        } else {
+            Ok(None)
+        };
+    };
+    let path = PathBuf::from(path).canonicalize()?;
+    if root.is_some_and(|root| path.starts_with(root)) {
+        return Err(invalid_input("SQLite file must be outside the Reader root").into());
+    }
+    let access = if write {
+        DatabaseAccess::ReadWrite
+    } else {
+        DatabaseAccess::ReadOnly
+    };
+    Ok(Some(Auth::open_with_access(&path, config, access)?))
+}
+
+fn create_user(
+    root: &Path,
+    config: AuthConfig,
+    write: bool,
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> MainResult<()> {
+    if config.single_user {
+        return Err(
+            invalid_input("Set SINGLE_USER_MODE=false to create a multi-tenant account").into(),
+        );
+    }
+    if !write {
+        return Err(
+            invalid_input("Set SNATCH_RUST_API_DATABASE_WRITE=true to create an account").into(),
+        );
+    }
+    let stdin = io::stdin();
+    let email = args.next().and_then(|value| value.into_string().ok());
+    let Some(email) = email.filter(|_| args.next().is_none() && !stdin.is_terminal()) else {
+        return Err(invalid_input(
+            "Pass one email argument and supply the password over standard input",
+        )
+        .into());
+    };
+    let root = match root.canonicalize() {
+        Ok(path) => Some(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let auth = open_auth(root.as_deref(), config, write)?.expect("writes require a database path");
+    let invalid =
+        || invalid_input("Provide a valid email and a password between 1 and 1024 characters");
+    let mut bytes = Vec::new();
+    stdin.lock().take(4 * 1024 + 3).read_to_end(&mut bytes)?;
+    let password = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+    let password = password
+        .strip_suffix("\r\n")
+        .or_else(|| password.strip_suffix('\n'))
+        .unwrap_or(password);
+    let email = validate_credentials(&email, password).ok_or_else(invalid)?;
+    let member = auth.create_user(email, password)?.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::AlreadyExists, "Email is already registered")
+    })?;
+    println!("Created Snatch account for {}", member.email);
+    Ok(())
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> std::process::ExitCode {
+    match run().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> MainResult<()> {
     let root = env::var_os("SNATCH_WEB_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("apps/web/dist"));
+    let config = AuthConfig {
+        single_user: env::var("SINGLE_USER_MODE").as_deref() != Ok("false"),
+        allow_signup: env_enabled("ALLOW_SIGNUP"),
+        auto_login: env_enabled("AUTO_LOGIN_SINGLE_USER"),
+    };
+    let write = env_enabled("SNATCH_RUST_API_DATABASE_WRITE");
+    let mut args = env::args_os().skip(1);
+    if let Some(command) = args.next() {
+        if command == "create-user" {
+            return create_user(&root, config, write, args);
+        }
+        return Err(invalid_input("Usage: snatch-api [create-user <email>]").into());
+    }
     let port = env::var("SNATCH_RUST_API_PORT")
         .unwrap_or_else(|_| "3000".into())
         .parse::<u16>()?;
@@ -27,45 +131,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
 
-    let database_path = env::var_os("SNATCH_RUST_API_DATABASE_PATH");
-    let access = if env::var("SNATCH_RUST_API_DATABASE_WRITE").as_deref() == Ok("true") {
-        if database_path.is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "SQLite writes require SNATCH_RUST_API_DATABASE_PATH",
-            )
-            .into());
-        }
-        DatabaseAccess::ReadWrite
-    } else {
-        DatabaseAccess::ReadOnly
-    };
-    let auth = database_path
-        .map(|path| {
-            let path = PathBuf::from(path).canonicalize()?;
-            if path.starts_with(&root) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "SQLite file must be outside the Reader root",
-                )
-                .into());
-            }
-            Auth::open_with_access(
-                &path,
-                AuthConfig {
-                    single_user: env::var("SINGLE_USER_MODE").as_deref() != Ok("false"),
-                    allow_signup: env::var("ALLOW_SIGNUP").as_deref() == Ok("true"),
-                    auto_login: env::var("AUTO_LOGIN_SINGLE_USER").as_deref() == Ok("true"),
-                },
-                access,
-            )
-        })
-        .transpose()?;
+    let seed_admin = env_enabled("SNATCH_RUST_API_SEED_ADMIN");
+    if seed_admin && !(config.single_user && write) {
+        return Err(invalid_input(
+            "Admin seeding requires single-user mode and SNATCH_RUST_API_DATABASE_WRITE=true",
+        )
+        .into());
+    }
+    let auth = open_auth(Some(&root), config, write)?;
 
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let address = listener.local_addr()?;
+    if seed_admin {
+        auth.as_ref()
+            .expect("writes require a database path")
+            .seed_admin(
+                &env::var("ADMIN_EMAIL").unwrap_or_default(),
+                &env::var("ADMIN_PASSWORD").unwrap_or_default(),
+            )?;
+    }
     println!("Snatch Rust API listening on http://{}", address);
     axum::serve(listener, http::app(root, auth, address.port()))
         .with_graceful_shutdown(async move {

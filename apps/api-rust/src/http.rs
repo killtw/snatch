@@ -14,7 +14,9 @@ use axum::{
 use percent_encoding::percent_decode_str;
 use regex::Regex;
 use serde_json::{Value, json};
-use snatch_api::auth::{Actor, Auth, SESSION_COOKIE, SESSION_LIFETIME, Scope, TokenSummary};
+use snatch_api::auth::{
+    Actor, Auth, SESSION_COOKIE, SESSION_LIFETIME, Scope, TokenSummary, validate_credentials,
+};
 use tokio::sync::Semaphore;
 use tower::ServiceExt;
 use tower_http::{compression::CompressionLayer, services::ServeFile};
@@ -27,10 +29,6 @@ use crate::sources::{self, SourcePatch, SubscribeInput};
 
 static VITE_ASSET: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/assets/[^/]+-[A-Za-z0-9_-]{8}\.[^/.]+$").unwrap());
-static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:[a-z0-9_'+-]+\.)*[a-z0-9_'+-]*[a-z0-9_+-]@(?:[a-z0-9][a-z0-9-]*\.)+[a-z]{2,}$")
-        .unwrap()
-});
 const API_BODY_LIMIT: usize = 1_250_000;
 const OPML_BODY_LIMIT: usize = 512 * 1024;
 static PASSWORD_WORK: Semaphore = Semaphore::const_new(4);
@@ -823,14 +821,9 @@ fn parse_json(body: &[u8]) -> Option<Value> {
 
 fn credentials(body: &[u8]) -> Option<(String, String)> {
     let input = parse_json(body)?;
-    let email = input
-        .get("email")?
-        .as_str()?
-        .trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
-        .to_lowercase();
+    let email = input.get("email")?.as_str()?;
     let password = input.get("password")?.as_str()?;
-    (email.len() <= 254 && EMAIL.is_match(&email) && (1..=1024).contains(&password.chars().count()))
-        .then(|| (email, password.to_owned()))
+    Some((validate_credentials(email, password)?, password.to_owned()))
 }
 
 fn with_cookie(mut response: Response, value: &str, secure: bool) -> Response {
