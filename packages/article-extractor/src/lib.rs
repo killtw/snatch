@@ -8,6 +8,7 @@ use htmd::{
 use url::Url;
 
 pub mod feed_xml;
+pub mod transport;
 
 #[cfg(all(feature = "node", not(test)))]
 mod node;
