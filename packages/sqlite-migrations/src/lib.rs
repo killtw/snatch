@@ -28,6 +28,12 @@ pub fn open_database(path: &Path) -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
+pub fn open_read_only_database(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    Ok(conn)
+}
+
 /// Apply the ordered migrations to an existing SQLite file on a dedicated connection.
 pub fn migrate(
     path: &Path,

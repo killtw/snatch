@@ -8,7 +8,10 @@ publish = false
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 percent-encoding = "2"
 regex = "1"
+ring = "0.17"
+rusqlite = "0.44"
 serde_json = "1"
+snatch-sqlite-migrations = { path = "../../packages/sqlite-migrations" }
 tokio = { version = "1", features = ["fs", "macros", "net", "rt-multi-thread", "signal"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["compression-deflate", "compression-gzip", "fs"] }

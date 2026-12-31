@@ -1,0 +1,192 @@
+use std::path::{Path, PathBuf};
+
+use axum::http::{HeaderMap, header};
+use percent_encoding::percent_decode_str;
+use ring::digest::{SHA256, digest};
+use rusqlite::{Connection, OptionalExtension, Row, params, types::FromSql};
+use snatch_sqlite_migrations::open_read_only_database;
+
+const ADMIN_MEMBER: &str = "SELECT a.tenant_id, a.user_id, u.email
+    FROM single_user_admin a JOIN users u ON u.id = a.user_id";
+const SESSION_MEMBER: &str = "SELECT m.tenant_id, u.id, u.email FROM sessions s
+    JOIN tenant_members m ON m.tenant_id = s.tenant_id AND m.user_id = s.user_id
+    JOIN users u ON u.id = m.user_id
+    WHERE s.token_hash = ?1 AND s.expires_at > strftime('%Y-%m-%dT%H:%M:%f000Z', 'now')
+    AND (NOT ?2 OR EXISTS (SELECT 1 FROM single_user_admin a
+        WHERE a.tenant_id = m.tenant_id AND a.user_id = m.user_id))";
+const TOKEN_ACTOR: &str = "SELECT p.tenant_id, p.scope FROM personal_access_tokens p
+    WHERE p.token_hash = ?1 AND (NOT ?2 OR EXISTS (SELECT 1 FROM single_user_admin a
+        WHERE a.tenant_id = p.tenant_id))";
+
+#[derive(Clone, Copy)]
+pub struct AuthConfig {
+    pub single_user: bool,
+    pub allow_signup: bool,
+    pub auto_login: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Member {
+    pub tenant_id: String,
+    pub user_id: String,
+    pub email: String,
+}
+
+impl Member {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            tenant_id: row.get(0)?,
+            user_id: row.get(1)?,
+            email: row.get(2)?,
+        })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Scope {
+    ReadOnly,
+    ReadWrite,
+}
+
+impl FromSql for Scope {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        match value.as_str()? {
+            "read_only" => Ok(Self::ReadOnly),
+            "read_write" => Ok(Self::ReadWrite),
+            _ => Err(rusqlite::types::FromSqlError::InvalidType),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Actor {
+    Member(Member),
+    Token { tenant_id: String, scope: Scope },
+}
+
+#[derive(Clone)]
+pub struct Auth {
+    path: PathBuf,
+    config: AuthConfig,
+}
+
+impl Auth {
+    pub fn open(path: &Path, config: AuthConfig) -> Result<Self, Box<dyn std::error::Error>> {
+        let path = path.canonicalize()?;
+        if !path.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Expected a SQLite file",
+            )
+            .into());
+        }
+        let conn = open_read_only_database(&path)?;
+        for sql in [ADMIN_MEMBER, SESSION_MEMBER, TOKEN_ACTOR] {
+            conn.prepare(sql)?;
+        }
+        Ok(Self { path, config })
+    }
+
+    pub fn signup_enabled(&self) -> bool {
+        !self.config.single_user && self.config.allow_signup
+    }
+
+    pub fn authenticate(&self, headers: &HeaderMap) -> rusqlite::Result<Option<Actor>> {
+        let mut authorization = headers.get_all(header::AUTHORIZATION).iter();
+        if let Some(value) = authorization.next() {
+            let token = value.to_str().ok().and_then(bearer_token);
+            return match (token, authorization.next()) {
+                (Some(token), None) => self
+                    .connection()?
+                    .query_row(
+                        TOKEN_ACTOR,
+                        params![token_hash(token), self.config.single_user],
+                        |row| {
+                            Ok(Actor::Token {
+                                tenant_id: row.get(0)?,
+                                scope: row.get(1)?,
+                            })
+                        },
+                    )
+                    .optional(),
+                _ => Ok(None),
+            };
+        }
+
+        let session = session_cookie(headers).filter(|value| opaque_secret(value));
+        let fallback = self.config.single_user && self.config.auto_login;
+        if session.is_none() && !fallback {
+            return Ok(None);
+        }
+        let conn = self.connection()?;
+        if let Some(session) = session
+            && let Some(member) = conn
+                .query_row(
+                    SESSION_MEMBER,
+                    params![token_hash(&session), self.config.single_user],
+                    Member::from_row,
+                )
+                .optional()?
+        {
+            return Ok(Some(Actor::Member(member)));
+        }
+
+        if fallback {
+            return conn
+                .query_row(ADMIN_MEMBER, [], Member::from_row)
+                .optional()
+                .map(|member| member.map(Actor::Member));
+        }
+        Ok(None)
+    }
+
+    fn connection(&self) -> rusqlite::Result<Connection> {
+        open_read_only_database(&self.path)
+    }
+}
+
+fn opaque_secret(value: &str) -> bool {
+    value.len() == 43
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn bearer_token(value: &str) -> Option<&str> {
+    let (scheme, token) = value.split_once(' ')?;
+    (scheme.eq_ignore_ascii_case("Bearer") && opaque_secret(token.strip_prefix("snatch_")?))
+        .then_some(token)
+}
+
+fn session_cookie(headers: &HeaderMap) -> Option<std::borrow::Cow<'_, str>> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|pair| pair.split_once('='))
+        .filter(|(name, _)| name.trim_matches([' ', '\t']) == "snatch_session")
+        .map(|(_, value)| {
+            let value = value.trim_matches([' ', '\t']);
+            value
+                .strip_prefix('"')
+                .and_then(|value| value.strip_suffix('"'))
+                .unwrap_or(value)
+        })
+        .find(|value| {
+            value
+                .bytes()
+                .all(|byte| matches!(byte, b' ' | b'!' | b'#'..=b':' | b'<'..=b'[' | b']'..=b'~'))
+        })
+        .and_then(|value| percent_decode_str(value).decode_utf8().ok())
+}
+
+fn token_hash(value: &str) -> String {
+    use std::fmt::Write;
+
+    let mut hex = String::with_capacity(64);
+    for byte in digest(&SHA256, value.as_bytes()).as_ref() {
+        write!(hex, "{byte:02x}").unwrap();
+    }
+    hex
+}

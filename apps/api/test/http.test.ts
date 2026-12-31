@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,7 +11,8 @@ import { gunzipSync, inflateSync } from 'node:zlib';
 import { serve } from '@hono/node-server';
 import { Hono } from 'hono';
 import { createApp } from '../src/app.js';
-import { Database } from '../src/db.js';
+import { createSession, createToken, revokeSession, revokeToken, seedAdmin, signup, type AuthConfig } from '../src/auth.js';
+import { Database, migrate } from '../src/db.js';
 import { createHttpApp } from '../src/http.js';
 
 const page = '<!doctype html><title>Snatch</title><main>' + 'Snatch '.repeat(300) + '</main>';
@@ -133,10 +134,11 @@ function getResponse(port: number, path: string, options: RequestOptions = {}) {
   });
 }
 
-function startRust(t: TestContext, root: string, port = 0) {
+function startRust(t: TestContext, root: string, port = 0, env: Record<string, string> = {}, cwd?: string) {
   assert.ok(rustBinary);
   const child = spawn(rustBinary, [], {
-    env: { SNATCH_WEB_ROOT: root, SNATCH_RUST_API_PORT: String(port) },
+    env: { SNATCH_WEB_ROOT: root, SNATCH_RUST_API_PORT: String(port), ...env },
+    cwd,
     stdio: ['ignore', 'pipe', 'pipe'],
     signal: t.signal,
   });
@@ -149,8 +151,8 @@ function startRust(t: TestContext, root: string, port = 0) {
   return { child, closed };
 }
 
-async function startRustListener(t: TestContext, root: string) {
-  const { child, closed } = startRust(t, root);
+async function startRustListener(t: TestContext, root: string, env?: Record<string, string>) {
+  const { child, closed } = startRust(t, root, 0, env);
   const output = createInterface({ input: child.stdout });
   const [line] = await Promise.race([
     once(output, 'line'),
@@ -161,16 +163,21 @@ async function startRustListener(t: TestContext, root: string) {
   return { child, closed, port };
 }
 
-test('Rust and Node agree on health and Reader HTTP behavior', { skip: !rustBinary, timeout: 10_000 }, async (t) => {
-  const root = await readerRoot(t);
-  const db = new Database(':memory:');
-  t.after(() => db.end());
-  const app = createHttpApp(createApp(db, { singleUser: false, allowSignup: false, autoLogin: false }), root);
+async function startNodeListener(t: TestContext, root: string, db: Database, config: AuthConfig) {
+  const app = createHttpApp(createApp(db, config), root);
   const node = serve({ fetch: app.fetch, hostname: '127.0.0.1', port: 0 });
   t.after(() => new Promise<void>((resolve, reject) => node.close(error => error ? reject(error) : resolve())));
   await once(node, 'listening');
   const address = node.address();
   assert.ok(address && typeof address === 'object');
+  return address.port;
+}
+
+test('Rust and Node agree on health and Reader HTTP behavior', { skip: !rustBinary, timeout: 10_000 }, async (t) => {
+  const root = await readerRoot(t);
+  const db = new Database(':memory:');
+  t.after(() => db.end());
+  const nodePort = await startNodeListener(t, root, db, { singleUser: false, allowSignup: false, autoLogin: false });
   const rust = await startRustListener(t, root);
   const html = { Accept: 'text/html' };
   const cases: Array<[string, RequestOptions?]> = [
@@ -202,11 +209,132 @@ test('Rust and Node agree on health and Reader HTTP behavior', { skip: !rustBina
   });
   for (const [path, options] of cases) {
     const [actual, expected]: [HttpResponse, HttpResponse] = await Promise.all([
-      getResponse(rust.port, path, options), getResponse(address.port, path, options),
+      getResponse(rust.port, path, options), getResponse(nodePort, path, options),
     ]);
     assert.deepEqual(select(actual), select(expected), JSON.stringify([path, options]));
     assert.equal(actual.headers.get('x-content-type-options'), 'nosniff');
   }
+});
+
+test('Rust and Node agree on identity from the same SQLite file', { skip: !rustBinary, timeout: 15_000 }, async (t) => {
+  const root = await readerRoot(t);
+  const data = await mkdtemp(join(tmpdir(), 'snatch-http-db-'));
+  const path = join(data, 'test.db');
+  const db = new Database(path);
+  t.after(async () => {
+    await db.end();
+    await rm(data, { recursive: true, force: true });
+  });
+  await migrate(db);
+  const mode = (singleUser: boolean, autoLogin: boolean, allowSignup = true) => ({ singleUser, autoLogin, allowSignup });
+
+  async function compare(config: AuthConfig) {
+    const rust = await startRustListener(t, root, {
+      SNATCH_RUST_API_DATABASE_PATH: path,
+      SINGLE_USER_MODE: String(config.singleUser),
+      AUTO_LOGIN_SINGLE_USER: String(config.autoLogin),
+      ALLOW_SIGNUP: String(config.allowSignup),
+    });
+    const node = await startNodeListener(t, root, db, config);
+    return async (name: string, email: string | null, options?: RequestOptions) => {
+      const endpoint = '/api/auth/me?probe=1';
+      const responses = await Promise.all([getResponse(rust.port, endpoint, options), getResponse(node, endpoint, options)]);
+      for (const [index, response] of responses.entries()) {
+        const label = (index ? 'Node: ' : 'Rust: ') + name;
+        assert.equal(response.status, 200, label);
+        assert.match(response.headers.get('content-type') ?? '', /^application\/json/i, label);
+        assert.equal(response.headers.get('cache-control'), 'no-store', label);
+        assert.equal(response.headers.has('set-cookie'), false, label);
+        if (options?.method === 'HEAD') assert.equal(response.body, '', label);
+        else assert.deepEqual(JSON.parse(response.body), {
+          user: email ? { email } : null,
+          allowSignup: !config.singleUser && config.allowSignup,
+        }, label);
+      }
+    };
+  }
+
+  const adminEmail = 'admin@example.test';
+  const multi = await compare(mode(false, true));
+  const single = await compare(mode(true, false));
+  const auto = await compare(mode(true, true));
+  await auto('no seeded admin', null);
+  await seedAdmin(db, { email: adminEmail, password: 'synthetic test password' });
+  const { rows: [admin] } = await db.query<{ tenantId: string; userId: string; email: string }>(
+    'SELECT m.tenant_id AS tenantId, m.user_id AS userId, u.email FROM single_user_admin m JOIN users u ON u.id = m.user_id',
+  );
+  assert.ok(admin);
+  const reader = await signup(db, { email: 'reader@example.test', password: 'synthetic test password' });
+  assert.ok(reader);
+  const readerCookie = await createSession(db, reader);
+  const adminCookie = await createSession(db, admin);
+  const active = { headers: { Cookie: 'snatch_session=' + readerCookie } };
+  const administrator = { headers: { Cookie: 'snatch_session=' + adminCookie } };
+  const read = await createToken(db, reader.tenantId, 'reader', 'read_only');
+  const write = await createToken(db, admin.tenantId, 'admin', 'read_write');
+  const withAuthorization = (value: string) => ({ headers: { ...active.headers, Authorization: value } });
+
+  await multi('anonymous, including disabled multi-tenant auto-login', null);
+  await (await compare(mode(false, false, false)))('signup disabled', null);
+  await multi('Node reader session', reader.email, active);
+  await multi('Node admin session', admin.email, administrator);
+  await multi('HEAD', reader.email, { ...active, method: 'HEAD' });
+  await multi('quoted and percent-encoded cookie', reader.email, {
+    headers: { Cookie: 'other=1; snatch_session="%' + readerCookie.charCodeAt(0).toString(16) + readerCookie.slice(1) + '"' },
+  });
+  await multi('malformed cookie', null, { headers: { Cookie: 'snatch_session=%FF' } });
+  await multi('invalid Authorization blocks session', null, withAuthorization('Basic invalid'));
+  await multi('read-only bearer is not a member', null, withAuthorization('bEaReR ' + read.token));
+  await multi('read-write bearer is not a member', null, withAuthorization('Bearer ' + write.token));
+  await single('anonymous', null);
+  await single('rejects another tenant session', null, active);
+  await single('admin session', admin.email, administrator);
+  await auto('automatic admin', admin.email);
+  await auto('another tenant session cannot impersonate admin', admin.email, active);
+  await auto('invalid Authorization blocks fallback', null, withAuthorization(''));
+  await auto('another tenant bearer cannot use auto-login', null, withAuthorization('Bearer ' + read.token));
+  await auto('admin bearer cannot use auto-login', null, withAuthorization('Bearer ' + write.token));
+
+  await db.query('UPDATE sessions SET expires_at = $1 WHERE tenant_id = $2', [new Date(0), reader.tenantId]);
+  await multi('expired session', null, active);
+  await auto('expired session uses automatic admin', admin.email, active);
+  await revokeSession(db, adminCookie);
+  await single('revoked session', null, administrator);
+  await revokeToken(db, admin.tenantId, write.id);
+  await auto('revoked bearer cannot use auto-login', null, withAuthorization('Bearer ' + write.token));
+});
+
+test('Rust requires an explicit existing development SQLite file', { skip: !rustBinary, timeout: 10_000 }, async (t) => {
+  const root = await readerRoot(t);
+  const data = await mkdtemp(join(tmpdir(), 'snatch-http-invalid-db-'));
+  t.after(() => rm(data, { recursive: true, force: true }));
+  const path = join(data, 'test.db');
+  const staticOnly = await startRustListener(t, root, { DATABASE_PATH: path, STORAGE_DIR: data });
+  const response = await getResponse(staticOnly.port, '/api/auth/me');
+  assert.equal(response.status, 404);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await readdir(data), []);
+  const rejectStartup = async (databasePath: string) => {
+    const { closed } = startRust(t, root, 0, { SNATCH_RUST_API_DATABASE_PATH: databasePath }, data);
+    const [code, signal] = await closed;
+    assert.equal(signal, null);
+    assert.ok(typeof code === 'number' && code !== 0);
+  };
+  await rejectStartup(path);
+  await rejectStartup('');
+  assert.deepEqual(await readdir(data), []);
+
+  const uninitialized = new Database(path);
+  await uninitialized.end();
+  await rejectStartup(path);
+  const insideReaderPath = join(root, 'test.db');
+  const insideReader = new Database(insideReaderPath);
+  try {
+    await migrate(insideReader);
+  } finally {
+    await insideReader.end();
+  }
+  await rejectStartup(insideReaderPath);
 });
 
 test('Rust reserves API and MCP paths and confines Reader files to its root', { skip: !rustBinary, timeout: 10_000 }, async (t) => {

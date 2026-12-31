@@ -70,11 +70,15 @@ For an HTTPS reverse proxy, preserve the public Host header and overwrite X-Forw
 
 With signup disabled in multi-tenant mode, run `docker compose exec -T app node dist/create-user.js reader@example.org` with the new password on standard input. Signed-in users can create a PAT with `POST /api/tokens` and a JSON body containing `name` and `scope`. The response includes the token once. Use `GET /api/tokens` to list tokens and `DELETE /api/tokens/:id` to revoke one.
 
-### Try the Rust HTTP API (Phase 4a)
+### Try the Rust HTTP API (Phase 4b)
 
 From the repository root in Devbox, run `pnpm --filter @snatch/web build`, then `pnpm dev:rust-api`. The Rust server listens on loopback at `http://127.0.0.1:3000` and serves Reader files from `apps/web/dist`. Set `SNATCH_RUST_API_PORT` to use another port or `SNATCH_WEB_ROOT` to serve a different build directory. `pnpm build:rust-api` builds the standalone executable at `apps/api-rust/target/release/snatch-api`.
 
-This development entry point serves `GET /api/health`, static files, and Reader navigation. Other `/api` routes return JSON 404 errors, and `/mcp` returns a JSON-RPC 501 error. Use the default Node API for sign-in, library operations, MCP, and background jobs. Compose continues to start the Node API.
+The development entry point serves `GET /api/health`, static files, and Reader navigation. To enable `GET /api/auth/me`, set `SNATCH_RUST_API_DATABASE_PATH` to an existing, migrated development SQLite file outside the Reader root. Rust opens the database in read-only mode. Use the same development database with Node to create accounts and sessions. Keep production databases out of this workflow.
+
+Match Node's auth settings. `SINGLE_USER_MODE` defaults to `true`. Set it to `false` for multi-tenant mode. Set `ALLOW_SIGNUP=true` to report signup availability in multi-tenant mode. Set `AUTO_LOGIN_SINGLE_USER=true` to use the existing admin in single-user mode.
+
+With `SNATCH_RUST_API_DATABASE_PATH` unset, the Phase 4a entry point runs without a database. Unimplemented `/api` routes return JSON 404 errors, and `/mcp` returns a JSON-RPC 501 error. Use the default Node API for sign-in, library operations, MCP, and background jobs. Compose continues to start the Node API.
 
 ### Try Rust SQLite migrations
 

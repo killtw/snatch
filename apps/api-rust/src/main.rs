@@ -1,5 +1,6 @@
 mod http;
 
+use snatch_api::auth::{Auth, AuthConfig};
 use std::{env, io, path::PathBuf};
 use tokio::{
     net::TcpListener,
@@ -23,6 +24,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
 
+    let auth = env::var_os("SNATCH_RUST_API_DATABASE_PATH")
+        .map(|path| {
+            let path = PathBuf::from(path).canonicalize()?;
+            if path.starts_with(&root) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "SQLite file must be outside the Reader root",
+                )
+                .into());
+            }
+            Auth::open(
+                &path,
+                AuthConfig {
+                    single_user: env::var("SINGLE_USER_MODE").as_deref() != Ok("false"),
+                    allow_signup: env::var("ALLOW_SIGNUP").as_deref() == Ok("true"),
+                    auto_login: env::var("AUTO_LOGIN_SINGLE_USER").as_deref() == Ok("true"),
+                },
+            )
+        })
+        .transpose()?;
+
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
@@ -30,7 +52,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Snatch Rust API listening on http://{}",
         listener.local_addr()?
     );
-    axum::serve(listener, http::app(root))
+    axum::serve(listener, http::app(root, auth))
         .with_graceful_shutdown(async move {
             tokio::select! {
                 _ = terminate.recv() => {},

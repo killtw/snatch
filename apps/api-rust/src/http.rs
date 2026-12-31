@@ -14,6 +14,7 @@ use axum::{
 use percent_encoding::percent_decode_str;
 use regex::Regex;
 use serde_json::json;
+use snatch_api::auth::{Actor, Auth};
 use tower::ServiceExt;
 use tower_http::{compression::CompressionLayer, services::ServeFile};
 use url::Url;
@@ -21,10 +22,16 @@ use url::Url;
 static VITE_ASSET: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/assets/[^/]+-[A-Za-z0-9_-]{8}\.[^/.]+$").unwrap());
 
-pub fn app(root: PathBuf) -> Router {
+#[derive(Clone)]
+struct AppState {
+    root: PathBuf,
+    auth: Option<Auth>,
+}
+
+pub fn app(root: PathBuf, auth: Option<Auth>) -> Router {
     Router::new()
         .fallback(dispatch)
-        .with_state(root)
+        .with_state(AppState { root, auth })
         .layer(CompressionLayer::new().compress_when(compressible))
         .layer(middleware::from_fn(
             async |mut request: Request, next: Next| {
@@ -36,7 +43,7 @@ pub fn app(root: PathBuf) -> Router {
         ))
 }
 
-async fn dispatch(State(root): State<PathBuf>, request: Request) -> Response {
+async fn dispatch(State(state): State<AppState>, request: Request) -> Response {
     let head = request.method() == Method::HEAD;
     let path = request.uri().path();
     let decoded = percent_decode_str(path).decode_utf8_lossy();
@@ -45,9 +52,9 @@ async fn dispatch(State(root): State<PathBuf>, request: Request) -> Response {
         .split(['/', '\\'])
         .next();
     let mut response = match namespace {
-        Some("api") => api(&request),
+        Some("api") => api(state.auth, request).await,
         Some("mcp") => mcp_unavailable(),
-        _ if request.method() == Method::GET || head => reader(&root, request).await,
+        _ if request.method() == Method::GET || head => reader(&state.root, request).await,
         _ => not_found(),
     };
     response.headers_mut().insert(
@@ -60,7 +67,7 @@ async fn dispatch(State(root): State<PathBuf>, request: Request) -> Response {
     response
 }
 
-fn api(request: &Request) -> Response {
+async fn api(auth: Option<Auth>, request: Request) -> Response {
     let response = if !matches!(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS
@@ -75,6 +82,11 @@ fn api(request: &Request) -> Response {
         && matches!(*request.method(), Method::GET | Method::HEAD)
     {
         Json(json!({ "status": "ok" })).into_response()
+    } else if request.uri().path() == "/api/auth/me"
+        && matches!(*request.method(), Method::GET | Method::HEAD)
+        && let Some(auth) = auth
+    {
+        auth_me(auth, request.headers().clone()).await
     } else {
         (
             StatusCode::NOT_FOUND,
@@ -83,6 +95,20 @@ fn api(request: &Request) -> Response {
             .into_response()
     };
     no_store(response)
+}
+
+async fn auth_me(auth: Auth, headers: HeaderMap) -> Response {
+    let allow_signup = auth.signup_enabled();
+    match tokio::task::spawn_blocking(move || auth.authenticate(&headers)).await {
+        Ok(Ok(actor)) => {
+            let user = match actor {
+                Some(Actor::Member(member)) => json!({ "email": member.email }),
+                _ => serde_json::Value::Null,
+            };
+            Json(json!({ "user": user, "allowSignup": allow_signup })).into_response()
+        }
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response(),
+    }
 }
 
 fn same_origin(headers: &HeaderMap) -> bool {
