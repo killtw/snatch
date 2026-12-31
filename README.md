@@ -70,6 +70,12 @@ For an HTTPS reverse proxy, preserve the public Host header and overwrite X-Forw
 
 With signup disabled in multi-tenant mode, run `docker compose exec -T app node dist/create-user.js reader@example.org` with the new password on standard input. Signed-in users can create a PAT with `POST /api/tokens` and a JSON body containing `name` and `scope`. The response includes the token once. Use `GET /api/tokens` to list tokens and `DELETE /api/tokens/:id` to revoke one.
 
+### Try the Rust HTTP API (Phase 4a)
+
+From the repository root in Devbox, run `pnpm --filter @snatch/web build`, then `pnpm dev:rust-api`. The Rust server listens on loopback at `http://127.0.0.1:3000` and serves Reader files from `apps/web/dist`. Set `SNATCH_RUST_API_PORT` to use another port or `SNATCH_WEB_ROOT` to serve a different build directory. `pnpm build:rust-api` builds the standalone executable at `apps/api-rust/target/release/snatch-api`.
+
+This development entry point serves `GET /api/health`, static files, and Reader navigation. Other `/api` routes return JSON 404 errors, and `/mcp` returns a JSON-RPC 501 error. Use the default Node API for sign-in, library operations, MCP, and background jobs. Compose continues to start the Node API.
+
 ### Try Rust SQLite migrations
 
 Run `pnpm build:rust-migrations` in Devbox with a stable Rust toolchain. Set `SNATCH_RUST_MIGRATIONS` to the absolute path of `packages/sqlite-migrations/target/release/snatch-sqlite-migrations` before starting the API or running `create-user`. The runner needs a file-backed database. The stock Compose image uses Node migrations. To opt in there, provide the executable for the container's platform and set the variable to its path inside the container.

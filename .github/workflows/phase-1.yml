@@ -22,6 +22,13 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: sudo apt-get update && sudo apt-get install -y poppler-utils
       - run: pnpm verify
+      - name: Verify the opt-in Rust HTTP API
+        run: |
+          cargo fmt --manifest-path apps/api-rust/Cargo.toml -- --check
+          cargo clippy --locked --manifest-path apps/api-rust/Cargo.toml --all-targets -- -D warnings
+          pnpm build:rust-api
+          SNATCH_RUST_API_BINARY="$PWD/apps/api-rust/target/release/snatch-api" \
+            pnpm --filter @snatch/api exec tsx --test test/http.test.ts
       - run: pnpm build:rust-migrations
       - name: Verify SQLite migrations across Rust and Node
         run: |

@@ -10,6 +10,7 @@
 !deploy/**
 **/node_modules
 **/dist
+apps/api-rust/target
 packages/article-extractor/target
 packages/sqlite-migrations/target
 **/.env*
