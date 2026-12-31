@@ -268,6 +268,41 @@ impl<'a> ItemPatch<'a> {
     }
 }
 
+#[derive(Default)]
+pub struct TagPatch<'a> {
+    location: Option<&'a str>,
+    is_read: Option<bool>,
+    add: Vec<&'a str>,
+    remove: HashSet<&'a str>,
+}
+
+impl<'a> TagPatch<'a> {
+    pub fn parse(input: &'a Value) -> Option<Self> {
+        fn tags(value: &Value) -> Option<impl Iterator<Item = &Value>> {
+            Some(value.as_array().filter(|tags| tags.len() <= 100)?.iter())
+        }
+        let tag = |value: &'a Value| mcp_filter_text(value.as_str()?, 100);
+        let mut patch = Self::default();
+        for (key, value) in input.as_object()? {
+            match key.as_str() {
+                "id" => {}
+                "location" => patch.location = Some(value.as_str().filter(|v| valid_location(v))?),
+                "isRead" => patch.is_read = Some(value.as_bool()?),
+                "addTags" => patch.add = tags(value)?.map(tag).collect::<Option<_>>()?,
+                "removeTags" => patch.remove = tags(value)?.map(tag).collect::<Option<_>>()?,
+                _ => return None,
+            }
+        }
+        Some(patch)
+    }
+}
+
+pub enum TagPatchResult {
+    Updated(Value),
+    Missing,
+    TooManyTags,
+}
+
 pub enum MarkReadScope {
     Feed,
     Source(String),
@@ -386,12 +421,30 @@ pub fn patch(
 ) -> rusqlite::Result<Option<Value>> {
     let fields = Projection::reader(summary);
     let projection = fields.sql();
+    update(
+        conn,
+        tenant_id,
+        id,
+        patch,
+        &format!("{METADATA}, {projection}"),
+        |row| projected_item(row, fields),
+    )
+}
+
+fn update(
+    conn: &Connection,
+    tenant_id: &str,
+    id: &str,
+    patch: ItemPatch<'_>,
+    returning: &str,
+    row_value: impl FnOnce(&Row<'_>) -> rusqlite::Result<Value>,
+) -> rusqlite::Result<Option<Value>> {
     let tags = patch.tags.map(|tags| json!(tags).to_string());
     conn.query_row(
         &format!(
             "UPDATE items SET location = COALESCE(?3, location), is_read = COALESCE(?4, is_read),
                     tags = COALESCE(?5, tags), progress = COALESCE(?6, progress)
-                  WHERE tenant_id = ?1 AND id = ?2 RETURNING {METADATA}, {projection}"
+                  WHERE tenant_id = ?1 AND id = ?2 RETURNING {returning}"
         ),
         params![
             tenant_id,
@@ -401,9 +454,83 @@ pub fn patch(
             tags,
             patch.progress
         ],
-        |row| projected_item(row, fields),
+        row_value,
     )
     .optional()
+}
+
+pub fn patch_tags(
+    conn: &mut Connection,
+    tenant_id: &str,
+    id: &str,
+    patch: TagPatch<'_>,
+) -> rusqlite::Result<TagPatchResult> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let previous: Option<String> = tx
+        .query_row(
+            "SELECT tags FROM items WHERE tenant_id = ?1 AND id = ?2",
+            params![tenant_id, id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(previous) = previous else {
+        return Ok(TagPatchResult::Missing);
+    };
+    let previous: Vec<String> =
+        serde_json::from_str(&previous).map_err(|error| tag_error(error, 0))?;
+    let mut seen = HashSet::new();
+    let tags: Vec<_> = previous
+        .iter()
+        .map(String::as_str)
+        .chain(patch.add)
+        .filter(|tag| !patch.remove.contains(tag) && seen.insert(*tag))
+        .collect();
+    if tags.len() > 100 {
+        return Ok(TagPatchResult::TooManyTags);
+    }
+    let patch = ItemPatch {
+        location: patch.location,
+        is_read: patch.is_read,
+        tags: Some(tags.clone()),
+        progress: None,
+    };
+    let item = update(
+        &tx,
+        tenant_id,
+        id,
+        patch,
+        "id, location, is_read, tags, published_at",
+        |row| {
+            Ok(json!({
+                "id": row.get::<_, String>(0)?,
+                "location": row.get::<_, String>(1)?,
+                "isRead": row.get::<_, bool>(2)?,
+                "tags": tags,
+                "publishedAt": timestamp(row.get(4)?),
+            }))
+        },
+    )?;
+    tx.commit()?;
+    Ok(item.map_or(TagPatchResult::Missing, TagPatchResult::Updated))
+}
+
+pub fn delete(conn: &mut Connection, tenant_id: &str, id: &str) -> rusqlite::Result<bool> {
+    let tx = conn.transaction()?;
+    let kind: Option<String> = tx
+        .query_row(
+            "DELETE FROM items WHERE tenant_id = ?1 AND id = ?2 RETURNING kind",
+            params![tenant_id, id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if matches!(kind.as_deref(), Some("pdf" | "epub")) {
+        tx.execute(
+            "INSERT INTO book_cleanup_jobs (tenant_id, item_id) VALUES (?1, ?2)",
+            params![tenant_id, id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(kind.is_some())
 }
 
 pub fn mark_all_read(
@@ -579,11 +706,13 @@ pub fn tags(
     .collect()
 }
 
+fn tag_error(error: serde_json::Error, column: usize) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(column, rusqlite::types::Type::Text, Box::new(error))
+}
+
 fn metadata(row: &Row<'_>) -> rusqlite::Result<Value> {
-    let tags: String = row.get("tags")?;
-    let tags: Value = serde_json::from_str(&tags).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(error))
-    })?;
+    let tags: Value = serde_json::from_str(&row.get::<_, String>("tags")?)
+        .map_err(|error| tag_error(error, 8))?;
     Ok(json!({
         "id": row.get::<_, String>("id")?,
         "kind": row.get::<_, String>("kind")?,

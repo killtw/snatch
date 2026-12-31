@@ -33,7 +33,7 @@ use crate::items::{
 };
 use crate::outbound::{self, TargetChanges};
 use crate::secrets::SecretError;
-use crate::sources::{self, SourcePatch, SubscribeInput};
+use crate::sources::{self, SourcePatch, SubscribeError, SubscribeInput};
 
 static VITE_ASSET: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/assets/[^/]+-[A-Za-z0-9_-]{8}\.[^/.]+$").unwrap());
@@ -395,7 +395,7 @@ async fn dispatch(State(state): State<AppState>, request: Request) -> Response {
             )
             .await
         }
-        Some("mcp") => no_store(crate::mcp::handle(state.auth, request).await),
+        Some("mcp") => no_store(crate::mcp::handle(state.auth, state.api_port, request).await),
         _ if request.method() == Method::GET || head => reader(&state.root, request).await,
         _ => not_found(),
     };
@@ -746,7 +746,17 @@ async fn source_request(
         let Some(input) = input.as_ref().and_then(SubscribeInput::parse) else {
             return api_error(StatusCode::BAD_REQUEST, INVALID_SUBSCRIPTION);
         };
-        return subscribe_feed(auth, actor, input, api_port).await;
+        return match sources::subscribe(&auth, actor.tenant_id(), input, api_port).await {
+            Ok(source) => (StatusCode::CREATED, Json(source)).into_response(),
+            Err(SubscribeError::Duplicate) => {
+                api_error(StatusCode::CONFLICT, "Feed is already subscribed")
+            }
+            Err(SubscribeError::Unavailable) => api_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Unable to find an RSS or Atom feed at this URL",
+            ),
+            Err(SubscribeError::Internal) => internal_error(),
+        };
     }
     tokio::task::spawn_blocking(move || {
         let tenant_id = actor.tenant_id();
@@ -838,51 +848,6 @@ async fn source_request(
     })
     .await
     .unwrap_or_else(|_| internal_error())
-}
-
-async fn subscribe_feed(
-    auth: Auth,
-    actor: Actor,
-    input: SubscribeInput,
-    api_port: u16,
-) -> Response {
-    let conflict = || api_error(StatusCode::CONFLICT, "Feed is already subscribed");
-    let tenant_id = actor.tenant_id().to_owned();
-    let address = input.address().to_owned();
-    match tokio::task::spawn_blocking({
-        let auth = auth.clone();
-        let tenant_id = tenant_id.clone();
-        move || sources::subscribed(&auth.read_connection()?, &tenant_id, &address)
-    })
-    .await
-    {
-        Ok(Ok(true)) => return conflict(),
-        Ok(Ok(false)) => {}
-        _ => return internal_error(),
-    }
-    let subscription = match input {
-        SubscribeInput::Custom(subscription) => subscription,
-        SubscribeInput::Discover(url) => match crate::feed_fetch::discover(url, api_port).await {
-            Some(subscription) => subscription,
-            None => {
-                return api_error(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "Unable to find an RSS or Atom feed at this URL",
-                );
-            }
-        },
-    };
-    match tokio::task::spawn_blocking(move || {
-        auth.write_connection().and_then(|mut conn| {
-            Ok(sources::add_subscriptions(&mut conn, &tenant_id, &[subscription])?.pop())
-        })
-    })
-    .await
-    {
-        Ok(Ok(Some(source))) => (StatusCode::CREATED, Json(source)).into_response(),
-        Ok(Ok(None)) => conflict(),
-        _ => internal_error(),
-    }
 }
 
 async fn receive_book(

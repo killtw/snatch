@@ -2,11 +2,12 @@ use std::collections::HashSet;
 
 use rusqlite::{Connection, OptionalExtension, Row, params, types::ValueRef};
 use serde_json::{Value, json};
+use snatch_api::auth::Auth;
 use snatch_article::feed_xml::{self, Outline, ParseError};
 use url::Url;
 
 use crate::feed_fetch::feed_url;
-use crate::items::{article_url, filter_text, trim_text};
+use crate::items::{article_url, filter_text, mcp_filter_text, trim_text};
 
 const FIELDS: &str = "id, kind, address, title, auto_inbox, fetch_full_content";
 
@@ -45,13 +46,13 @@ impl SubscribeInput {
             None => Some(Self::Discover(url)),
             Some(title) => Some(Self::Custom(Subscription {
                 address: url.into(),
-                title: filter_text(title.as_str()?, 1, 512)?.to_owned(),
+                title: mcp_filter_text(title.as_str()?, 512)?.to_owned(),
                 custom_title: true,
             })),
         }
     }
 
-    pub fn address(&self) -> &str {
+    fn address(&self) -> &str {
         match self {
             Self::Custom(subscription) => &subscription.address,
             Self::Discover(url) => url.as_str(),
@@ -188,7 +189,50 @@ pub fn parse_opml(body: &[u8]) -> Result<Vec<Subscription>, ParseError> {
         .collect())
 }
 
-pub fn subscribed(conn: &Connection, tenant_id: &str, address: &str) -> rusqlite::Result<bool> {
+pub enum SubscribeError {
+    Duplicate,
+    Unavailable,
+    Internal,
+}
+
+pub async fn subscribe(
+    auth: &Auth,
+    tenant_id: &str,
+    input: SubscribeInput,
+    api_port: u16,
+) -> Result<Value, SubscribeError> {
+    let address = input.address().to_owned();
+    let existing = tokio::task::spawn_blocking({
+        let auth = auth.clone();
+        let tenant_id = tenant_id.to_owned();
+        move || subscribed(&auth.read_connection()?, &tenant_id, &address)
+    })
+    .await
+    .map_err(|_| SubscribeError::Internal)?
+    .map_err(|_| SubscribeError::Internal)?;
+    if existing {
+        return Err(SubscribeError::Duplicate);
+    }
+    let subscription = match input {
+        SubscribeInput::Custom(subscription) => subscription,
+        SubscribeInput::Discover(url) => crate::feed_fetch::discover(url, api_port)
+            .await
+            .ok_or(SubscribeError::Unavailable)?,
+    };
+    let auth = auth.clone();
+    let tenant_id = tenant_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        auth.write_connection().and_then(|mut conn| {
+            Ok(add_subscriptions(&mut conn, &tenant_id, &[subscription])?.pop())
+        })
+    })
+    .await
+    .map_err(|_| SubscribeError::Internal)?
+    .map_err(|_| SubscribeError::Internal)?
+    .ok_or(SubscribeError::Duplicate)
+}
+
+fn subscribed(conn: &Connection, tenant_id: &str, address: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM sources WHERE tenant_id = ?1 AND kind = 'rss' AND address = ?2)",
         params![tenant_id, address],

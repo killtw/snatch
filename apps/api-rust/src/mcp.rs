@@ -9,7 +9,7 @@ use axum::{
 };
 use rusqlite::Connection;
 use serde_json::{Map, Value, json};
-use snatch_api::auth::{Actor, Auth};
+use snatch_api::auth::{Actor, Auth, Scope};
 
 use crate::{http, items, sources};
 
@@ -23,7 +23,7 @@ const VERSIONS: &[&str] = &[
     "2024-10-07",
 ];
 
-pub async fn handle(auth: Option<Auth>, request: Request) -> Response {
+pub async fn handle(auth: Option<Auth>, api_port: u16, request: Request) -> Response {
     if request.uri().path() != "/mcp" {
         return http_error(StatusCode::NOT_FOUND, "MCP endpoint not found");
     }
@@ -49,8 +49,8 @@ pub async fn handle(auth: Option<Auth>, request: Request) -> Response {
     else {
         return internal_error();
     };
-    let tenant_id = match actor {
-        Ok(Some(Actor::Token { tenant_id, .. })) => tenant_id,
+    let (tenant_id, scope) = match actor {
+        Ok(Some(Actor::Token { tenant_id, scope })) => (tenant_id, scope),
         Ok(_) => return unauthorized(),
         Err(_) => return internal_error(),
     };
@@ -145,23 +145,23 @@ pub async fn handle(auth: Option<Auth>, request: Request) -> Response {
     if requests.is_empty() {
         return StatusCode::ACCEPTED.into_response();
     }
-    let responses = tokio::task::spawn_blocking(move || {
-        requests
-            .into_iter()
-            .map(|(id, method, params)| {
-                let params = params.as_ref();
-                match dispatch(&auth, &tenant_id, &method, params) {
-                    Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-                    Err((code, message)) => rpc_error(id, code, message),
-                }
-            })
-            .collect::<Vec<_>>()
-    })
-    .await;
-    match responses {
-        Ok(mut responses) if responses.len() == 1 => Json(responses.remove(0)).into_response(),
-        Ok(responses) => Json(responses).into_response(),
-        Err(_) => internal_error(),
+    let session = ToolSession {
+        auth,
+        tenant_id,
+        scope,
+        api_port,
+    };
+    let mut responses = Vec::with_capacity(requests.len());
+    for (id, method, params) in requests {
+        responses.push(match dispatch(&session, &method, params.as_ref()).await {
+            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            Err((code, message)) => rpc_error(id, code, message),
+        });
+    }
+    if responses.len() == 1 {
+        Json(responses.remove(0)).into_response()
+    } else {
+        Json(responses).into_response()
     }
 }
 
@@ -232,8 +232,26 @@ fn is_integer(value: &Value) -> bool {
 
 type RpcResult = Result<Value, (i32, &'static str)>;
 const INVALID_PARAMS: (i32, &str) = (-32602, "Invalid params");
+const INVALID: &str = "Invalid tool arguments";
+const INTERNAL: &str = "Internal server error";
+type ToolResult = Result<Value, &'static str>;
 
-fn dispatch(auth: &Auth, tenant_id: &str, method: &str, params: Option<&Value>) -> RpcResult {
+struct ToolSession {
+    auth: Auth,
+    tenant_id: String,
+    scope: Scope,
+    api_port: u16,
+}
+
+impl ToolSession {
+    fn tools(&self) -> impl Iterator<Item = Tool> {
+        Tool::ALL
+            .into_iter()
+            .filter(|tool| self.auth.can_write() || tool.destructive().is_none())
+    }
+}
+
+async fn dispatch(session: &ToolSession, method: &str, params: Option<&Value>) -> RpcResult {
     let empty = json!({});
     let params = params.unwrap_or(&empty);
     match method {
@@ -263,7 +281,7 @@ fn dispatch(auth: &Auth, tenant_id: &str, method: &str, params: Option<&Value>) 
             {
                 return Err(INVALID_PARAMS);
             }
-            Ok(json!({"tools": Tool::ALL.map(Tool::definition)}))
+            Ok(json!({"tools": session.tools().map(Tool::definition).collect::<Vec<_>>()}))
         }
         "tools/call" => {
             let name = params["name"].as_str().ok_or(INVALID_PARAMS)?;
@@ -271,9 +289,9 @@ fn dispatch(auth: &Auth, tenant_id: &str, method: &str, params: Option<&Value>) 
             if !args.is_object() {
                 return Err(INVALID_PARAMS);
             }
-            let tool = Tool::ALL.into_iter().find(|tool| tool.name() == name);
+            let tool = session.tools().find(|tool| tool.name() == name);
             let result = match tool {
-                Some(tool) => tool.call(auth, tenant_id, args),
+                Some(tool) => tool.call(session, args).await,
                 None => Err("Tool not found"),
             };
             Ok(match result {
@@ -296,15 +314,25 @@ enum Tool {
     GetItem,
     ListTags,
     ListFeeds,
+    SaveUrl,
+    UpdateItem,
+    DeleteItem,
+    SubscribeFeed,
+    UnsubscribeFeed,
 }
 
 impl Tool {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 10] = [
         Self::SearchItems,
         Self::ListItems,
         Self::GetItem,
         Self::ListTags,
         Self::ListFeeds,
+        Self::SaveUrl,
+        Self::UpdateItem,
+        Self::DeleteItem,
+        Self::SubscribeFeed,
+        Self::UnsubscribeFeed,
     ];
 
     fn name(self) -> &'static str {
@@ -314,22 +342,45 @@ impl Tool {
             Self::GetItem => "get_item",
             Self::ListTags => "list_tags",
             Self::ListFeeds => "list_feeds",
+            Self::SaveUrl => "save_url",
+            Self::UpdateItem => "update_item",
+            Self::DeleteItem => "delete_item",
+            Self::SubscribeFeed => "subscribe_feed",
+            Self::UnsubscribeFeed => "unsubscribe_feed",
+        }
+    }
+
+    fn destructive(self) -> Option<bool> {
+        match self {
+            Self::SaveUrl | Self::SubscribeFeed => Some(false),
+            Self::UpdateItem | Self::DeleteItem | Self::UnsubscribeFeed => Some(true),
+            _ => None,
         }
     }
 
     fn definition(self) -> Value {
         let (description, properties, required) = self.input();
+        let annotations = match self.destructive() {
+            None => json!({"readOnlyHint": true}),
+            Some(destructive) => json!({"readOnlyHint": false, "destructiveHint": destructive}),
+        };
         json!({"name": self.name(), "description": description,
             "inputSchema": {"type": "object", "properties": properties, "required": required, "additionalProperties": false},
-            "annotations": {"readOnlyHint": true}})
+            "annotations": annotations})
     }
 
     fn input(self) -> (&'static str, Map<String, Value>, &'static [&'static str]) {
         let (offset, limit) = self.page_fields();
-        let mut properties = Map::from_iter([
-            ("offset".into(), offset.schema()),
-            ("limit".into(), limit.schema()),
-        ]);
+        let mut properties = if self.destructive().is_none() {
+            Map::from_iter([
+                ("offset".into(), offset.schema()),
+                ("limit".into(), limit.schema()),
+            ])
+        } else {
+            Map::new()
+        };
+        let id = || ("id".into(), json!({"type": "string", "format": "uuid"}));
+        let url = || ("url".into(), json!({"type": "string", "maxLength": 8192}));
         if matches!(self, Self::SearchItems | Self::ListItems) {
             properties.extend([
                 ("location".into(), json!({"type": "string", "enum": ["inbox", "later", "archive", "feed"], "description": "Inbox contains unread items from inbox and feed. Feed contains all items in feed."})),
@@ -359,7 +410,7 @@ impl Tool {
                 )
             }
             Self::GetItem => {
-                properties.insert("id".into(), json!({"type": "string", "format": "uuid"}));
+                properties.extend([id()]);
                 (
                     "Read item metadata and a bounded Markdown chunk. Pass nextOffset to read the next chunk.",
                     &["id"],
@@ -367,6 +418,55 @@ impl Tool {
             }
             Self::ListTags => ("List saved item tags in alphabetical order.", &[]),
             Self::ListFeeds => ("List RSS subscriptions in title order.", &[]),
+            Self::SaveUrl => {
+                properties.extend([url()]);
+                properties["url"]["format"] = json!("uri");
+                (
+                    "Save an HTTP or HTTPS URL to the inbox and schedule extraction.",
+                    &["url"],
+                )
+            }
+            Self::UpdateItem => {
+                let tags = || json!({"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 100}, "maxItems": 100});
+                properties.extend([
+                    id(),
+                    (
+                        "location".into(),
+                        json!({"type": "string", "enum": ["inbox", "later", "archive", "feed"]}),
+                    ),
+                    ("isRead".into(), json!({"type": "boolean"})),
+                    ("addTags".into(), tags()),
+                    ("removeTags".into(), tags()),
+                ]);
+                (
+                    "Set an item location or read state, and add or remove tags. Removal wins if a tag is in both lists.",
+                    &["id"],
+                )
+            }
+            Self::DeleteItem => {
+                properties.extend([id()]);
+                (
+                    "Permanently delete an item and any original or cover files stored for it.",
+                    &["id"],
+                )
+            }
+            Self::SubscribeFeed => {
+                properties.extend([
+                    url(),
+                    (
+                        "title".into(),
+                        json!({"type": "string", "minLength": 1, "maxLength": 512}),
+                    ),
+                ]);
+                (
+                    "Subscribe to an RSS or Atom feed and schedule polling.",
+                    &["url"],
+                )
+            }
+            Self::UnsubscribeFeed => {
+                properties.extend([id()]);
+                ("Unsubscribe from an RSS or Atom feed.", &["id"])
+            }
         };
         (description, properties, required)
     }
@@ -400,35 +500,50 @@ impl Tool {
         }
     }
 
-    fn call(self, auth: &Auth, tenant_id: &str, args: &Value) -> Result<Value, &'static str> {
-        let (_, properties, _) = self.input();
-        let object = args.as_object().ok_or("Invalid tool arguments")?;
-        if object.keys().any(|key| !properties.contains_key(key)) {
-            return Err("Invalid tool arguments");
+    async fn call(self, session: &ToolSession, args: &Value) -> ToolResult {
+        let writes = self.destructive().is_some();
+        if writes && session.scope != Scope::ReadWrite {
+            return Err("This tool requires a read_write PAT");
         }
-        let (offset, limit) = self.page_fields();
-        let offset = offset
-            .parse(args.get("offset"))
-            .ok_or("Invalid tool arguments")?;
-        let limit = limit
-            .parse(args.get("limit"))
-            .ok_or("Invalid tool arguments")?;
-        let conn = auth
-            .read_connection()
-            .map_err(|_| "Internal server error")?;
-        self.read(&conn, tenant_id, args, offset, limit)
+        let (_, properties, required) = self.input();
+        let object = args.as_object().ok_or(INVALID)?;
+        if object.keys().any(|key| !properties.contains_key(key))
+            || required.iter().any(|key| !object.contains_key(*key))
+        {
+            return Err(INVALID);
+        }
+        if matches!(self, Self::SubscribeFeed) {
+            let input = sources::SubscribeInput::parse(args)
+                .ok_or("Enter an HTTP or HTTPS feed URL without credentials")?;
+            return sources::subscribe(&session.auth, &session.tenant_id, input, session.api_port)
+                .await
+                .map_err(|error| match error {
+                    sources::SubscribeError::Duplicate => "Feed is already subscribed",
+                    sources::SubscribeError::Unavailable => {
+                        "Unable to find an RSS or Atom feed at this URL"
+                    }
+                    sources::SubscribeError::Internal => INTERNAL,
+                });
+        }
+        let auth = session.auth.clone();
+        let tenant_id = session.tenant_id.clone();
+        let args = args.clone();
+        tokio::task::spawn_blocking(move || {
+            if writes {
+                self.write(&auth, &tenant_id, &args)
+            } else {
+                let conn = auth.read_connection().map_err(|_| INTERNAL)?;
+                self.read(&conn, &tenant_id, &args)
+            }
+        })
+        .await
+        .map_err(|_| INTERNAL)?
     }
 
-    fn read(
-        self,
-        conn: &Connection,
-        tenant_id: &str,
-        args: &Value,
-        offset: u32,
-        limit: u32,
-    ) -> Result<Value, &'static str> {
-        const INVALID: &str = "Invalid tool arguments";
-        const INTERNAL: &str = "Internal server error";
+    fn read(self, conn: &Connection, tenant_id: &str, args: &Value) -> ToolResult {
+        let (offset, limit) = self.page_fields();
+        let offset = offset.parse(args.get("offset")).ok_or(INVALID)?;
+        let limit = limit.parse(args.get("limit")).ok_or(INVALID)?;
         let (key, rows) = match self {
             Self::SearchItems | Self::ListItems => {
                 let search = if matches!(self, Self::SearchItems) {
@@ -458,12 +573,52 @@ impl Tool {
                 "feeds",
                 sources::list_page(conn, tenant_id, Some("rss"), i64::from(limit) + 1, offset),
             ),
+            _ => unreachable!(),
         };
         let mut rows = rows.map_err(|_| INTERNAL)?;
         let end = offset + limit;
         let next = (rows.len() > limit as usize && end <= MAX_OFFSET).then_some(end);
         rows.truncate(limit as usize);
         Ok(json!({key: rows, "nextOffset": next}))
+    }
+
+    fn write(self, auth: &Auth, tenant_id: &str, args: &Value) -> ToolResult {
+        let id = || items::parse_id(args["id"].as_str().ok_or(INVALID)?).ok_or(INVALID);
+        let mut conn = auth.write_connection().map_err(|_| INTERNAL)?;
+        match self {
+            Self::SaveUrl => {
+                let raw = items::mcp_filter_text(args["url"].as_str().ok_or(INVALID)?, 8192)
+                    .ok_or(INVALID)?;
+                let url = items::article_url(raw)
+                    .ok_or("Enter an HTTP or HTTPS URL without credentials")?;
+                let id = items::create(&mut conn, tenant_id, &url).map_err(|_| INTERNAL)?;
+                Ok(json!({"id": id}))
+            }
+            Self::UpdateItem => {
+                let id = id()?;
+                let patch = items::TagPatch::parse(args).ok_or(INVALID)?;
+                match items::patch_tags(&mut conn, tenant_id, &id, patch).map_err(|_| INTERNAL)? {
+                    items::TagPatchResult::Updated(item) => Ok(item),
+                    items::TagPatchResult::Missing => Err("Item not found"),
+                    items::TagPatchResult::TooManyTags => Err("An item may have at most 100 tags"),
+                }
+            }
+            Self::DeleteItem => {
+                let id = id()?;
+                items::delete(&mut conn, tenant_id, &id)
+                    .map_err(|_| INTERNAL)?
+                    .then(|| json!({"id": id}))
+                    .ok_or("Item not found")
+            }
+            Self::UnsubscribeFeed => {
+                let id = id()?;
+                sources::unsubscribe(&conn, tenant_id, &id)
+                    .map_err(|_| INTERNAL)?
+                    .then(|| json!({"id": id}))
+                    .ok_or("Feed not found")
+            }
+            _ => unreachable!(),
+        }
     }
 }
 

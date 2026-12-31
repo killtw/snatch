@@ -20,6 +20,7 @@ import { createSession, createToken, revokeSession, revokeToken, seedAdmin, sign
 import { extractOne } from '../src/books.js';
 import { Database, migrate } from '../src/db.js';
 import { createHttpApp } from '../src/http.js';
+import { cleanDeletedBook } from '../src/mcp-items.js';
 import { deliverOne } from '../src/outbound.js';
 import { workOne } from '../src/worker.js';
 
@@ -2926,7 +2927,7 @@ test('Rust requires an explicit existing development SQLite file', { skip: !rust
   await rejectStartup(insideReaderPath);
 });
 
-test('Rust and Node serve stateless MCP reads with tenant-scoped PATs', { skip: !rustBinary, timeout: 20_000 }, async (t) => {
+test('Rust and Node serve stateless MCP with tenant-scoped PATs', { skip: !rustBinary, timeout: 30_000 }, async (t) => {
   const root = await readerRoot(t);
   const data = await mkdtemp(join(tmpdir(), 'snatch-http-mcp-'));
   const path = join(data, 'test.db');
@@ -2970,7 +2971,7 @@ test('Rust and Node serve stateless MCP reads with tenant-scoped PATs', { skip: 
   const node = await startNodeListener(t, root, db, config);
   const env = { SNATCH_RUST_API_DATABASE_PATH: path, SINGLE_USER_MODE: 'false' };
   const { port: rust } = await startRustListener(t, root, env);
-  const { port: rustWrite } = await startRustListener(t, root, { ...env, SNATCH_RUST_API_DATABASE_WRITE: 'true' });
+  const { port: rustWrite } = await startRustListener(t, root, { ...env, SNATCH_RUST_API_DATABASE_WRITE: 'true', ALLOW_PRIVATE_FETCH: 'true' });
   const headers = { Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json' };
   const bearer = (token: string) => ({ Authorization: 'Bearer ' + token });
   const rpc = (method: string, id?: number | string, params?: object) => ({ jsonrpc: '2.0', method, id, params });
@@ -3036,6 +3037,7 @@ test('Rust and Node serve stateless MCP reads with tenant-scoped PATs', { skip: 
   }
 
   const readTools = ['get_item', 'list_feeds', 'list_items', 'list_tags', 'search_items'];
+  const writeTools = ['delete_item', 'save_url', 'subscribe_feed', 'unsubscribe_feed', 'update_item'];
   async function connect(port: number, token: string) {
     const client = new Client({ name: 'cross-backend-mcp', version: '1' });
     const transport = new StreamableHTTPClientTransport(new URL('http://127.0.0.1:' + port + '/mcp'), { requestInit: { headers: bearer(token) } });
@@ -3046,12 +3048,20 @@ test('Rust and Node serve stateless MCP reads with tenant-scoped PATs', { skip: 
   }
   const nodeClient = await connect(node, read.token);
   const rustClient = await connect(rust, read.token);
+  const nodeWriter = await connect(node, write.token);
   const rustWriter = await connect(rustWrite, write.token);
-  for (const client of [nodeClient, rustClient, rustWriter]) {
+  const rustReadPat = await connect(rustWrite, read.token);
+  const rustReadOnly = await connect(rust, write.token);
+  for (const client of [nodeClient, rustClient, nodeWriter, rustWriter, rustReadPat, rustReadOnly]) {
     const { tools } = await client.listTools();
-    const visible = client === nodeClient ? tools.filter(tool => tool.annotations?.readOnlyHint) : tools;
-    assert.deepEqual(visible.map(tool => tool.name).sort(), readTools);
-    assert.ok(visible.every(tool => tool.annotations?.readOnlyHint && tool.inputSchema.additionalProperties === false));
+    const writable = client !== rustClient && client !== rustReadOnly;
+    assert.deepEqual(tools.map(tool => tool.name).sort(), writable ? [...readTools, ...writeTools].sort() : readTools);
+    for (const tool of tools) {
+      const reads = readTools.includes(tool.name);
+      assert.equal(tool.annotations?.readOnlyHint, reads);
+      assert.equal(tool.inputSchema.additionalProperties, false);
+      if (!reads) assert.equal(tool.annotations?.destructiveHint, !['save_url', 'subscribe_feed'].includes(tool.name));
+    }
   }
   async function compare(name: string, args: Record<string, unknown> = {}) {
     const results = await Promise.all([nodeClient, rustClient, rustWriter].map(client => client.callTool({ name, arguments: args })));
@@ -3095,8 +3105,153 @@ test('Rust and Node serve stateless MCP reads with tenant-scoped PATs', { skip: 
   ] as const) {
     for (const client of [nodeClient, rustClient]) assert.equal((await client.callTool({ name, arguments: args })).isError, true);
   }
-  assert.equal((await rustWriter.callTool({ name: 'delete_item', arguments: { id: item } })).isError, true);
-  assert.equal((await compare('get_item', { id: item })).id, item);
+  const hits: string[] = [];
+  const fixture = createServer((req, res) => {
+    hits.push(req.url!);
+    if (req.url === '/missing') return res.writeHead(404).end();
+    return res.end('<rss version="2.0"><channel><title>Discovered fixture</title></channel></rss>');
+  });
+  fixture.listen(0, '127.0.0.1');
+  await once(fixture, 'listening');
+  t.after(() => new Promise<void>((resolve, reject) => fixture.close(error => error ? reject(error) : resolve())));
+  const address = fixture.address();
+  assert.ok(address && typeof address === 'object');
+  const origin = 'http://127.0.0.1:' + address.port;
+  const storage = join(data, 'storage');
+  const priorStorage = process.env.STORAGE_DIR;
+  const priorPrivate = process.env.ALLOW_PRIVATE_FETCH;
+  process.env.STORAGE_DIR = storage;
+  process.env.ALLOW_PRIVATE_FETCH = 'true';
+  t.after(() => {
+    if (priorStorage === undefined) delete process.env.STORAGE_DIR;
+    else process.env.STORAGE_DIR = priorStorage;
+    if (priorPrivate === undefined) delete process.env.ALLOW_PRIVATE_FETCH;
+    else process.env.ALLOW_PRIVATE_FETCH = priorPrivate;
+  });
+  async function success(client: Client, name: string, args: Record<string, unknown>) {
+    const result = await client.callTool({ name, arguments: args });
+    assert.ok(!result.isError, name);
+    assert.ok(Array.isArray(result.content) && result.content[0]?.type === 'text');
+    assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
+    return result.structuredContent as Record<string, unknown>;
+  }
+  async function failure(client: Client, name: string, args: Record<string, unknown>, message?: string) {
+    const result = await client.callTool({ name, arguments: args });
+    assert.equal(result.isError, true, name);
+    if (message) {
+      assert.ok(Array.isArray(result.content) && result.content[0]?.type === 'text');
+      assert.equal(result.content[0].text, message);
+    }
+  }
+  const mutations = [
+    ['save_url', { url: origin + '/blocked' }],
+    ['update_item', { id: item, isRead: true }],
+    ['delete_item', { id: item }],
+    ['subscribe_feed', { url: origin + '/blocked' }],
+    ['unsubscribe_feed', { id: rss }],
+  ] as const;
+  for (const [name, args] of mutations) {
+    await failure(nodeClient, name, args, 'This tool requires a read_write PAT');
+    await failure(rustReadPat, name, args, 'This tool requires a read_write PAT');
+    await failure(rustReadOnly, name, args, 'Tool not found');
+  }
+  assert.deepEqual(hits, []);
+  assert.equal((await compare('get_item', { id: item })).isRead, false);
+  assert.deepEqual(((await compare('list_feeds')).feeds as Array<{ id: string }>).map(entry => entry.id), [rss, secondRss]);
+  assert.equal((await db.query('SELECT id FROM items')).rowCount, 3);
+  assert.equal((await db.query('SELECT id FROM sources')).rowCount, 4);
+
+  await db.query("CREATE TRIGGER reject_extraction BEFORE INSERT ON ingestion_jobs BEGIN SELECT RAISE(ABORT, 'fixture failure'); END");
+  for (const client of [nodeWriter, rustWriter]) {
+    await failure(client, 'save_url', { url: origin + '/rollback' }, 'Internal server error');
+    assert.deepEqual((await success(nodeClient, 'search_items', { q: '/rollback' })).items, []);
+  }
+  await db.query('DROP TRIGGER reject_extraction');
+
+  const foreignFeed = randomUUID();
+  const emailSource = randomUUID();
+  await db.query("INSERT INTO sources (tenant_id, id, kind, address, title) VALUES ($1, $2, 'rss', 'https://example.test/private', 'Private')", [outsider.tenantId, foreignFeed]);
+  await db.query("INSERT INTO sources (tenant_id, id, kind, address, title) VALUES ($1, $2, 'email', 'private@example.test', 'Email')", [tenantId, emailSource]);
+
+  for (const [backend, client, peer, kind] of [
+    ['node', nodeWriter, rustWriter, 'pdf'], ['rust', rustWriter, nodeWriter, 'epub'],
+  ] as const) {
+    await failure(client, 'update_item', { id: foreignItem, isRead: true }, 'Item not found');
+    await failure(client, 'delete_item', { id: foreignItem }, 'Item not found');
+    await failure(client, 'unsubscribe_feed', { id: foreignFeed }, 'Feed not found');
+    await failure(client, 'unsubscribe_feed', { id: emailSource }, 'Feed not found');
+    await failure(client, 'save_url', { url: 'https://fixture@example.test' }, 'Enter an HTTP or HTTPS URL without credentials');
+    await failure(client, 'subscribe_feed', { url: 'https://fixture@example.test' }, 'Enter an HTTP or HTTPS feed URL without credentials');
+    await failure(client, 'save_url', { url: origin, unexpected: true });
+    const url = origin + '/article-' + backend + '#section';
+    const { id } = await success(client, 'save_url', { url: '  ' + url + '  ' });
+    assert.equal(typeof id, 'string');
+    const saved = await success(peer, 'get_item', { id });
+    assert.equal(saved.url, url);
+    assert.equal(saved.status, 'pending');
+    assert.equal(saved.location, 'inbox');
+    assert.deepEqual((await db.query('SELECT browser_only FROM ingestion_jobs WHERE tenant_id = $1 AND item_id = $2', [tenantId, id])).rows, [{ browser_only: false }]);
+    await db.query('UPDATE items SET published_at = $1 WHERE tenant_id = $2 AND id = $3', ['2025-06-02T04:15:00.000000Z', tenantId, id]);
+    assert.deepEqual(await success(client, 'update_item', { id: String(id).toUpperCase(), addTags: [' first ', 'second', 'first'] }), {
+      id, location: 'inbox', isRead: false, tags: ['first', 'second'], publishedAt: '2025-06-02T04:15:00.000Z',
+    });
+    assert.deepEqual(await success(client, 'update_item', { id, location: 'later', isRead: true, addTags: ['third', 'fourth'], removeTags: [' second ', 'third'] }), {
+      id, location: 'later', isRead: true, tags: ['first', 'fourth'], publishedAt: '2025-06-02T04:15:00.000Z',
+    });
+    await failure(client, 'update_item', { id, addTags: ['x'.repeat(101)] });
+    await failure(client, 'update_item', { id, isRead: false, location: 'archive', addTags: Array.from({ length: 99 }, (_, i) => 'tag-' + i) }, 'An item may have at most 100 tags');
+    const updated = await success(peer, 'get_item', { id });
+    assert.deepEqual({ location: updated.location, isRead: updated.isRead, tags: updated.tags }, { location: 'later', isRead: true, tags: ['first', 'fourth'] });
+    assert.deepEqual(await success(client, 'delete_item', { id }), { id });
+    await failure(peer, 'get_item', { id }, 'Item not found');
+    assert.equal((await db.query('SELECT 1 FROM ingestion_jobs WHERE tenant_id = $1 AND item_id = $2', [tenantId, id])).rowCount, 0);
+    assert.equal((await db.query('SELECT 1 FROM book_cleanup_jobs WHERE tenant_id = $1 AND item_id = $2', [tenantId, id])).rowCount, 0);
+
+    const custom = origin + '/custom-' + backend;
+    const discover = origin + '/discover-' + backend;
+    await db.query("CREATE TRIGGER reject_poll BEFORE INSERT ON rss_polls BEGIN SELECT RAISE(ABORT, 'fixture failure'); END");
+    await failure(client, 'subscribe_feed', { url: custom, title: 'Custom' }, 'Internal server error');
+    await db.query('DROP TRIGGER reject_poll');
+    const customFeed = await success(client, 'subscribe_feed', { url: custom + '#fragment', title: '  Custom  ' });
+    const discovered = await success(client, 'subscribe_feed', { url: discover });
+    for (const [feed, url, title] of [[customFeed, custom, 'Custom'], [discovered, discover, 'Discovered fixture']] as const) {
+      assert.deepEqual(feed, { id: feed.id, kind: 'rss', address: url, title, autoInbox: false, fetchFullContent: false });
+      await failure(peer, 'subscribe_feed', { url }, 'Feed is already subscribed');
+      assert.deepEqual((await db.query('SELECT title_is_custom FROM sources s JOIN rss_polls p ON p.tenant_id = s.tenant_id AND p.source_id = s.id WHERE s.tenant_id = $1 AND s.id = $2', [tenantId, feed.id])).rows, [{ title_is_custom: feed === customFeed }]);
+      const rssItem = randomUUID();
+      await db.query("INSERT INTO items (tenant_id, id, kind, source_id, url, title) VALUES ($1, $2, 'rss', $3, $4, 'Entry')", [tenantId, rssItem, feed.id, url]);
+      assert.deepEqual(await success(client, 'unsubscribe_feed', { id: String(feed.id).toUpperCase() }), { id: feed.id });
+      assert.equal((await success(peer, 'get_item', { id: rssItem })).sourceId, null);
+      assert.equal((await db.query('SELECT 1 FROM rss_polls WHERE tenant_id = $1 AND source_id = $2', [tenantId, feed.id])).rowCount, 0);
+      await failure(peer, 'unsubscribe_feed', { id: feed.id }, 'Feed not found');
+    }
+    await failure(client, 'subscribe_feed', { url: origin + '/missing' }, 'Unable to find an RSS or Atom feed at this URL');
+
+    const book = randomUUID();
+    const files = (tenant: string) => join(storage, 'books', tenant, book);
+    for (const tenant of [tenantId, outsider.tenantId]) {
+      await db.query("INSERT INTO items (tenant_id, id, kind, url, title) VALUES ($1, $2, $3, '', 'Book fixture')", [tenant, book, kind]);
+      await db.query('INSERT INTO ebooks (tenant_id, item_id, filename, byte_length) VALUES ($1, $2, $3, 1)', [tenant, book, 'fixture.' + kind]);
+      await db.query('INSERT INTO ebook_jobs (tenant_id, item_id) VALUES ($1, $2)', [tenant, book]);
+      await mkdir(files(tenant), { recursive: true });
+      for (const asset of ['original', 'cover']) await writeFile(join(files(tenant), asset), 'fixture');
+    }
+    await db.query("CREATE TRIGGER reject_cleanup BEFORE INSERT ON book_cleanup_jobs BEGIN SELECT RAISE(ABORT, 'fixture failure'); END");
+    await failure(client, 'delete_item', { id: book }, 'Internal server error');
+    assert.equal((await success(peer, 'get_item', { id: book })).kind, kind);
+    assert.equal((await db.query('SELECT 1 FROM ebook_jobs WHERE item_id = $1', [book])).rowCount, 2);
+    await db.query('DROP TRIGGER reject_cleanup');
+    assert.deepEqual(await success(client, 'delete_item', { id: book }), { id: book });
+    await failure(peer, 'get_item', { id: book }, 'Item not found');
+    assert.deepEqual((await db.query('SELECT tenant_id FROM ebook_jobs WHERE item_id = $1', [book])).rows, [{ tenant_id: outsider.tenantId }]);
+    assert.deepEqual((await db.query('SELECT tenant_id FROM book_cleanup_jobs WHERE item_id = $1', [book])).rows, [{ tenant_id: tenantId }]);
+    assert.equal(await cleanDeletedBook(db), true);
+    await assert.rejects(readdir(files(tenantId)), { code: 'ENOENT' });
+    assert.deepEqual((await readdir(files(outsider.tenantId))).sort(), ['cover', 'original']);
+  }
+  assert.deepEqual(hits, ['/discover-node', '/missing', '/discover-rust', '/missing']);
+  assert.equal((await db.query('SELECT is_read FROM items WHERE tenant_id = $1 AND id = $2', [outsider.tenantId, foreignItem])).rows[0]?.is_read, false);
+  assert.equal((await db.query('SELECT 1 FROM sources WHERE tenant_id = $1 AND id = $2', [outsider.tenantId, foreignFeed])).rowCount, 1);
   await revokeToken(db, tenantId, read.id);
   for (const port of [node, rust]) check(await post(port, rpc('tools/list', 1)), 401);
 });
