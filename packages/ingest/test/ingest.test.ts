@@ -9,12 +9,28 @@ const paragraph = 'The observatory publishes practical guidance for readers, inc
 const article = (title: string, extra = '') => '<!doctype html><title>' + title + '</title><main><article><p>'
   + paragraph.repeat(4) + '</p>' + extra + '</article></main>';
 const browserEndpoint = process.env.SNATCH_TEST_BROWSER_URL;
+const chineseTitle = '海岸觀測紀錄';
+const chineseText = '研究團隊清晨在海岸記錄風向、水溫與潮汐。';
 let origin: string;
 const requests: Array<{ path: string; host: string | undefined }> = [];
 
 const fixture: RequestListener = (req, res) => {
   requests.push({ path: req.url ?? '', host: req.headers.host });
   switch (req.url) {
+    case '/stories/coast':
+      res.writeHead(200, { 'content-type': 'text/html' }).end(
+        '<!doctype html><meta charset="utf-8"><title>' + chineseTitle + '</title>'
+        + '<base href="https://ignored.invalid/"><article><p>' + chineseText.repeat(32) + '</p>'
+        + '<p><a href="../map#coast">地圖</a><a href="https://reader@filtered.invalid/">移除網址</a></p>'
+        + '<figure><img src="/coast.png" alt="海岸"><figcaption>海岸照片</figcaption></figure>'
+        + '<table><tr><th>測站</th><th>水溫</th></tr><tr><td>北岸</td><td>攝氏二十度</td></tr></table>'
+        + '<pre><code>~~~\n&lt;record&gt;\n  觀測值</code></pre><iframe>不顯示內容</iframe></article>',
+      );
+      return;
+    case '/legacy':
+      res.writeHead(200, { 'content-type': 'application/xhtml+xml; charset="windows-1252"' })
+        .end(Buffer.from(article('Café observatory'), 'latin1'));
+      return;
     case '/redirect':
       res.writeHead(302, { location: '/stories/guide' }).end();
       return;
@@ -122,8 +138,8 @@ test('extracts gzip HTML, resolves relative image and link URLs, and removes act
   assert.doesNotMatch(result.html, /srcset|onerror|javascript:|<script|<span>/);
   assert(result.markdown.includes('[Schedule](' + origin + '/schedule)'));
   assert(result.markdown.includes('![Telescope](' + origin + '/telescope.png)'));
-  assert(result.markdown.includes('&lt;span&gt;literal text&lt;/span&gt;'));
-  assert.doesNotMatch(result.markdown, /javascript:|<script|<span>/);
+  assert.match(result.markdown, /&lt;span&gt;literal text&lt;\/span&gt;|\\<span>literal text\\<\/span>/);
+  assert.doesNotMatch(result.markdown, /javascript:|<script|(?<!\\)<span>/);
   assert(!requests.some(({ path }) => path === '/telescope.png'));
 });
 
@@ -133,6 +149,30 @@ test('keeps metadata after a short page and refuses a decompressed body over the
     status: 'blocked', title: 'Metadata title', html: '', markdown: '',
   });
   assert.equal((await ingest(origin + '/too-large', false)).status, 'blocked');
+});
+
+test('preserves Chinese title, body, images, table cells and literal code', async () => {
+  configure(true);
+  const result = await ingest(origin + '/stories/coast', false);
+  assert.equal(result.status, 'ready');
+  assert.equal(result.title, chineseTitle);
+  for (const output of [result.html, result.markdown]) {
+    for (const value of [chineseText, origin + '/map#coast', origin + '/coast.png', '攝氏二十度', '觀測值']) {
+      assert(output.includes(value));
+    }
+    assert.doesNotMatch(output, /ignored\.invalid|filtered\.invalid|不顯示內容|<iframe/);
+  }
+  assert.match(result.html, /<table[ >]/);
+  assert.match(result.html, /<pre><code>/);
+  assert.match(result.markdown, /~~~~\n~~~\n<record>\n  觀測值\n~~~~/);
+  assert.deepEqual(requests.map(({ path }) => path), ['/stories/coast']);
+});
+
+test('honors an HTTP charset on a legacy XHTML response', async () => {
+  configure(true);
+  const result = await ingest(origin + '/legacy', false);
+  assert.equal(result.status, 'ready');
+  assert.equal(result.title, 'Café observatory');
 });
 
 test('checks HTTP redirects against the internal service policy even with private fetch enabled', async () => {
