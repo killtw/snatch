@@ -261,17 +261,21 @@ test('SQLite API and ingestion worker', { timeout: 15_000 }, async (t) => {
     assert.deepEqual(await ids(list('location=feed')), [readFeed, rss]);
     assert.deepEqual(await ids(list('location=later')), [later, email]);
     assert.deepEqual(await ids(list('location=archive')), [archived, web]);
+    const body = '閱讀筆記'.repeat(50);
     await db.query("WITH RECURSIVE pages(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM pages WHERE n < 101) " +
-      "INSERT INTO items (tenant_id, id, url, title, html, markdown) SELECT $1, random_uuid(), $2, 'Page', '<p>Body</p>', 'Body' FROM pages", [tenant, url]);
+      "INSERT INTO items (tenant_id, id, url, title, html, markdown) SELECT $1, random_uuid(), $2, 'Page', '<p>Body</p>', $3 FROM pages", [tenant, url, body]);
     assert.equal((await ids(list(''))).length, 100);
     assert.equal((await ids(list('offset=1'))).length, 25);
-    const summaries = await (await list('fields=summary&location=inbox')).json() as Omit<Item, 'html' | 'markdown'>[];
+    const summaries = await (await list('fields=summary&location=inbox')).json() as (Omit<Item, 'html' | 'markdown'> & { preview: string; createdAt: string })[];
     assert.equal(summaries.length, 100);
     assert.ok(summaries.every((row) => row.title === 'Page' && !('html' in row) && !('markdown' in row)));
     const path = '/items/' + summaries[0]!.id;
     const updated = await (await request(app, path + '?fields=summary', { method: 'PATCH', token, body: { isRead: true } })).json();
     assert.deepEqual(updated, { ...summaries[0], isRead: true });
-    assert.deepEqual(await (await triage(summaries[0]!.id, { isRead: true })).json(), { ...summaries[0], isRead: true, html: '<p>Body</p>', markdown: 'Body' });
+    const { preview, createdAt, ...metadata } = summaries[0]!;
+    assert.equal(preview, body.slice(0, 160));
+    assert.ok(Number.isFinite(Date.parse(createdAt)));
+    assert.deepEqual(await (await triage(metadata.id, { isRead: true })).json(), { ...metadata, isRead: true, html: '<p>Body</p>', markdown: body });
     for (const query of ['sort=random', 'sort=', 'limit=0', 'limit=101', 'offset=-1', 'offset=1.5']) {
       assert.equal((await list(query)).status, 400, query);
     }
