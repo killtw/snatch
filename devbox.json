@@ -3,6 +3,7 @@
   "packages": [
     "nodejs_24@latest",
     "pnpm@10.32.1",
-    "poppler-utils@latest"
+    "poppler-utils@latest",
+    "rustup@latest"
   ]
 }
