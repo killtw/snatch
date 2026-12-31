@@ -1,4 +1,5 @@
 mod ai;
+mod book_cleanup;
 mod book_format;
 mod book_upload;
 mod books;
@@ -16,7 +17,7 @@ use std::{
     env,
     io::{self, IsTerminal, Read},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, mpsc},
 };
 use tokio::{
     net::TcpListener,
@@ -147,8 +148,16 @@ async fn run() -> MainResult<()> {
         )
         .into());
     }
+    let cleanup_enabled = env_enabled("SNATCH_RUST_API_BOOK_CLEANUP");
+    let storage_dir = env::var_os("SNATCH_RUST_API_STORAGE_DIR");
+    if cleanup_enabled && (!write || storage_dir.is_none()) {
+        return Err(invalid_input(
+            "Book cleanup requires SNATCH_RUST_API_DATABASE_WRITE=true and SNATCH_RUST_API_STORAGE_DIR",
+        )
+        .into());
+    }
     let auth = open_auth(Some(&root), config, write)?;
-    let book_storage = env::var_os("SNATCH_RUST_API_STORAGE_DIR")
+    let book_storage = storage_dir
         .map(|path| -> MainResult<_> {
             let path = PathBuf::from(path).canonicalize()?;
             let books = path.join("books");
@@ -171,7 +180,6 @@ async fn run() -> MainResult<()> {
                 &env::var("ADMIN_PASSWORD").unwrap_or_default(),
             )?;
     }
-    println!("Snatch Rust API listening on http://{}", address);
     let email_domain = env::var("INBOUND_EMAIL_DOMAIN").ok();
     let cloudflare_secret = env::var("CLOUDFLARE_EMAIL_WEBHOOK_SECRET").ok();
     let mailgun_key = env::var("MAILGUN_SIGNING_KEY").ok();
@@ -180,14 +188,33 @@ async fn run() -> MainResult<()> {
         cloudflare_secret.as_deref(),
         mailgun_key.as_deref(),
     );
+    let (stop_cleanup, cleanup_stop) = mpsc::channel();
+    let cleanup = if cleanup_enabled {
+        let conn = auth
+            .as_ref()
+            .expect("writes require a database path")
+            .write_connection()?;
+        let storage = Arc::clone(book_storage.as_ref().expect("cleanup requires storage"));
+        Some(tokio::task::spawn_blocking(move || {
+            book_cleanup::run(conn, &storage, cleanup_stop);
+        }))
+    } else {
+        None
+    };
     let app = http::app(root, auth, address.port(), email, book_storage);
-    axum::serve(listener, app)
+    println!("Snatch Rust API listening on http://{}", address);
+    let server = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             tokio::select! {
                 _ = terminate.recv() => {},
                 _ = interrupt.recv() => {},
             }
+            let _ = stop_cleanup.send(());
         })
-        .await?;
+        .await;
+    if let Some(cleanup) = cleanup {
+        cleanup.await?;
+    }
+    server?;
     Ok(())
 }

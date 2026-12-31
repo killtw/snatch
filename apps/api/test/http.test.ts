@@ -2,13 +2,14 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { createServer, request, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { text } from 'node:stream/consumers';
 import test, { type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { crc32, deflateRawSync, gzipSync, gunzipSync, inflateSync } from 'node:zlib';
 import { serve } from '@hono/node-server';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -17,6 +18,7 @@ import { Hono } from 'hono';
 import { workAi } from '../src/ai-jobs.js';
 import { createApp } from '../src/app.js';
 import { createSession, createToken, revokeSession, revokeToken, seedAdmin, signup, type AuthConfig } from '../src/auth.js';
+import { createNodeBookCleanupQueue } from '../src/book-cleanup-jobs.js';
 import { extractOne } from '../src/books.js';
 import { Database, migrate } from '../src/db.js';
 import { createHttpApp } from '../src/http.js';
@@ -2904,8 +2906,8 @@ test('Rust requires an explicit existing development SQLite file', { skip: !rust
   const [code, signal] = await noPath.closed;
   assert.equal(signal, null);
   assert.ok(typeof code === 'number' && code !== 0);
-  const rejectStartup = async (databasePath: string) => {
-    const { closed } = startRust(t, root, 0, { SNATCH_RUST_API_DATABASE_PATH: databasePath }, data);
+  const rejectStartup = async (databasePath: string, options?: Record<string, string>) => {
+    const { closed } = startRust(t, root, 0, { SNATCH_RUST_API_DATABASE_PATH: databasePath, ...options }, data);
     const [code, signal] = await closed;
     assert.equal(signal, null);
     assert.ok(typeof code === 'number' && code !== 0);
@@ -2925,6 +2927,18 @@ test('Rust requires an explicit existing development SQLite file', { skip: !rust
     await insideReader.end();
   }
   await rejectStartup(insideReaderPath);
+  const valid = new Database(path);
+  try {
+    await migrate(valid);
+  } finally {
+    await valid.end();
+  }
+  const cleanup = { SNATCH_RUST_API_BOOK_CLEANUP: 'true' };
+  const write = { SNATCH_RUST_API_DATABASE_WRITE: 'true' };
+  const storage = { SNATCH_RUST_API_STORAGE_DIR: data };
+  await rejectStartup(path, { ...cleanup, ...storage });
+  await rejectStartup(path, { ...cleanup, ...write, STORAGE_DIR: data });
+  await rejectStartup(path, { ...cleanup, ...write, SNATCH_RUST_API_STORAGE_DIR: root });
 });
 
 test('Rust and Node serve stateless MCP with tenant-scoped PATs', { skip: !rustBinary, timeout: 30_000 }, async (t) => {
@@ -3240,7 +3254,7 @@ test('Rust and Node serve stateless MCP with tenant-scoped PATs', { skip: !rustB
       await db.query('INSERT INTO ebooks (tenant_id, item_id, filename, byte_length) VALUES ($1, $2, $3, 1)', [tenant, book, 'fixture.' + kind]);
       await db.query('INSERT INTO ebook_jobs (tenant_id, item_id) VALUES ($1, $2)', [tenant, book]);
       await mkdir(files(tenant), { recursive: true });
-      for (const asset of ['original', 'cover']) await writeFile(join(files(tenant), asset), 'fixture');
+      for (const asset of ['original', 'cover', 'cover.fixture-key']) await writeFile(join(files(tenant), asset), 'fixture');
     }
     await db.query("CREATE TRIGGER reject_cleanup BEFORE INSERT ON book_cleanup_jobs BEGIN SELECT RAISE(ABORT, 'fixture failure'); END");
     await failure(client, 'delete_item', { id: book }, 'Internal server error');
@@ -3251,9 +3265,65 @@ test('Rust and Node serve stateless MCP with tenant-scoped PATs', { skip: !rustB
     await failure(peer, 'get_item', { id: book }, 'Item not found');
     assert.deepEqual((await db.query('SELECT tenant_id FROM ebook_jobs WHERE item_id = $1', [book])).rows, [{ tenant_id: outsider.tenantId }]);
     assert.deepEqual((await db.query('SELECT tenant_id FROM book_cleanup_jobs WHERE item_id = $1', [book])).rows, [{ tenant_id: tenantId }]);
-    assert.equal(await cleanDeletedBook(db), true);
+    if (backend === 'node') {
+      assert.equal(await cleanDeletedBook(db), true);
+    } else {
+      const assets = ['cover', 'cover.fixture-key', 'original'];
+      assert.deepEqual((await readdir(files(tenantId))).sort(), assets);
+      const queue = createNodeBookCleanupQueue(db);
+      const lease = await queue.claim();
+      assert.ok(lease && lease.tenantId === tenantId && lease.id === book);
+      const tenantPath = join(storage, 'books', tenantId);
+      const linkedBook = randomUUID();
+      const blockedBook = randomUUID();
+      const outside = join(data, 'outside');
+      await mkdir(outside);
+      await writeFile(join(outside, 'original'), 'outside fixture');
+      await symlink(outside, join(tenantPath, linkedBook));
+      await mkdir(join(files(tenantId), 'nested'));
+      await symlink(outside, join(files(tenantId), 'nested', 'linked'));
+      const linkedTenant = await signup(db, { email: 'linked@example.test', password });
+      assert.ok(linkedTenant);
+      await mkdir(join(outside, blockedBook));
+      await writeFile(join(outside, blockedBook, 'original'), 'outside tenant fixture');
+      await symlink(outside, join(storage, 'books', linkedTenant.tenantId));
+      const enqueue = (tenant: string, id: string) => db.query(
+        'INSERT INTO book_cleanup_jobs (tenant_id, item_id) VALUES ($1, $2)', [tenant, id]);
+      const job = async (tenant: string, id: string) => (await db.query<{ lease_token: string | null; lease_until: string | null; deferred: number }>(
+        "SELECT lease_token, lease_until, available_at > strftime('%Y-%m-%dT%H:%M:%f000Z', 'now') AS deferred FROM book_cleanup_jobs WHERE tenant_id = $1 AND item_id = $2", [tenant, id])).rows[0];
+      async function waitUntil(done: () => Promise<boolean>) {
+        const deadline = Date.now() + 5_000;
+        while (!await done()) {
+          assert.ok(Date.now() < deadline, 'Timed out waiting for Rust book cleanup');
+          await delay(25, undefined, { signal: t.signal });
+        }
+      }
+      await enqueue(tenantId, linkedBook);
+      await enqueue(linkedTenant.tenantId, blockedBook);
+      const worker = await startRustListener(t, root, { ...env,
+        SNATCH_RUST_API_DATABASE_WRITE: 'true', SNATCH_RUST_API_STORAGE_DIR: storage, SNATCH_RUST_API_BOOK_CLEANUP: 'true',
+      });
+      await waitUntil(async () => !await job(tenantId, linkedBook));
+      await assert.rejects(readdir(join(tenantPath, linkedBook)), { code: 'ENOENT' });
+      await waitUntil(async () => Boolean((await job(linkedTenant.tenantId, blockedBook))?.deferred));
+      assert.deepEqual(await job(linkedTenant.tenantId, blockedBook), { lease_token: null, lease_until: null, deferred: 1 });
+      assert.equal((await job(tenantId, book))?.lease_token, lease.token);
+      assert.deepEqual((await readdir(files(tenantId))).sort(), [...assets, 'nested'].sort());
+      await db.query("UPDATE book_cleanup_jobs SET lease_until = '2000-01-01T00:00:00.000000Z' WHERE tenant_id = $1 AND item_id = $2", [tenantId, book]);
+      await waitUntil(async () => !await job(tenantId, book));
+      await enqueue(tenantId, book);
+      assert.equal(await queue.finish(lease, true), false);
+      await waitUntil(async () => !await job(tenantId, book));
+      assert.equal(await readFile(join(outside, 'original'), 'utf8'), 'outside fixture');
+      assert.equal(await readFile(join(outside, blockedBook, 'original'), 'utf8'), 'outside tenant fixture');
+      await unlink(join(storage, 'books', linkedTenant.tenantId));
+      await db.query("UPDATE book_cleanup_jobs SET available_at = '2000-01-01T00:00:00.000000Z' WHERE tenant_id = $1 AND item_id = $2", [linkedTenant.tenantId, blockedBook]);
+      await waitUntil(async () => !await job(linkedTenant.tenantId, blockedBook));
+      worker.child.kill('SIGTERM');
+      assert.deepEqual(await worker.closed, [0, null]);
+    }
     await assert.rejects(readdir(files(tenantId)), { code: 'ENOENT' });
-    assert.deepEqual((await readdir(files(outsider.tenantId))).sort(), ['cover', 'original']);
+    assert.deepEqual((await readdir(files(outsider.tenantId))).sort(), ['cover', 'cover.fixture-key', 'original']);
   }
   assert.deepEqual(hits, ['/discover-node', '/missing', '/discover-rust', '/missing']);
   assert.equal((await db.query('SELECT is_read FROM items WHERE tenant_id = $1 AND id = $2', [outsider.tenantId, foreignItem])).rows[0]?.is_read, false);

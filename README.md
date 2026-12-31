@@ -102,7 +102,9 @@ Signed-in members can read their AI settings with `GET /api/ai/config` and save 
 
 For multi-tenant mode, set `SINGLE_USER_MODE=false`. Set `ALLOW_SIGNUP=true` to allow HTTP signup in write mode. To create an account with signup disabled, set `SNATCH_RUST_API_DATABASE_WRITE=true` and run `apps/api-rust/target/release/snatch-api create-user reader@example.org` with the password piped to standard input. Both provisioning paths require `SNATCH_RUST_API_DATABASE_PATH` to point to an existing, migrated development database outside the Reader root.
 
-The Rust `/mcp` endpoint accepts personal access tokens in either database mode. Set `SNATCH_RUST_API_DATABASE_WRITE=true` to expose the [MCP write tools](#connect-an-mcp-client). Each write requires a `read_write` token. Run the Node background workers against the same SQLite file and storage directory to process queued extraction, feed polls, and book-file cleanup. Compose starts the Node API.
+The Rust `/mcp` endpoint accepts personal access tokens in either database mode. Set `SNATCH_RUST_API_DATABASE_WRITE=true` to expose the [MCP write tools](#connect-an-mcp-client). Each write requires a `read_write` token. Run the Node background workers against the same SQLite file and storage directory to process queued extraction and feed polls. Compose starts the Node API.
+
+To let the Rust API clean up deleted book files, set `SNATCH_RUST_API_BOOK_CLEANUP=true` along with `SNATCH_RUST_API_DATABASE_WRITE=true` and `SNATCH_RUST_API_STORAGE_DIR` pointing to the existing development storage directory. Rust and Node can both process jobs in the shared cleanup queue. If you leave the Rust worker disabled, run the Node background workers to clean up deleted book files.
 
 With `SNATCH_RUST_API_DATABASE_PATH` unset, the entry point runs without a database. Unavailable `/api` routes return JSON 404 errors, and `/mcp` returns a JSON-RPC 501 error.
 

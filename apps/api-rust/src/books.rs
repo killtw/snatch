@@ -1,9 +1,15 @@
-use std::{fs::File, io, path::Path};
+use std::{
+    ffi::{CStr, CString},
+    fs::File,
+    io,
+    os::fd::AsFd,
+    path::Path,
+};
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rustix::{
-    fs::{AtFlags, CWD, Mode, OFlags, mkdirat, openat, renameat, unlinkat},
+    fs::{AtFlags, CWD, Dir, Mode, OFlags, mkdirat, openat, renameat, unlinkat},
     io::Errno,
 };
 use serde_json::{Value, json};
@@ -133,6 +139,48 @@ impl BookStorage {
         Ok(Self(
             openat(CWD, root, Self::DIRECTORY, Mode::empty())?.into(),
         ))
+    }
+
+    pub fn remove(&self, tenant: &str, id: &str) -> io::Result<()> {
+        if !path_component(tenant) || !path_component(id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid book path",
+            ));
+        }
+        let books = match openat(&self.0, "books", Self::DIRECTORY, Mode::empty()) {
+            Ok(books) => books,
+            Err(Errno::NOENT) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let tenant = match openat(&books, tenant, Self::DIRECTORY, Mode::empty()) {
+            Ok(tenant) => tenant,
+            Err(Errno::NOENT) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        Self::remove_entry(&tenant, &CString::new(id)?).map_err(Into::into)
+    }
+
+    fn remove_entry(parent: impl AsFd, name: &CStr) -> rustix::io::Result<()> {
+        let flags = match openat(&parent, name, Self::DIRECTORY, Mode::empty()) {
+            Ok(directory) => {
+                for entry in Dir::read_from(&directory)? {
+                    let entry = entry?;
+                    let child = entry.file_name();
+                    if !matches!(child.to_bytes(), b"." | b"..") {
+                        Self::remove_entry(&directory, child)?;
+                    }
+                }
+                AtFlags::REMOVEDIR
+            }
+            Err(Errno::NOENT) => return Ok(()),
+            Err(Errno::NOTDIR | Errno::LOOP) => AtFlags::empty(),
+            Err(error) => return Err(error),
+        };
+        match unlinkat(parent, name, flags) {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     pub fn create_original(&self, tenant: &str, id: String) -> io::Result<(PendingOriginal, File)> {
