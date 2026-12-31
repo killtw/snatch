@@ -17,6 +17,7 @@ import { createSession, createToken, revokeSession, revokeToken, seedAdmin, sign
 import { extractOne } from '../src/books.js';
 import { Database, migrate } from '../src/db.js';
 import { createHttpApp } from '../src/http.js';
+import { deliverOne } from '../src/outbound.js';
 import { workOne } from '../src/worker.js';
 
 const page = '<!doctype html><title>Snatch</title><main>' + 'Snatch '.repeat(300) + '</main>';
@@ -2401,6 +2402,196 @@ test('Rust and Node share Mailgun webhook validation, deduplication, and rollbac
   check(await post(rust, fileHtml, multipartType), 200);
   check(await post(node, fileHtml, multipartType), 200);
   assert.deepEqual((await db.query('SELECT html FROM items WHERE title = $1', ['Retry after rollback'])).rows, [{ html: '<p>Fixture</p>' }]);
+});
+
+test('Rust and Node share outbound targets, signing, and delivery history', { skip: !rustBinary, timeout: 30_000 }, async (t) => {
+  const root = await readerRoot(t);
+  const data = await mkdtemp(join(tmpdir(), 'snatch-http-outbound-'));
+  const path = join(data, 'test.db');
+  const db = new Database(path);
+  t.after(async () => {
+    await db.end();
+    await rm(data, { recursive: true, force: true });
+  });
+  await migrate(db);
+  const password = 'synthetic test password';
+  const reader = await signup(db, { email: 'reader@example.test', password });
+  const other = await signup(db, { email: 'other@example.test', password });
+  assert.ok(reader && other);
+  const config = { singleUser: false, autoLogin: false, allowSignup: false };
+  const node = await startNodeListener(t, root, db, config);
+  const key = randomBytes(32).toString('base64');
+  const fixtureEnv = {
+    APP_ENCRYPTION_KEY: key, ALLOW_PRIVATE_WEBHOOKS: 'true', ALLOW_PRIVATE_FETCH: 'true',
+    BROWSER_URL: 'ws://127.0.0.1:3001/', PORT: String(node),
+  };
+  for (const [name, value] of Object.entries(fixtureEnv)) {
+    process.env[name] = value;
+    t.after(() => { delete process.env[name]; });
+  }
+  const readable = { ...fixtureEnv, SNATCH_RUST_API_DATABASE_PATH: path, SINGLE_USER_MODE: 'false' };
+  const writable = { ...readable, SNATCH_RUST_API_DATABASE_WRITE: 'true' };
+  const { port: rust } = await startRustListener(t, root, writable);
+  const { port: readOnly } = await startRustListener(t, root, readable);
+  const { port: publicOnly } = await startRustListener(t, root, { ...writable, ALLOW_PRIVATE_WEBHOOKS: 'false' });
+  const { port: invalidKey } = await startRustListener(t, root, { ...writable, APP_ENCRYPTION_KEY: 'invalid fixture' });
+  const { port: noDatabase } = await startRustListener(t, root);
+  const received: Array<{ path: string | undefined; headers: Record<string, string | string[] | undefined>; body: string }> = [];
+  const receiver = createServer(async (req, res) => {
+    received.push({ path: req.url, headers: req.headers, body: await text(req) });
+    res.writeHead(204).end();
+  }).listen(0, '127.0.0.1');
+  await once(receiver, 'listening');
+  t.after(() => new Promise<void>((resolve, reject) => receiver.close(error => error ? reject(error) : resolve())));
+  const address = receiver.address();
+  assert.ok(address && typeof address === 'object');
+  const url = 'http://127.0.0.1:' + address.port + '/accept';
+  const targets = '/api/outbound/targets';
+  const deliveries = '/api/outbound/deliveries';
+  const events = ['item.created', 'item.updated'];
+  const input = { url: ' ' + url + '#ignored ', events: [...events, events[0]], location: 'inbox', tag: ' work ', sourceType: 'web' };
+  const send = (port: number, method: string, endpoint: string, headers: RequestOptions['headers'] = {}, body?: unknown) =>
+    getResponse(port, endpoint, {
+      method, headers: { ...(body === undefined ? {} : { 'Content-Type': 'Application/JSON; charset=utf-8' }), ...headers },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  function check(response: HttpResponse, status: number) {
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get('Cache-Control'), 'no-store');
+    return response.body === '' ? undefined : JSON.parse(response.body);
+  }
+  async function session(email: string) {
+    const response = await send(node, 'POST', '/api/auth/login', {}, { email, password });
+    check(response, 200);
+    const cookie = response.headers.getSetCookie()[0]?.split(';')[0];
+    assert.ok(cookie);
+    return { Cookie: cookie };
+  }
+  const member = await session(reader.email);
+  const outsider = await session(other.email);
+  const tenantId = reader.tenantId;
+  const tokens = await Promise.all((['read_only', 'read_write'] as const).map(async scope => {
+    const { token } = await createToken(db, reader.tenantId, 'fixture ' + scope, scope);
+    return { Authorization: 'Bearer ' + token };
+  }));
+  const invalidTarget = { error: 'Invalid webhook target' };
+  const invalidDestination = { error: 'Invalid webhook destination' };
+  const missing = { error: 'Webhook target not found' };
+  const unavailable = { error: 'API endpoint not found' };
+
+  for (const port of [node, rust]) {
+    assert.deepEqual(check(await send(port, 'GET', targets), 401), { error: 'Authentication required' });
+    for (const token of tokens) {
+      for (const [method, endpoint] of [['GET', targets], ['GET', deliveries], ['POST', targets]] as const) {
+        assert.deepEqual(check(await send(port, method, endpoint, token), 403), { error: 'Insufficient permission' });
+      }
+    }
+    assert.deepEqual(check(await send(port, 'POST', targets, { ...member, Origin: 'http://localhost:1' }, input), 403),
+      { error: 'Cross-origin request' });
+    assert.deepEqual(check(await send(port, 'POST', targets, { ...member, 'Content-Length': '1250001' }), 413),
+      { error: 'Request too large' });
+    for (const body of [null, { url }, { ...input, events: [] }, { ...input, events: ['item.deleted'] },
+      { ...input, events: Array(4).fill('item.created') }, { ...input, enabled: null },
+      { ...input, tag: 'x'.repeat(101) }, { ...input, location: 'unknown' }, { ...input, secret: 'extra field' }]) {
+      assert.deepEqual(check(await send(port, 'POST', targets, member, body), 400), invalidTarget);
+    }
+    assert.deepEqual(check(await send(port, 'POST', targets, { ...member, 'Content-Type': 'text/plain' }, input), 400), invalidTarget);
+    for (const bad of [url.replace('http://', 'http://user@'), 'ftp://127.0.0.1/', 'http://browser.:3001/',
+      'http://127.0.0.1:3001/', 'http://127.0.0.1:3000/', 'http://127.0.0.1:' + port]) {
+      assert.deepEqual(check(await send(port, 'POST', targets, member, { ...input, url: bad }), 400), invalidDestination);
+    }
+    assert.deepEqual(check(await send(port, 'PATCH', targets + '/invalid-id', member, {}), 404), missing);
+    assert.deepEqual(check(await send(port, 'GET', targets, member), 200), []);
+  }
+  process.env.ALLOW_PRIVATE_WEBHOOKS = 'false';
+  try {
+    for (const port of [node, publicOnly]) {
+      assert.deepEqual(check(await send(port, 'POST', targets, member, input), 400), invalidDestination);
+    }
+  } finally {
+    process.env.ALLOW_PRIVATE_WEBHOOKS = 'true';
+  }
+  assert.deepEqual(check(await send(noDatabase, 'GET', targets, member), 404), unavailable);
+  const keyError = { error: 'Webhook encryption key is unavailable or invalid' };
+  assert.deepEqual(check(await send(invalidKey, 'POST', targets, member, input), 503), keyError);
+
+  async function queueItem() {
+    const id = randomUUID();
+    await db.query('INSERT INTO items (tenant_id, id, url, title, tags) VALUES ($1, $2, $3, $4, $5)',
+      [tenantId, id, 'https://example.test/' + id, 'Fixture', ['work']]);
+    return id;
+  }
+  for (const port of [node, rust]) {
+    const peer = port === node ? rust : node;
+    const { id, secret, ...target } = check(await send(port, 'POST', targets, member, input), 201);
+    assert.match(id, /^[0-9a-f-]{36}$/);
+    assert.match(secret, /^[A-Za-z0-9_-]{43}$/);
+    const expected = { id, url, enabled: true, events, location: 'inbox', sourceType: 'web', tag: 'work' };
+    assert.deepEqual({ id, ...target }, expected);
+    const endpoint = targets + '/' + id.toUpperCase();
+    for (const readerPort of [node, rust, readOnly, invalidKey]) {
+      assert.deepEqual(check(await send(readerPort, 'GET', targets, member), 200), [expected]);
+      assert.equal(check(await send(readerPort, 'HEAD', targets, member), 200), undefined);
+      assert.deepEqual(check(await send(readerPort, 'GET', targets, outsider), 200), []);
+    }
+    for (const [method, path, body] of [['PATCH', endpoint, { enabled: false }], ['DELETE', endpoint],
+      ['POST', endpoint + '/rotate']] as const) {
+      assert.deepEqual(check(await send(port, method, path, outsider, body), 404), missing);
+      assert.deepEqual(check(await send(readOnly, method, path, member, body), 404), unavailable);
+    }
+    assert.deepEqual(check(await send(readOnly, 'POST', targets, member, input), 404), unavailable);
+    assert.deepEqual(check(await send(invalidKey, 'POST', endpoint + '/rotate', member), 503), keyError);
+    assert.deepEqual(check(await send(port, 'PATCH', endpoint, member, {}), 400), invalidTarget);
+
+    async function deliverSigned(signingSecret: string, expectedPath: string) {
+      const item = await queueItem();
+      const pending = check(await send(peer, 'GET', deliveries, member), 200).find(
+        (entry: { targetId: string; status: string }) => entry.targetId === id && entry.status === 'pending');
+      assert.ok(pending);
+      assert.match(pending.createdAt, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+      assert.deepEqual(pending, {
+        id: pending.id, status: 'pending', attempts: 0, targetId: id, event: 'item.created', createdAt: pending.createdAt,
+      });
+      assert.equal(await deliverOne(db), true);
+      const request = received.pop();
+      assert.ok(request);
+      assert.equal(request.path, expectedPath);
+      assert.equal(JSON.parse(request.body).id, item);
+      const timestamp = request.headers['x-snatch-timestamp'];
+      const digest = createHmac('sha256', signingSecret).update([pending.id, timestamp, pending.event, request.body].join('.')).digest('hex');
+      assert.equal(request.headers['x-snatch-signature'] === 'sha256=' + digest, true);
+      assert.equal(request.headers['x-snatch-delivery'], pending.id);
+      const logged = check(await send(readOnly, 'GET', deliveries, member), 200);
+      assert.ok(logged.some((entry: { id: string; status: string; attempts: number }) =>
+        entry.id === pending.id && entry.status === 'delivered' && entry.attempts === 1));
+    }
+    await deliverSigned(secret, '/accept');
+    const rotated = check(await send(port, 'POST', endpoint + '/rotate', member), 200);
+    assert.deepEqual(Object.keys(rotated), ['secret']);
+    assert.match(rotated.secret, /^[A-Za-z0-9_-]{43}$/);
+    assert.equal(rotated.secret === secret, false);
+    await deliverSigned(rotated.secret, '/accept');
+
+    function cancelCount(entries: Array<{ targetId: string; status: string }>) {
+      return entries.filter(entry => entry.targetId === id && entry.status === 'canceled').length;
+    }
+    await queueItem();
+    const updated = { ...expected, url: url + '-new', location: null, tag: null };
+    assert.deepEqual(check(await send(port, 'PATCH', endpoint, member, { url: updated.url, location: null, tag: null }), 200), updated);
+    assert.equal(cancelCount(check(await send(peer, 'GET', deliveries, member), 200)), 1);
+    await deliverSigned(rotated.secret, '/accept-new');
+    await queueItem();
+    assert.deepEqual(check(await send(port, 'PATCH', endpoint, member, { enabled: false }), 200), { ...updated, enabled: false });
+    assert.equal(cancelCount(check(await send(peer, 'GET', deliveries, member), 200)), 2);
+    assert.deepEqual(check(await send(peer, 'PATCH', endpoint, member, { enabled: true }), 200), updated);
+    await queueItem();
+    assert.equal(check(await send(port, 'DELETE', endpoint, member), 204), undefined);
+    assert.equal(cancelCount(check(await send(peer, 'GET', deliveries, member), 200)), 3);
+    assert.deepEqual(check(await send(peer, 'GET', deliveries, outsider), 200), []);
+    assert.deepEqual(check(await send(peer, 'GET', targets, member), 200), []);
+    assert.deepEqual(check(await send(peer, 'POST', endpoint + '/rotate', member), 404), missing);
+    assert.equal(await deliverOne(db), false);
+  }
 });
 
 test('Rust requires an explicit existing development SQLite file', { skip: !rustBinary, timeout: 10_000 }, async (t) => {

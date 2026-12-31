@@ -5,6 +5,7 @@ mod email;
 mod feed_fetch;
 mod http;
 mod items;
+mod outbound;
 mod sources;
 
 use snatch_api::auth::{Auth, AuthConfig, DatabaseAccess, validate_credentials};

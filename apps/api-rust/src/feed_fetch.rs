@@ -86,6 +86,10 @@ fn site_url(feed: &Feed, base: &Url) -> Option<Url> {
 }
 
 pub struct ResourceTransport {
+    destination: DestinationGuard,
+}
+
+struct DestinationGuard {
     own_addresses: HashSet<IpAddr>,
     browser_host: String,
     browser_port: u16,
@@ -96,30 +100,8 @@ pub struct ResourceTransport {
 
 impl ResourceTransport {
     pub fn new(api_port: u16) -> Option<Self> {
-        let browser = env::var("BROWSER_URL")
-            .ok()
-            .filter(|value| !value.is_empty());
-        let browser = Url::parse(browser.as_deref().unwrap_or("ws://browser:3001/")).ok()?;
         Some(Self {
-            own_addresses: if_addrs::get_if_addrs()
-                .ok()?
-                .into_iter()
-                .filter(|interface| !interface.is_loopback())
-                .map(|interface| interface.ip().to_canonical())
-                .collect(),
-            browser_host: browser
-                .host()?
-                .to_string()
-                .trim_matches(['[', ']'])
-                .to_owned(),
-            browser_port: browser.port().unwrap_or(if browser.scheme() == "wss" {
-                443
-            } else {
-                80
-            }),
-            api_port,
-            node_port: env::var("PORT").ok().and_then(|port| port.parse().ok()),
-            allow_private: env::var("ALLOW_PRIVATE_FETCH").as_deref() == Ok("true"),
+            destination: DestinationGuard::new(api_port, "ALLOW_PRIVATE_FETCH")?,
         })
     }
 
@@ -153,53 +135,10 @@ impl ResourceTransport {
         let budget = TransferBudget::new(limit);
         let mut service_addresses = None;
         for redirects in 0..=REDIRECT_LIMIT {
-            let host = url.host().ok_or_else(blocked)?;
-            let port = url.port_or_known_default().ok_or_else(blocked)?;
-            let name = url.host_str().ok_or_else(blocked)?.trim_matches(['[', ']']);
-            if SERVICE_HOSTS.contains(&name.strip_suffix('.').unwrap_or(name))
-                || (name == self.browser_host && port == self.browser_port)
-            {
-                return Err(blocked());
-            }
-            let mut addresses = match host {
-                Host::Ipv4(ip) => vec![ip.into()],
-                Host::Ipv6(ip) => vec![ip.into()],
-                Host::Domain(name) => resolve(name, port).await.ok_or_else(blocked)?,
-            };
-            if self.allow_private && service_addresses.is_none() {
-                let mut services = HashSet::new();
-                for host in SERVICE_HOSTS
-                    .into_iter()
-                    .chain([self.browser_host.as_str()])
-                {
-                    services.extend(
-                        resolve(host, 0)
-                            .await
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|ip| ip.to_canonical()),
-                    );
-                }
-                service_addresses = Some(services);
-            }
-            if addresses.is_empty()
-                || addresses.iter().any(|&ip| {
-                    let ip = ip.to_canonical();
-                    self.own_addresses.contains(&ip)
-                        || (!self.allow_private && !is_public(ip))
-                        || (service_addresses
-                            .as_ref()
-                            .is_some_and(|services| services.contains(&ip))
-                            && (!ip.is_loopback() || port == self.browser_port))
-                        || (ip.is_loopback()
-                            && (port == 3000
-                                || port == self.api_port
-                                || self.node_port == Some(port)))
-                })
-            {
-                return Err(blocked());
-            }
-            addresses.truncate(4);
+            let addresses = self
+                .destination
+                .targets(&url, &mut service_addresses)
+                .await?;
             let HopHead { status, headers } = CLIENT
                 .read_to(
                     PinnedRequest {
@@ -232,6 +171,98 @@ impl ResourceTransport {
             url = feed_url(&location, Some(&url)).ok_or_else(blocked)?;
         }
         Err(blocked())
+    }
+}
+
+pub async fn webhook_destination(url: &Url, api_port: u16) -> Option<()> {
+    let guard = DestinationGuard::new(api_port, "ALLOW_PRIVATE_WEBHOOKS")?;
+    timeout(FETCH_TIMEOUT, guard.targets(url, &mut None))
+        .await
+        .ok()?
+        .ok()
+        .map(|_| ())
+}
+
+impl DestinationGuard {
+    fn new(api_port: u16, private_flag: &str) -> Option<Self> {
+        let browser = env::var("BROWSER_URL")
+            .ok()
+            .filter(|value| !value.is_empty());
+        let browser = Url::parse(browser.as_deref().unwrap_or("ws://browser:3001/")).ok()?;
+        Some(Self {
+            own_addresses: if_addrs::get_if_addrs()
+                .ok()?
+                .into_iter()
+                .filter(|interface| !interface.is_loopback())
+                .map(|interface| interface.ip().to_canonical())
+                .collect(),
+            browser_host: browser
+                .host()?
+                .to_string()
+                .trim_matches(['[', ']'])
+                .to_owned(),
+            browser_port: browser.port().unwrap_or(if browser.scheme() == "wss" {
+                443
+            } else {
+                80
+            }),
+            api_port,
+            node_port: env::var("PORT").ok().and_then(|port| port.parse().ok()),
+            allow_private: env::var(private_flag).as_deref() == Ok("true"),
+        })
+    }
+
+    async fn targets(
+        &self,
+        url: &Url,
+        service_addresses: &mut Option<HashSet<IpAddr>>,
+    ) -> io::Result<Vec<IpAddr>> {
+        let host = url.host().ok_or_else(blocked)?;
+        let port = url.port_or_known_default().ok_or_else(blocked)?;
+        let name = url.host_str().ok_or_else(blocked)?.trim_matches(['[', ']']);
+        if SERVICE_HOSTS.contains(&name.strip_suffix('.').unwrap_or(name))
+            || (name == self.browser_host && port == self.browser_port)
+        {
+            return Err(blocked());
+        }
+        let mut addresses = match host {
+            Host::Ipv4(ip) => vec![ip.into()],
+            Host::Ipv6(ip) => vec![ip.into()],
+            Host::Domain(name) => resolve(name, port).await.ok_or_else(blocked)?,
+        };
+        if self.allow_private && service_addresses.is_none() {
+            let mut services = HashSet::new();
+            for host in SERVICE_HOSTS
+                .into_iter()
+                .chain([self.browser_host.as_str()])
+            {
+                services.extend(
+                    resolve(host, 0)
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|ip| ip.to_canonical()),
+                );
+            }
+            *service_addresses = Some(services);
+        }
+        if addresses.is_empty()
+            || addresses.iter().any(|&ip| {
+                let ip = ip.to_canonical();
+                self.own_addresses.contains(&ip)
+                    || (!self.allow_private && !is_public(ip))
+                    || (service_addresses
+                        .as_ref()
+                        .is_some_and(|services| services.contains(&ip))
+                        && (!ip.is_loopback() || port == self.browser_port))
+                    || (ip.is_loopback()
+                        && (port == 3000 || port == self.api_port || self.node_port == Some(port)))
+            })
+        {
+            return Err(blocked());
+        }
+        addresses.truncate(4);
+        Ok(addresses)
     }
 }
 

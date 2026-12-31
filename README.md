@@ -94,6 +94,8 @@ Set `INBOUND_EMAIL_DOMAIN` to enable inbound email aliases. Members and personal
 
 Both email webhooks require `INBOUND_EMAIL_DOMAIN` and `SNATCH_RUST_API_DATABASE_WRITE=true`. Set `CLOUDFLARE_EMAIL_WEBHOOK_SECRET` to receive Cloudflare Email Routing deliveries at `POST /api/webhooks/email/cloudflare`. Set `MAILGUN_SIGNING_KEY` to receive Mailgun deliveries at `POST /api/webhooks/email/mailgun`.
 
+Signed-in members can list their tenant's webhook targets and recent deliveries with `GET /api/outbound/targets` and `GET /api/outbound/deliveries` in either database mode. With writes enabled, members can create, update, delete, and rotate targets. Set the same `APP_ENCRYPTION_KEY` for the Rust API and the Node delivery worker. The API returns the signing secret only on creation and rotation. The Node worker sends queued webhooks from the shared SQLite file.
+
 `SINGLE_USER_MODE` defaults to `true`. To seed the first admin in Rust, set `SNATCH_RUST_API_SEED_ADMIN=true` and `SNATCH_RUST_API_DATABASE_WRITE=true` before starting the server. Provide `ADMIN_EMAIL` and `ADMIN_PASSWORD` through the environment. Once the admin exists, startup reuses that account regardless of the environment values. Set `AUTO_LOGIN_SINGLE_USER=true` only when everyone with network access should have the admin's access.
 
 For multi-tenant mode, set `SINGLE_USER_MODE=false`. Set `ALLOW_SIGNUP=true` to allow HTTP signup in write mode. To create an account with signup disabled, set `SNATCH_RUST_API_DATABASE_WRITE=true` and run `apps/api-rust/target/release/snatch-api create-user reader@example.org` with the password piped to standard input. Both provisioning paths require `SNATCH_RUST_API_DATABASE_PATH` to point to an existing, migrated development database outside the Reader root.

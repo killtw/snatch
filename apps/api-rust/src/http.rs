@@ -30,6 +30,7 @@ use crate::email::{Email, EmailConfig, MailgunDelivery, MailgunForm, StoreEmail}
 use crate::items::{
     self, ItemPatch, ItemQuery, MarkReadScope, decode_component, filter_text, parse_id,
 };
+use crate::outbound::{self, SecretError, TargetChanges};
 use crate::sources::{self, SourcePatch, SubscribeInput};
 
 static VITE_ASSET: LazyLock<Regex> =
@@ -76,6 +77,46 @@ impl TokenRoute {
 enum AliasRoute {
     Get,
     Regenerate,
+}
+
+enum OutboundRoute {
+    Targets,
+    Deliveries,
+    Create,
+    Patch(String),
+    Delete(String),
+    Rotate(String),
+}
+
+impl OutboundRoute {
+    fn from_request(request: &Request, can_write: bool) -> Option<Self> {
+        let mut segments = request.uri().path().strip_prefix('/')?.split('/');
+        for name in ["api", "outbound"] {
+            if decode_component(segments.next()?) != name {
+                return None;
+            }
+        }
+        let resource = decode_component(segments.next()?);
+        match (request.method(), resource.as_ref(), segments.next()) {
+            (&Method::GET | &Method::HEAD, "targets", None) => Some(Self::Targets),
+            (&Method::GET | &Method::HEAD, "deliveries", None) => Some(Self::Deliveries),
+            (&Method::POST, "targets", None) if can_write => Some(Self::Create),
+            (method, "targets", Some(id)) if can_write && !id.is_empty() => {
+                let id = decode_component(id).into_owned();
+                match (method, segments.next()) {
+                    (&Method::PATCH, None) => Some(Self::Patch(id)),
+                    (&Method::DELETE, None) => Some(Self::Delete(id)),
+                    (&Method::POST, Some(action))
+                        if decode_component(action) == "rotate" && segments.next().is_none() =>
+                    {
+                        Some(Self::Rotate(id))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
 }
 
 impl AliasRoute {
@@ -363,6 +404,10 @@ async fn api(
     {
         email_alias(auth.clone(), route, email.domain, request).await
     } else if let Some(auth) = auth.as_ref()
+        && let Some(route) = OutboundRoute::from_request(&request, auth.can_write())
+    {
+        outbound_request(auth.clone(), route, request, api_port).await
+    } else if let Some(auth) = auth.as_ref()
         && let Some(route) = SourceRoute::from_request(&request, auth.can_write())
     {
         source_request(auth.clone(), route, request, api_port).await
@@ -406,7 +451,7 @@ async fn api(
 
 async fn cloudflare_email(auth: Option<Auth>, config: EmailConfig, request: Request) -> Response {
     let (parts, body) = request.into_parts();
-    if email_body_too_large(&parts.headers) {
+    if declared_body_too_large(&parts.headers) {
         return api_error(StatusCode::PAYLOAD_TOO_LARGE, "Request too large");
     }
     let (Some(auth), Some(domain), Some(secret)) = (auth, config.domain, config.cloudflare) else {
@@ -472,7 +517,7 @@ async fn reject_cloudflare(
 
 async fn mailgun_email(auth: Option<Auth>, config: EmailConfig, request: Request) -> Response {
     let (parts, body) = request.into_parts();
-    if email_body_too_large(&parts.headers) {
+    if declared_body_too_large(&parts.headers) {
         return api_error(StatusCode::PAYLOAD_TOO_LARGE, "Request too large");
     }
     let body = match to_bytes(body, API_BODY_LIMIT).await {
@@ -517,7 +562,7 @@ async fn mailgun_email(auth: Option<Auth>, config: EmailConfig, request: Request
     .unwrap_or_else(|_| internal_error())
 }
 
-fn email_body_too_large(headers: &HeaderMap) -> bool {
+fn declared_body_too_large(headers: &HeaderMap) -> bool {
     headers
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok()?.parse::<usize>().ok())
@@ -1259,6 +1304,159 @@ async fn tokens(auth: Auth, route: TokenRoute, request: Request) -> Response {
                 }
             }
         }
+    })
+    .await
+    .unwrap_or_else(|_| internal_error())
+}
+
+async fn outbound_request(
+    auth: Auth,
+    mut route: OutboundRoute,
+    request: Request,
+    api_port: u16,
+) -> Response {
+    const INVALID: &str = "Invalid webhook target";
+    let not_found = || api_error(StatusCode::NOT_FOUND, "Webhook target not found");
+    let (parts, body) = request.into_parts();
+    if declared_body_too_large(&parts.headers) {
+        return api_error(StatusCode::PAYLOAD_TOO_LARGE, "Request too large");
+    }
+    let body = match to_bytes(body, API_BODY_LIMIT).await {
+        Ok(body) => body,
+        Err(error) => return body_error(&error, INVALID),
+    };
+    let json_content = is_json(&parts.headers);
+    let member = match tokio::task::spawn_blocking({
+        let auth = auth.clone();
+        move || auth.authenticate(&parts.headers)
+    })
+    .await
+    {
+        Ok(Ok(Some(Actor::Member(member)))) => member,
+        Ok(Ok(Some(Actor::Token { .. }))) => {
+            return api_error(StatusCode::FORBIDDEN, "Insufficient permission");
+        }
+        Ok(Ok(None)) => return api_error(StatusCode::UNAUTHORIZED, "Authentication required"),
+        _ => return internal_error(),
+    };
+    if let OutboundRoute::Patch(id) | OutboundRoute::Delete(id) | OutboundRoute::Rotate(id) =
+        &mut route
+    {
+        let Some(normalized) = parse_id(id) else {
+            return not_found();
+        };
+        *id = normalized;
+    }
+
+    let (changes, url) = if matches!(route, OutboundRoute::Create | OutboundRoute::Patch(_)) {
+        let input = json_content.then(|| parse_json(&body)).flatten();
+        let Some(changes) = input
+            .as_ref()
+            .and_then(TargetChanges::parse)
+            .filter(|changes| !matches!(route, OutboundRoute::Create) || changes.can_create())
+        else {
+            return api_error(StatusCode::BAD_REQUEST, INVALID);
+        };
+        let url = if let Some(raw) = changes.url.as_deref() {
+            let invalid_destination =
+                || api_error(StatusCode::BAD_REQUEST, "Invalid webhook destination");
+            let Some(url) = crate::feed_fetch::feed_url(raw, None) else {
+                return invalid_destination();
+            };
+            if crate::feed_fetch::webhook_destination(&url, api_port)
+                .await
+                .is_none()
+            {
+                return invalid_destination();
+            }
+            Some(url)
+        } else {
+            None
+        };
+        (Some(changes), url)
+    } else {
+        (None, None)
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let tenant_id = &member.tenant_id;
+        let issue_secret = |id: &str| {
+            outbound::signing_secret(tenant_id, id).map_err(|error| match error {
+                SecretError::InvalidKey => api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Webhook encryption key is unavailable or invalid",
+                ),
+                SecretError::GenerationFailed => internal_error(),
+            })
+        };
+        let result = match route {
+            OutboundRoute::Targets => {
+                return auth
+                    .read_connection()
+                    .and_then(|conn| outbound::targets(&conn, tenant_id))
+                    .map_or_else(|_| internal_error(), |rows| Json(rows).into_response());
+            }
+            OutboundRoute::Deliveries => {
+                return auth
+                    .read_connection()
+                    .and_then(|conn| outbound::deliveries(&conn, tenant_id))
+                    .map_or_else(|_| internal_error(), |rows| Json(rows).into_response());
+            }
+            OutboundRoute::Create => {
+                let id = uuid::Uuid::new_v4().to_string();
+                let (secret, sealed) = match issue_secret(&id) {
+                    Ok(issued) => issued,
+                    Err(response) => return response,
+                };
+                let changes = changes.expect("validated target");
+                auth.write_connection().and_then(|conn| {
+                    let mut target = outbound::create(
+                        &conn,
+                        tenant_id,
+                        &id,
+                        url.as_ref().expect("validated URL").as_str(),
+                        &sealed,
+                        changes,
+                    )?;
+                    target["secret"] = json!(secret);
+                    Ok((StatusCode::CREATED, Json(target)).into_response())
+                })
+            }
+            OutboundRoute::Patch(id) => {
+                let changes = changes.expect("validated patch");
+                auth.write_connection().and_then(|mut conn| {
+                    Ok(outbound::patch(
+                        &mut conn,
+                        tenant_id,
+                        &id,
+                        url.as_ref().map(Url::as_str),
+                        changes,
+                    )?
+                    .map_or_else(not_found, |target| Json(target).into_response()))
+                })
+            }
+            OutboundRoute::Delete(id) => auth.write_connection().and_then(|mut conn| {
+                Ok(if outbound::delete(&mut conn, tenant_id, &id)? {
+                    StatusCode::NO_CONTENT.into_response()
+                } else {
+                    not_found()
+                })
+            }),
+            OutboundRoute::Rotate(id) => {
+                let (secret, sealed) = match issue_secret(&id) {
+                    Ok(issued) => issued,
+                    Err(response) => return response,
+                };
+                auth.write_connection().and_then(|conn| {
+                    Ok(if outbound::rotate(&conn, tenant_id, &id, &sealed)? {
+                        Json(json!({ "secret": secret })).into_response()
+                    } else {
+                        not_found()
+                    })
+                })
+            }
+        };
+        result.unwrap_or_else(|_| internal_error())
     })
     .await
     .unwrap_or_else(|_| internal_error())
