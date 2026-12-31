@@ -1,8 +1,21 @@
-use data_encoding::BASE64URL_NOPAD;
-use ring::rand::{SecureRandom, SystemRandom};
+use std::{
+    sync::mpsc::{Receiver, RecvTimeoutError},
+    time::Duration,
+};
+
+use axum::http::{HeaderMap, HeaderValue, header};
+use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
+use ring::{
+    hmac,
+    rand::{SecureRandom, SystemRandom},
+};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde_json::{Value, json};
+use snatch_sqlite_migrations::outbound::{self as queue, Delivery, Lease};
+use time::OffsetDateTime;
+use tokio::runtime::Handle;
 
+use crate::feed_fetch;
 use crate::items::{timestamp, trim_text};
 use crate::secrets::{self, SecretError};
 
@@ -101,8 +114,82 @@ pub fn signing_secret(tenant_id: &str, id: &str) -> Result<(String, String), Sec
         .fill(&mut secret)
         .map_err(|_| SecretError::GenerationFailed)?;
     let secret = BASE64URL_NOPAD.encode(&secret);
-    let sealed = sealer.seal(&secret, &format!("outbound:{tenant_id}:{id}"))?;
+    let sealed = sealer.seal(&secret, &signing_context(tenant_id, id))?;
     Ok((secret, sealed))
+}
+
+fn signing_context(tenant_id: &str, target_id: &str) -> String {
+    format!("outbound:{tenant_id}:{target_id}")
+}
+
+pub fn run_background(mut conn: Connection, api_port: u16, stop: Receiver<()>) {
+    let runtime = Handle::current();
+    let mut delay = Duration::ZERO;
+    while stop.recv_timeout(delay) == Err(RecvTimeoutError::Timeout) {
+        delay = match deliver_one(&mut conn, api_port, &runtime) {
+            Ok(true) => Duration::ZERO,
+            Ok(false) => Duration::from_secs(1),
+            Err(_) => {
+                eprintln!("Could not process a SQLite outbound delivery");
+                Duration::from_secs(1)
+            }
+        };
+    }
+}
+
+fn deliver_one(conn: &mut Connection, api_port: u16, runtime: &Handle) -> rusqlite::Result<bool> {
+    let Some(claim) = queue::claim(conn)? else {
+        return Ok(false);
+    };
+    let delivered = claim.delivery(conn)?.is_some_and(|delivery| {
+        runtime
+            .block_on(post_delivery(&claim.lease, delivery, api_port))
+            .is_some_and(|status| status.is_success())
+    });
+    queue::finish(conn, &claim.lease, delivered)?;
+    Ok(true)
+}
+
+async fn post_delivery(
+    lease: &Lease,
+    delivery: Delivery,
+    api_port: u16,
+) -> Option<axum::http::StatusCode> {
+    let url = feed_fetch::http_url(&delivery.url, None)?;
+    let secret = secrets::Sealer::from_env()
+        .ok()?
+        .open(
+            &delivery.ciphertext,
+            &signing_context(&lease.tenant_id, &delivery.target_id),
+        )
+        .ok()?;
+    let timestamp = OffsetDateTime::now_utc().unix_timestamp().to_string();
+    let signed = [&lease.id, &timestamp, &delivery.event, &delivery.body]
+        .map(String::as_str)
+        .join(".");
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+    let signature = HEXLOWER.encode(hmac::sign(&key, signed.as_bytes()).as_ref());
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    headers.insert(
+        "x-snatch-event",
+        HeaderValue::from_str(&delivery.event).ok()?,
+    );
+    headers.insert("x-snatch-delivery", HeaderValue::from_str(&lease.id).ok()?);
+    headers.insert(
+        "x-snatch-timestamp",
+        HeaderValue::from_str(&timestamp).ok()?,
+    );
+    headers.insert(
+        "x-snatch-signature",
+        HeaderValue::from_str(&format!("sha256={signature}")).ok()?,
+    );
+    feed_fetch::post_webhook(url, headers, delivery.body.into_bytes(), api_port)
+        .await
+        .ok()
 }
 
 fn target(row: &Row<'_>) -> rusqlite::Result<Value> {

@@ -189,27 +189,50 @@ pub async fn post_resource(
     limit: usize,
     api_port: u16,
 ) -> io::Result<HopResponse> {
-    if url.as_str().encode_utf16().count() > 8192 {
-        return Err(blocked());
-    }
-    let guard = DestinationGuard::new(api_port, "ALLOW_PRIVATE_FETCH").ok_or_else(blocked)?;
     timeout(FETCH_TIMEOUT, async {
-        let addresses = guard.targets(&url, &mut None).await?;
-        CLIENT
-            .read(
-                PinnedRequest {
-                    url,
-                    addresses,
-                    method: RequestMethod::Post(body.into()),
-                    headers,
-                    limit,
-                },
-                &TransferBudget::new(limit),
-            )
-            .await
+        let request =
+            pinned_post(url, headers, body, limit, api_port, "ALLOW_PRIVATE_FETCH").await?;
+        CLIENT.read(request, &TransferBudget::new(limit)).await
     })
     .await
     .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}
+
+pub async fn post_webhook(
+    url: Url,
+    headers: HeaderMap,
+    body: Vec<u8>,
+    api_port: u16,
+) -> io::Result<StatusCode> {
+    timeout(FETCH_TIMEOUT, async {
+        let request =
+            pinned_post(url, headers, body, 0, api_port, "ALLOW_PRIVATE_WEBHOOKS").await?;
+        CLIENT.status(request).await
+    })
+    .await
+    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}
+
+async fn pinned_post(
+    url: Url,
+    headers: HeaderMap,
+    body: Vec<u8>,
+    limit: usize,
+    api_port: u16,
+    private_flag: &str,
+) -> io::Result<PinnedRequest> {
+    if url.as_str().encode_utf16().count() > 8192 {
+        return Err(blocked());
+    }
+    let guard = DestinationGuard::new(api_port, private_flag).ok_or_else(blocked)?;
+    let addresses = guard.targets(&url, &mut None).await?;
+    Ok(PinnedRequest {
+        url,
+        addresses,
+        method: RequestMethod::Post(body.into()),
+        headers,
+        limit,
+    })
 }
 
 async fn validate_destination(url: &Url, api_port: u16, private_flag: &str) -> Option<()> {

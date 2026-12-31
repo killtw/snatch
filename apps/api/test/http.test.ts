@@ -24,6 +24,7 @@ import { Database, migrate } from '../src/db.js';
 import { createHttpApp } from '../src/http.js';
 import { cleanDeletedBook } from '../src/mcp-items.js';
 import { deliverOne } from '../src/outbound.js';
+import { sealSecret } from '../src/secrets.js';
 import { workOne } from '../src/worker.js';
 
 const page = '<!doctype html><title>Snatch</title><main>' + 'Snatch '.repeat(300) + '</main>';
@@ -2789,8 +2790,9 @@ test('Rust runs automatic AI only by opt-in and shares the queue with Node', { s
       try {
         await getResponse(first.port, '/api/health');
       } catch (error) {
-        assert.equal((error as NodeJS.ErrnoException).code, 'ECONNREFUSED');
-        break;
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ECONNREFUSED') break;
+        assert.equal(code, 'ECONNRESET');
       }
       await delay(20, undefined, { signal: t.signal });
     }
@@ -3010,6 +3012,151 @@ test('Rust and Node share outbound targets, signing, and delivery history', { sk
     assert.deepEqual(check(await send(peer, 'POST', endpoint + '/rotate', member), 404), missing);
     assert.equal(await deliverOne(db), false);
   }
+});
+
+test('Rust delivers outbound webhooks only by opt-in and shares leases with Node', { skip: !rustBinary, timeout: 15_000 }, async (t) => {
+  const root = await readerRoot(t);
+  const data = await mkdtemp(join(tmpdir(), 'snatch-http-outbound-worker-'));
+  const path = join(data, 'test.db');
+  const db = new Database(path);
+  t.after(async () => {
+    await db.end();
+    await rm(data, { recursive: true, force: true });
+  });
+  await migrate(db);
+  const env = {
+    APP_ENCRYPTION_KEY: randomBytes(32).toString('base64'), ALLOW_PRIVATE_WEBHOOKS: 'true', ALLOW_PRIVATE_FETCH: 'true',
+    BROWSER_URL: 'ws://127.0.0.1:3001/', SNATCH_RUST_API_DATABASE_PATH: path,
+  };
+  for (const name of ['APP_ENCRYPTION_KEY', 'ALLOW_PRIVATE_WEBHOOKS', 'BROWSER_URL'] as const) {
+    process.env[name] = env[name];
+    t.after(() => { delete process.env[name]; });
+  }
+  const write = { ...env, SNATCH_RUST_API_DATABASE_WRITE: 'true' };
+  const enabled = { ...write, SNATCH_RUST_API_OUTBOUND_WORKER: 'true' };
+  for (const [options, expected] of [
+    [{ ...env, SNATCH_RUST_API_OUTBOUND_WORKER: 'true' }, /requires SNATCH_RUST_API_DATABASE_WRITE=true/],
+    [{ ...enabled, SNATCH_RUST_API_DATABASE_PATH: '' }, /SQLite|No such file/],
+  ] as const) {
+    const rejected = startRust(t, root, 0, options);
+    const error = text(rejected.child.stderr);
+    assert.deepEqual(await rejected.closed, [1, null]);
+    assert.match(await error, expected);
+  }
+
+  const requests: Array<{ method: string | undefined; path: string | undefined; headers: Record<string, string | string[] | undefined>; body: string }> = [];
+  const redirectReceived = Promise.withResolvers<void>();
+  const releaseRedirect = Promise.withResolvers<void>();
+  const receiver = createServer(async (req, res) => {
+    requests.push({ method: req.method, path: req.url, headers: req.headers, body: await text(req) });
+    if (req.url === '/accept') {
+      res.writeHead(202, { 'Content-Length': '8' });
+      res.write('open');
+    } else if (req.url === '/redirect') {
+      redirectReceived.resolve();
+      await releaseRedirect.promise;
+      res.writeHead(307, { Location: '/unexpected' }).end();
+    } else {
+      res.writeHead(204).end();
+    }
+  }).listen(0, '127.0.0.1');
+  await once(receiver, 'listening');
+  t.after(() => {
+    releaseRedirect.resolve();
+    receiver.closeAllConnections();
+    return new Promise<void>((resolve, reject) => receiver.close(error => error ? reject(error) : resolve()));
+  });
+  const address = receiver.address();
+  assert.ok(address && typeof address === 'object');
+  const url = 'http://127.0.0.1:' + address.port;
+  const targetId = randomUUID();
+  const id = randomUUID();
+  const tenant = ['first', 'second'];
+  const secrets = tenant.map(() => randomBytes(32).toString('base64url'));
+  const bodies = ['{ "title": "First café" }', '{ "title": "Second" }'];
+  const past = new Date(0);
+  const event = 'item.created';
+  for (const [index, tenantId] of tenant.entries()) {
+    await db.query('INSERT INTO tenants VALUES ($1)', [tenantId]);
+    const ciphertext = sealSecret(secrets[index]!, 'outbound:' + tenantId + ':' + targetId);
+    await db.query(
+      'INSERT INTO outbound_targets (tenant_id, id, url, signing_secret, enabled, events) VALUES ($1, $2, $3, $4, true, $5)',
+      [tenantId, targetId, url + (index === 0 ? '/accept' : '/redirect'), ciphertext, [event]],
+    );
+    await db.query(
+      'INSERT INTO outbound_deliveries (tenant_id, id, target_id, event, payload, available_at, attempts, lease_token, lease_until) ' +
+      'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)',
+      [tenantId, id, targetId, event, bodies[index], past, index, index ? 'expired fixture' : null, index ? past : null],
+    );
+  }
+  const state = async () => (await db.query<{ status: string; attempts: number; leased: number; deferred: number }>(
+    'SELECT status, attempts, lease_token IS NOT NULL AS leased, available_at > now() AS deferred FROM outbound_deliveries ORDER BY tenant_id, id',
+  )).rows;
+  const disabled = await startRustListener(t, root, write);
+  await delay(1_100);
+  assert.equal(requests.length, 0);
+  assert.deepEqual((await state()).map(row => row.attempts), [0, 1]);
+  disabled.child.kill('SIGINT');
+  assert.deepEqual(await disabled.closed, [0, null]);
+
+  const worker = await startRustListener(t, root, enabled);
+  await Promise.race([redirectReceived.promise, worker.closed.then(() => assert.fail('Outbound worker exited early'))]);
+  const delivered = { status: 'delivered', attempts: 1, leased: 0, deferred: 0 };
+  try {
+    assert.deepEqual(await state(), [delivered, { status: 'pending', attempts: 2, leased: 1, deferred: 0 }]);
+    assert.equal(await deliverOne(db), false);
+    const next = randomUUID();
+    await db.query(
+      'INSERT INTO outbound_deliveries (tenant_id, id, target_id, event, payload) VALUES ($1, $2, $3, $4, $5)',
+      [tenant[1], next, targetId, event, '{}'],
+    );
+    worker.child.kill('SIGTERM');
+    for (;;) {
+      try {
+        await getResponse(worker.port, '/api/health');
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ECONNREFUSED') break;
+        assert.equal(code, 'ECONNRESET');
+      }
+      await delay(20, undefined, { signal: t.signal });
+    }
+    assert.equal(worker.child.exitCode, null);
+  } finally {
+    releaseRedirect.resolve();
+  }
+  assert.deepEqual(await worker.closed, [0, null]);
+  assert.deepEqual(requests.map(req => req.path), ['/accept', '/redirect']);
+  for (const [index, req] of requests.entries()) {
+    const stamp = req.headers['x-snatch-timestamp'];
+    assert.equal(req.method, 'POST');
+    assert.equal(req.headers['content-type'], 'application/json');
+    assert.equal(req.headers['x-snatch-delivery'], id);
+    assert.equal(req.headers['x-snatch-event'], event);
+    assert.ok(Math.abs(Date.now() / 1_000 - Number(stamp)) < 20);
+    assert.equal(req.body, bodies[index]);
+    const digest = createHmac('sha256', secrets[index]!).update([id, stamp, event, req.body].join('.')).digest('hex');
+    assert.equal(req.headers['x-snatch-signature'] === 'sha256=' + digest, true);
+  }
+  const rows = await state();
+  assert.ok(rows.some(row => row.status === 'pending' && row.attempts === 2 && row.leased === 0 && row.deferred === 1));
+  assert.ok(rows.some(row => row.status === 'pending' && row.attempts === 0 && row.leased === 0));
+
+  await db.query('DELETE FROM outbound_deliveries WHERE tenant_id = $1 AND id <> $2', [tenant[1], id]);
+  await db.query('UPDATE outbound_targets SET url = $1 WHERE tenant_id = $2 AND id = $3', [url + '/retry', tenant[1], targetId]);
+  await db.query('UPDATE outbound_deliveries SET available_at = $1 WHERE tenant_id = $2 AND id = $3', [past, tenant[1], id]);
+  assert.equal(await deliverOne(db), true);
+  assert.equal(requests.at(-1)?.path, '/retry');
+  assert.equal(requests.at(-1)?.headers['x-snatch-delivery'], id);
+  assert.deepEqual(await state(), [delivered, { ...delivered, attempts: 3 }]);
+
+  await db.query("UPDATE outbound_deliveries SET status = 'pending', available_at = $1 WHERE tenant_id = $2 AND id = $3", [past, tenant[1], id]);
+  const blocked = await startRustListener(t, root, { ...enabled, ALLOW_PRIVATE_WEBHOOKS: 'false' });
+  while ((await state())[1]?.status === 'pending') await delay(25, undefined, { signal: t.signal });
+  assert.deepEqual(await state(), [delivered, { ...delivered, status: 'failed', attempts: 4 }]);
+  assert.equal(requests.length, 3);
+  blocked.child.kill('SIGINT');
+  assert.deepEqual(await blocked.closed, [0, null]);
 });
 
 test('Rust requires an explicit existing development SQLite file', { skip: !rustBinary, timeout: 10_000 }, async (t) => {

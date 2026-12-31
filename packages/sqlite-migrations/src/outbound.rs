@@ -7,8 +7,8 @@ const MAX_ATTEMPTS: i64 = 4;
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Lease {
-    tenant_id: String,
-    id: String,
+    pub tenant_id: String,
+    pub id: String,
     lease_token: String,
 }
 
@@ -16,8 +16,44 @@ pub struct Lease {
 #[serde(rename_all = "camelCase")]
 pub struct Claim {
     #[serde(flatten)]
-    lease: Lease,
+    pub lease: Lease,
     can_send: bool,
+}
+
+pub struct Delivery {
+    pub target_id: String,
+    pub url: String,
+    pub ciphertext: String,
+    pub event: String,
+    pub body: String,
+}
+
+impl Claim {
+    pub fn delivery(&self, conn: &Connection) -> rusqlite::Result<Option<Delivery>> {
+        if !self.can_send {
+            return Ok(None);
+        }
+        let lease = &self.lease;
+        conn.query_row(
+            "SELECT t.id, t.url, t.signing_secret, d.event, CAST(d.payload AS TEXT)
+             FROM outbound_deliveries d
+             JOIN outbound_targets t ON t.tenant_id = d.tenant_id AND t.id = d.target_id
+             WHERE d.tenant_id = ?1 AND d.id = ?2 AND d.lease_token = ?3
+               AND d.lease_until > strftime('%Y-%m-%dT%H:%M:%f000Z', 'now')
+               AND t.enabled AND t.deleted_at IS NULL",
+            params![lease.tenant_id, lease.id, lease.lease_token],
+            |row| {
+                Ok(Delivery {
+                    target_id: row.get(0)?,
+                    url: row.get(1)?,
+                    ciphertext: row.get(2)?,
+                    event: row.get(3)?,
+                    body: row.get(4)?,
+                })
+            },
+        )
+        .optional()
+    }
 }
 
 pub fn claim(conn: &mut Connection) -> rusqlite::Result<Option<Claim>> {

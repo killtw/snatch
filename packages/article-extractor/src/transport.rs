@@ -147,6 +147,22 @@ impl HttpClient {
         budget: &TransferBudget,
         output: &mut (impl AsyncWrite + Unpin),
     ) -> io::Result<HopHead> {
+        self.exchange(request, Some((budget, output))).await
+    }
+
+    /// Return the response status and close the connection without reading the body.
+    pub async fn status(&self, request: PinnedRequest) -> io::Result<StatusCode> {
+        Ok(self
+            .exchange::<tokio::io::Sink>(request, None)
+            .await?
+            .status)
+    }
+
+    async fn exchange<W: AsyncWrite + Unpin>(
+        &self,
+        request: PinnedRequest,
+        transfer: Option<(&TransferBudget, &mut W)>,
+    ) -> io::Result<HopHead> {
         let url = &request.url;
         if !matches!(url.scheme(), "http" | "https")
             || !url.username().is_empty()
@@ -204,9 +220,9 @@ impl HttpClient {
                 Host::Ipv6(ip) => ServerName::from(IpAddr::from(ip)),
             };
             let stream = self.0.connect(name, socket).await?;
-            read_http(stream, outgoing, request.limit, budget, output).await
+            read_http(stream, outgoing, request.limit, transfer).await
         } else {
-            read_http(socket, outgoing, request.limit, budget, output).await
+            read_http(socket, outgoing, request.limit, transfer).await
         }
     }
 }
@@ -236,8 +252,7 @@ async fn read_http(
     stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     request: Request<Full<Bytes>>,
     limit: usize,
-    budget: &TransferBudget,
-    output: &mut (impl AsyncWrite + Unpin),
+    transfer: Option<(&TransferBudget, &mut (impl AsyncWrite + Unpin))>,
 ) -> io::Result<HopHead> {
     let (mut sender, connection) = http1::Builder::new()
         .max_header_size(32 * 1024)
@@ -258,7 +273,10 @@ async fn read_http(
             .headers
             .get(header::LOCATION)
             .is_some_and(|value| !value.is_empty());
-    if !redirect && (!post || parts.status.is_success()) {
+    if let Some((budget, output)) = transfer
+        && !redirect
+        && (!post || parts.status.is_success())
+    {
         read_body(
             body,
             &parts.headers,
