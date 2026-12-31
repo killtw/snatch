@@ -2,12 +2,13 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-const MAX_ATTEMPTS: i64 = 3;
+pub const MAX_ATTEMPTS: i64 = 3;
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%f000Z', 'now')";
 const LEASE: &str =
     "tenant_id = ?1 AND item_id = ?2 AND kind = ?3 AND lease_token = ?4 AND automatic";
+const REVISION: &str = "EXISTS (SELECT 1 FROM ai_configs WHERE tenant_id = ?1 AND revision = ?5)";
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Summary,
@@ -15,7 +16,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn as_str(&self) -> &'static str {
+    pub fn as_str(&self) -> &'static str {
         match self {
             Self::Summary => "summary",
             Self::Tags => "tags",
@@ -116,10 +117,7 @@ pub fn complete(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let [tenant_id, item_id, kind, token] = lease.params();
     let deleted = tx.execute(
-        &format!(
-            "DELETE FROM ai_jobs WHERE {LEASE} AND lease_until > {NOW}
-             AND EXISTS (SELECT 1 FROM ai_configs WHERE tenant_id = ?1 AND revision = ?5)"
-        ),
+        &format!("DELETE FROM ai_jobs WHERE {LEASE} AND lease_until > {NOW} AND {REVISION}"),
         params![tenant_id, item_id, kind, token, revision],
     )?;
     if deleted == 0 {
@@ -134,6 +132,15 @@ pub fn complete(
     )?;
     tx.commit()?;
     Ok(true)
+}
+
+pub fn is_current(conn: &Connection, lease: &Lease, revision: &str) -> rusqlite::Result<bool> {
+    let [tenant_id, item_id, kind, token] = lease.params();
+    conn.query_row(
+        &format!("SELECT EXISTS (SELECT 1 FROM ai_jobs WHERE {LEASE} AND lease_until > {NOW} AND {REVISION})"),
+        params![tenant_id, item_id, kind, token, revision],
+        |row| row.get(0),
+    )
 }
 
 pub fn discard(

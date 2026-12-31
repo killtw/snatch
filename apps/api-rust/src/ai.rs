@@ -1,9 +1,19 @@
-use std::{env, sync::LazyLock};
+use std::{
+    env,
+    sync::{
+        LazyLock,
+        mpsc::{Receiver, RecvTimeoutError},
+    },
+    time::Duration,
+};
 
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
+pub use snatch_sqlite_migrations::ai_jobs::Kind as JobKind;
+use snatch_sqlite_migrations::ai_jobs::{self, Disposition, Lease, MAX_ATTEMPTS, Output};
+use tokio::runtime::Handle;
 use url::Url;
 use uuid::Uuid;
 
@@ -245,46 +255,24 @@ pub fn read_item(
     ).optional()
 }
 
-#[derive(Clone, Copy)]
-pub enum JobKind {
-    Summary,
-    Tags,
-}
-
-impl JobKind {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Summary => "summary",
-            Self::Tags => "tags",
-        }
-    }
-
-    fn column(self) -> &'static str {
-        match self {
-            Self::Summary => "summary",
-            Self::Tags => "suggested_tags",
-        }
-    }
-
-    fn generate(self, text: String) -> Result<Generated, Error> {
-        match self {
-            Self::Summary => Ok(Generated::Summary(text)),
-            Self::Tags => Ok(Generated::Tags(parse_tags(&text)?)),
-        }
+fn result_column(kind: JobKind) -> &'static str {
+    match kind {
+        JobKind::Summary => "summary",
+        JobKind::Tags => "suggested_tags",
     }
 }
 
-enum Generated {
-    Summary(String),
-    Tags(Vec<String>),
+fn generate(kind: JobKind, text: String) -> Result<Output, Error> {
+    match kind {
+        JobKind::Summary => Ok(Output::Summary(text)),
+        JobKind::Tags => Ok(Output::Tags(parse_tags(&text)?)),
+    }
 }
 
-impl Generated {
-    fn public(self) -> Value {
-        match self {
-            Self::Summary(summary) => json!({ "summary": summary }),
-            Self::Tags(tags) => json!({ "tags": tags }),
-        }
+fn public_result(output: Output) -> Value {
+    match output {
+        Output::Summary(summary) => json!({ "summary": summary }),
+        Output::Tags(tags) => json!({ "tags": tags }),
     }
 }
 
@@ -338,6 +326,7 @@ impl From<rusqlite::Error> for Error {
 }
 
 struct Article {
+    location: String,
     title: String,
     markdown: String,
 }
@@ -345,15 +334,16 @@ struct Article {
 fn read_ready_article(conn: &Connection, tenant_id: &str, item_id: &str) -> Result<Article, Error> {
     let item = conn
         .query_row(
-            "SELECT status, substr(title, 1, 1000), substr(ai_markdown, 1, 16000)
+            "SELECT status, location, substr(title, 1, 1000), substr(ai_markdown, 1, 16000)
          FROM items WHERE tenant_id = ?1 AND id = ?2",
             params![tenant_id, item_id],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     Article {
-                        title: row.get(1)?,
-                        markdown: row.get(2)?,
+                        location: row.get(1)?,
+                        title: row.get(2)?,
+                        markdown: row.get(3)?,
                     },
                 ))
             },
@@ -407,7 +397,7 @@ fn prepare(
             .query_row(
                 &format!(
                     "SELECT {} FROM ai_item_results WHERE tenant_id = ?1 AND item_id = ?2",
-                    kind.column()
+                    result_column(kind)
                 ),
                 params![tenant_id, item_id],
                 |row| row.get::<_, Option<String>>(0),
@@ -431,7 +421,7 @@ fn prepare(
          ON CONFLICT (tenant_id, item_id, kind) DO UPDATE SET lease_token = excluded.lease_token,
             lease_until = excluded.lease_until, attempts = CASE WHEN ai_jobs.automatic THEN ai_jobs.attempts + 1 ELSE 1 END
          WHERE ai_jobs.lease_until IS NULL OR ai_jobs.lease_until <= {NOW} RETURNING automatic, attempts"),
-        params![tenant_id, item_id, kind.name(), token],
+        params![tenant_id, item_id, kind.as_str(), token],
         |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional()?.ok_or_else(|| Error::new(StatusCode::CONFLICT, "AI request already in progress"))?;
     tx.commit()?;
@@ -453,7 +443,7 @@ impl Claim {
         tenant_id: &str,
         item_id: &str,
         revision: &str,
-        value: &Generated,
+        value: &Output,
     ) -> rusqlite::Result<bool> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let deleted = tx.execute(
@@ -461,16 +451,16 @@ impl Claim {
                 "DELETE FROM ai_jobs WHERE {LEASE} AND lease_until > {NOW}
              AND EXISTS (SELECT 1 FROM ai_configs WHERE tenant_id = ?1 AND revision = ?5)"
             ),
-            params![tenant_id, item_id, self.kind.name(), self.token, revision],
+            params![tenant_id, item_id, self.kind.as_str(), self.token, revision],
         )?;
         if deleted == 0 {
             return Ok(false);
         }
         let stored = match value {
-            Generated::Summary(summary) => summary.clone(),
-            Generated::Tags(tags) => json!(tags).to_string(),
+            Output::Summary(summary) => summary.clone(),
+            Output::Tags(tags) => json!(tags).to_string(),
         };
-        let column = self.kind.column();
+        let column = result_column(self.kind);
         tx.execute(
             &format!(
                 "INSERT INTO ai_item_results (tenant_id, item_id, {column}) VALUES (?1, ?2, ?3)
@@ -491,7 +481,7 @@ impl Claim {
     ) -> rusqlite::Result<()> {
         if self.automatic
             && (matches!(how, Discard::Superseded)
-                || matches!(how, Discard::Retry) && self.attempts < 3)
+                || matches!(how, Discard::Retry) && self.attempts < MAX_ATTEMPTS)
         {
             let superseded = matches!(how, Discard::Superseded);
             let delay = if superseded { 0 } else { 1 << self.attempts };
@@ -504,7 +494,7 @@ impl Claim {
                 params![
                     tenant_id,
                     item_id,
-                    self.kind.name(),
+                    self.kind.as_str(),
                     self.token,
                     delay,
                     superseded
@@ -513,7 +503,7 @@ impl Claim {
         } else {
             conn.execute(
                 &format!("DELETE FROM ai_jobs WHERE {LEASE}"),
-                params![tenant_id, item_id, self.kind.name(), self.token],
+                params![tenant_id, item_id, self.kind.as_str(), self.token],
             )?;
         }
         Ok(())
@@ -565,7 +555,7 @@ pub async fn run(
     let Some(claim) = claim else {
         return Ok(json!({ "answer": text? }));
     };
-    let result = text.and_then(|text| claim.kind.generate(text));
+    let result = text.and_then(|text| generate(claim.kind, text));
     tokio::task::spawn_blocking(move || {
         let mut conn = auth.write_connection().map_err(|_| Error::database())?;
         match result {
@@ -577,7 +567,7 @@ pub async fn run(
                     &prompt.config.revision,
                     &value,
                 )? {
-                    Ok(value.public())
+                    Ok(public_result(value))
                 } else {
                     claim.discard(&conn, &tenant_id, &item_id, Discard::Superseded)?;
                     Err(Error::new(
@@ -599,6 +589,87 @@ pub async fn run(
     })
     .await
     .map_err(|_| Error::database())?
+}
+
+pub fn run_background(mut conn: Connection, api_port: u16, stop: Receiver<()>) {
+    let runtime = Handle::current();
+    let mut delay = Duration::ZERO;
+    while stop.recv_timeout(delay) == Err(RecvTimeoutError::Timeout) {
+        delay = match work_one(&mut conn, api_port, &runtime) {
+            Ok(true) => Duration::ZERO,
+            Ok(false) => Duration::from_secs(1),
+            Err(_) => {
+                eprintln!("Could not process a SQLite AI job");
+                Duration::from_secs(1)
+            }
+        };
+    }
+}
+
+fn automatic_prompt(conn: &Connection, lease: &Lease) -> Result<Option<Prompt>, Error> {
+    let config = read_provider(conn, &lease.tenant_id)?;
+    let enabled = match lease.kind {
+        JobKind::Summary => config.auto_summarize,
+        JobKind::Tags => config.auto_tag,
+    };
+    if !enabled {
+        return Ok(None);
+    }
+    let article = read_ready_article(conn, &lease.tenant_id, &lease.item_id)?;
+    Ok((article.location == "inbox").then_some(Prompt { article, config }))
+}
+
+fn work_one(conn: &mut Connection, api_port: u16, runtime: &Handle) -> Result<bool, Error> {
+    let Some(job) = ai_jobs::claim(conn)? else {
+        return Ok(false);
+    };
+    let lease = job.lease;
+    if job.attempts > MAX_ATTEMPTS {
+        ai_jobs::discard(conn, &lease, Disposition::Drop)?;
+        return Ok(true);
+    }
+    let prompt = match automatic_prompt(conn, &lease) {
+        Ok(Some(prompt)) => prompt,
+        Ok(None)
+        | Err(Error {
+            status: StatusCode::NOT_FOUND | StatusCode::CONFLICT,
+            ..
+        }) => {
+            ai_jobs::discard(conn, &lease, Disposition::Drop)?;
+            return Ok(true);
+        }
+        Err(error) => return Err(error),
+    };
+    let revision = &prompt.config.revision;
+    if !ai_jobs::is_current(conn, &lease, revision)? {
+        ai_jobs::discard(conn, &lease, Disposition::Superseded)?;
+        return Ok(true);
+    }
+
+    let action = Action::Generate {
+        kind: lease.kind,
+        force: false,
+    };
+    let result = runtime
+        .block_on(chat(&lease.tenant_id, &prompt, &action, api_port))
+        .and_then(|text| generate(lease.kind, text));
+    match result {
+        Ok(output) => {
+            if !ai_jobs::complete(conn, &lease, revision, output)? {
+                ai_jobs::discard(conn, &lease, Disposition::Superseded)?;
+            }
+        }
+        Err(error) => ai_jobs::discard(
+            conn,
+            &lease,
+            if error.retry {
+                Disposition::Retry
+            } else {
+                Disposition::Drop
+            },
+        )?,
+    }
+    Ok(true)
 }
 
 fn prefix(text: &str, max: usize) -> &str {

@@ -2702,6 +2702,126 @@ test('Rust and Node share AI settings, article results, and scheduling', { skip:
   }
 });
 
+test('Rust runs automatic AI only by opt-in and shares the queue with Node', { skip: !rustBinary, timeout: 20_000 }, async (t) => {
+  const root = await readerRoot(t);
+  const data = await mkdtemp(join(tmpdir(), 'snatch-http-ai-worker-'));
+  const path = join(data, 'test.db');
+  const db = new Database(path);
+  t.after(async () => {
+    await db.end();
+    await rm(data, { recursive: true, force: true });
+  });
+  await migrate(db);
+  const tenant = randomUUID();
+  const other = randomUUID();
+  const id = randomUUID();
+  const nextId = randomUUID();
+  const calls: string[] = [];
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const provider = createServer(async (req, res) => {
+    const { messages } = JSON.parse(await text(req));
+    const { article } = JSON.parse(messages[1].content);
+    const kind = messages[0].content.startsWith('Suggest') ? 'tags' : 'summary';
+    calls.push(kind + ': ' + article);
+    if (calls.length === 1) {
+      started.resolve();
+      await release.promise;
+      res.writeHead(429).end();
+    } else {
+      const content = kind === 'tags' ? '["reading", "reading"]' : 'Worker summary';
+      res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+    }
+  }).listen(0, '127.0.0.1');
+  await once(provider, 'listening');
+  t.after(() => {
+    release.resolve();
+    return new Promise<void>(resolve => provider.close(() => resolve()));
+  });
+  const providerAddress = provider.address();
+  assert.ok(providerAddress && typeof providerAddress === 'object');
+  for (const tenantId of [tenant, other]) {
+    await db.query('INSERT INTO tenants VALUES ($1)', [tenantId]);
+    await db.query(
+      'INSERT INTO ai_configs (tenant_id, base_url, chat_model, revision, auto_summarize, auto_tag) VALUES ($1, $2, $3, $4, $5, $5)',
+      [tenantId, 'http://127.0.0.1:' + providerAddress.port + '/v1', 'fixture-model', randomUUID(), tenantId === tenant],
+    );
+    await db.query(
+      "INSERT INTO items (tenant_id, id, title, markdown, url, status) VALUES ($1, $2, 'Fixture', $3, 'https://example.test/article', 'ready')",
+      [tenantId, id, tenantId === tenant ? 'Selected article' : 'Other tenant article'],
+    );
+  }
+  await db.query("INSERT INTO ai_item_results (tenant_id, item_id, summary) VALUES ($1, $2, 'Other summary')", [other, id]);
+  const { token } = await createToken(db, tenant, 'fixture', 'read_only');
+  const node = await startNodeListener(t, root, db, { singleUser: false, autoLogin: false, allowSignup: false });
+  const env = { SNATCH_RUST_API_DATABASE_PATH: path, SINGLE_USER_MODE: 'false', ALLOW_PRIVATE_FETCH: 'true' };
+  const write = { ...env, SNATCH_RUST_API_DATABASE_WRITE: 'true' };
+  const flag = { SNATCH_RUST_API_AI_WORKER: 'true' };
+  const rejected = startRust(t, root, 0, { ...env, ...flag });
+  const rejection = text(rejected.child.stderr);
+  assert.deepEqual(await rejected.closed, [1, null]);
+  assert.match(await rejection, /requires SNATCH_RUST_API_DATABASE_WRITE=true/);
+
+  const disabled = await startRustListener(t, root, write);
+  const state = async (port: number) => {
+    const res = await getResponse(port, '/api/ai/items/' + id, { headers: { Authorization: 'Bearer ' + token } });
+    assert.equal(res.status, 200);
+    return JSON.parse(res.body);
+  };
+  await delay(1_100);
+  assert.deepEqual(await state(disabled.port), { summary: null, tags: [], pending: true });
+  assert.deepEqual(calls, []);
+
+  const past = new Date(0);
+  const future = new Date('2099-01-01T00:00:00Z');
+  await db.query("UPDATE ai_jobs SET attempts = 1, lease_token = 'abandoned fixture lease', lease_until = $1 WHERE kind = 'summary'", [past]);
+  await db.query("UPDATE ai_jobs SET available_at = $1 WHERE kind = 'tags'", [future]);
+  const first = await startRustListener(t, root, { ...write, ...flag });
+  await Promise.race([started.promise, first.closed.then(() => assert.fail('AI worker exited before calling the fixture'))]);
+  try {
+    assert.equal(await workAi(db), false);
+    await db.query(
+      "INSERT INTO items (tenant_id, id, title, markdown, url, status) VALUES ($1, $2, 'Next fixture', 'Next article', 'https://example.test/next', 'ready')",
+      [tenant, nextId],
+    );
+    first.child.kill('SIGTERM');
+    for (;;) {
+      try {
+        await getResponse(first.port, '/api/health');
+      } catch (error) {
+        assert.equal((error as NodeJS.ErrnoException).code, 'ECONNREFUSED');
+        break;
+      }
+      await delay(20, undefined, { signal: t.signal });
+    }
+    assert.equal(first.child.exitCode, null);
+  } finally {
+    release.resolve();
+  }
+  assert.deepEqual(await first.closed, [0, null]);
+  assert.deepEqual(calls, ['summary: Selected article']);
+  const retry = await db.query<{ attempts: number; leased: number; deferred: number }>(
+    "SELECT attempts, lease_until IS NOT NULL AS leased, available_at > now() AS deferred FROM ai_jobs WHERE tenant_id = $1 AND item_id = $2 AND kind = 'summary'",
+    [tenant, id],
+  );
+  assert.deepEqual(retry.rows[0], { attempts: 2, leased: 0, deferred: 1 });
+
+  await db.query('DELETE FROM items WHERE tenant_id = $1 AND id = $2', [tenant, nextId]);
+  await db.query('UPDATE ai_jobs SET available_at = $1 WHERE tenant_id = $2 AND item_id = $3', [past, tenant, id]);
+  const restarted = await startRustListener(t, root, { ...write, ...flag });
+  const expected = { summary: 'Worker summary', tags: ['reading'] };
+  for (;;) {
+    const actual = await state(node);
+    if (!actual.pending) { assert.deepEqual(actual, expected); break; }
+    await delay(25, undefined, { signal: t.signal });
+  }
+  assert.deepEqual(await state(restarted.port), expected);
+  assert.deepEqual(calls, ['summary: Selected article', 'summary: Selected article', 'tags: Selected article']);
+  assert.deepEqual((await db.query('SELECT summary FROM ai_item_results WHERE tenant_id = $1 AND item_id = $2', [other, id])).rows, [{ summary: 'Other summary' }]);
+  restarted.child.kill('SIGINT');
+  assert.deepEqual(await restarted.closed, [0, null]);
+});
+
 test('Rust and Node share outbound targets, signing, and delivery history', { skip: !rustBinary, timeout: 30_000 }, async (t) => {
   const root = await readerRoot(t);
   const data = await mkdtemp(join(tmpdir(), 'snatch-http-outbound-'));

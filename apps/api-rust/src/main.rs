@@ -149,6 +149,13 @@ async fn run() -> MainResult<()> {
         .into());
     }
     let cleanup_enabled = env_enabled("SNATCH_RUST_API_BOOK_CLEANUP");
+    let ai_enabled = env_enabled("SNATCH_RUST_API_AI_WORKER");
+    if ai_enabled && !write {
+        return Err(invalid_input(
+            "AI background work requires SNATCH_RUST_API_DATABASE_WRITE=true",
+        )
+        .into());
+    }
     let storage_dir = env::var_os("SNATCH_RUST_API_STORAGE_DIR");
     if cleanup_enabled && (!write || storage_dir.is_none()) {
         return Err(invalid_input(
@@ -188,6 +195,13 @@ async fn run() -> MainResult<()> {
         cloudflare_secret.as_deref(),
         mailgun_key.as_deref(),
     );
+    let ai_conn = ai_enabled
+        .then(|| {
+            auth.as_ref()
+                .expect("writes require a database path")
+                .write_connection()
+        })
+        .transpose()?;
     let (stop_cleanup, cleanup_stop) = mpsc::channel();
     let cleanup = if cleanup_enabled {
         let conn = auth
@@ -201,6 +215,10 @@ async fn run() -> MainResult<()> {
     } else {
         None
     };
+    let (stop_ai, ai_stop) = mpsc::channel();
+    let ai_worker = ai_conn.map(|conn| {
+        tokio::task::spawn_blocking(move || ai::run_background(conn, address.port(), ai_stop))
+    });
     let app = http::app(root, auth, address.port(), email, book_storage);
     println!("Snatch Rust API listening on http://{}", address);
     let server = axum::serve(listener, app)
@@ -210,10 +228,14 @@ async fn run() -> MainResult<()> {
                 _ = interrupt.recv() => {},
             }
             let _ = stop_cleanup.send(());
+            let _ = stop_ai.send(());
         })
         .await;
     if let Some(cleanup) = cleanup {
         cleanup.await?;
+    }
+    if let Some(ai_worker) = ai_worker {
+        ai_worker.await?;
     }
     server?;
     Ok(())
