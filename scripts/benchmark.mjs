@@ -16,6 +16,7 @@ const pollIntervalMs = 50;
 const concurrency = 8;
 const readRounds = 15;
 const itemPage = '/items?location=feed&fields=summary&limit=100';
+const feedsOnly = process.argv.includes('--feeds-only');
 
 async function parallel(tasks, run) {
   const results = await Promise.allSettled(tasks.map(run));
@@ -213,6 +214,8 @@ async function runScenes({ api, db, fixture, run, pids, report }) {
     });
   }
 
+  if (feedsOnly) return;
+
   async function ingestBatch(check, jobs, rss) {
     const pending = new Map();
     await batches(jobs, async job => {
@@ -286,6 +289,7 @@ async function main() {
     scenes: [],
   };
   const rustPath = process.env.SNATCH_RUST_EXTRACTOR;
+  const feedParserPath = process.env.SNATCH_RUST_FEED_PARSER;
   report.extractor = rustPath === undefined ? 'typescript' : 'rust';
   const children = [];
   let fixture;
@@ -306,9 +310,12 @@ async function main() {
     const app = startChild('app', {
       ...env, STORAGE_DIR: directory,
       ...(rustPath !== undefined && { SNATCH_RUST_EXTRACTOR: rustPath }),
+      ...(feedParserPath !== undefined && { SNATCH_RUST_FEED_PARSER: feedParserPath }),
       BROWSER_URL: browserInfo.endpoint, ALLOW_PRIVATE_FETCH: 'true',
     }, children, run);
-    const [{ port }] = await once(app, 'message', { signal: AbortSignal.any([run.signal, AbortSignal.timeout(30_000)]) });
+    const [{ port, feedParser }] = await once(app, 'message', { signal: AbortSignal.any([run.signal, AbortSignal.timeout(30_000)]) });
+    assert.equal(feedParser, feedParserPath === undefined ? 'typescript' : 'rust');
+    report.feedParser = feedParser;
     const api = client('http://127.0.0.1:' + port);
     await api('/auth/signup', {
       method: 'POST', body: { email: 'benchmark@example.invalid', password: randomUUID() },

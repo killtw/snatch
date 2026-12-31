@@ -17,6 +17,7 @@ htmd = "0.8.1"
 napi = { version = "3.18.0", default-features = false, features = ["napi4"], optional = true }
 napi-derive = { version = "3.9.0", optional = true }
 url = "2.5.8"
+xmlparser = "0.13.6"
 
 [build-dependencies]
 napi-build = { version = "2", optional = true }
