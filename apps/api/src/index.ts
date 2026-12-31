@@ -7,13 +7,14 @@ import { Database, migrate } from './db.js';
 import { createHttpApp } from './http.js';
 import { startWorker } from './worker.js';
 
-import { pollOne } from './feeds.js';
+import { rssConcurrency } from './feeds.js';
 import { extractOne } from './books.js';
 import { cleanDeletedBook } from './mcp-items.js';
 import { workAi } from './ai.js';
 import { deliverOne } from './outbound.js';
 
 async function main() {
+  const rss = rssConcurrency();
   const config = {
     singleUser: (process.env.SINGLE_USER_MODE ?? 'true') !== 'false',
     allowSignup: process.env.ALLOW_SIGNUP === 'true',
@@ -34,7 +35,8 @@ async function main() {
   const server = serve({ fetch: app.fetch, port: 3000 });
   const stopWorker = startWorker(db, ingest, {
     interactive: [() => extractOne(db), () => workAi(db), () => deliverOne(db)],
-    maintenance: [() => pollOne(db), () => cleanDeletedBook(db)],
+    maintenance: [() => cleanDeletedBook(db)],
+    rss,
   });
   let shutdownStarted = false;
   async function shutdown() {

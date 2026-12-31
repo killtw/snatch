@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { EventEmitter, once } from 'node:events';
 import type { IncomingHttpHeaders } from 'node:http';
 import { fetchResource, sanitizeContent } from '@snatch/ingest';
+import type { ReadHop } from '@snatch/ingest';
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import type { Context } from 'hono';
@@ -159,13 +161,13 @@ function prepareItem(entry: FeedEntry): FetchedEntry {
   };
 }
 
-async function fetchPoll(poll: Poll): Promise<PollResult> {
+async function fetchPoll(poll: Poll, readHop?: ReadHop): Promise<PollResult> {
   const headers: Record<string, string> = {};
   const { needsTitle } = poll;
   const headersUrl = !needsTitle && poll.validatorUrl ? new URL(poll.validatorUrl) : undefined;
   if (headersUrl && poll.etag) headers['If-None-Match'] = poll.etag;
   if (headersUrl && poll.lastModified) headers['If-Modified-Since'] = poll.lastModified;
-  const response = await fetchResource(poll.address, { limit: feedXmlLimit, headers, headersUrl });
+  const response = await fetchResource(poll.address, { limit: feedXmlLimit, headers, headersUrl, readHop });
   const unchanged = response.status === 304 && headersUrl?.href === response.url.href;
   if (!unchanged && response.status !== 200) throw new Error('Feed returned a non-success status');
   const etag = validator(response.headers.etag) ?? (unchanged ? poll.etag : null);
@@ -174,20 +176,36 @@ async function fetchPoll(poll: Poll): Promise<PollResult> {
   return {
     validatorUrl: etag || lastModified ? response.url.href : null, etag, lastModified,
     entries: feed?.entries.map(prepareItem) ?? [],
-    title: feed && needsTitle ? await feedTitle(feed, response.url) : null,
+    title: feed && needsTitle ? await feedTitle(feed, response.url, '', readHop) : null,
   };
 }
 
-export async function pollOne(db: Database): Promise<boolean> {
-  const token = randomUUID();
-  const poll = await transaction(db, async (client) => {
-    const { rows: [candidate] } = await client.query<Poll>(
-      'SELECT p.tenant_id AS "tenantId", p.source_id AS "sourceId", s.address, (s.title = s.address AND NOT s.title_is_custom) AS "needsTitle", ' +
-      'p.validator_url AS "validatorUrl", p.etag, p.last_modified AS "lastModified" ' +
-      "FROM rss_polls p JOIN sources s ON s.tenant_id = p.tenant_id AND s.id = p.source_id AND s.kind = 'rss' " +
-      'WHERE p.available_at <= now() AND (p.lease_until IS NULL OR p.lease_until <= now()) ' +
-      'ORDER BY p.available_at, p.tenant_id, p.source_id LIMIT 1',
-    );
+const duePolls = 'SELECT p.tenant_id AS "tenantId", p.source_id AS "sourceId", s.address, ' +
+  '(s.title = s.address AND NOT s.title_is_custom) AS "needsTitle", ' +
+  'p.validator_url AS "validatorUrl", p.etag, p.last_modified AS "lastModified" ' +
+  "FROM rss_polls p JOIN sources s ON s.tenant_id = p.tenant_id AND s.id = p.source_id AND s.kind = 'rss' " +
+  'WHERE p.available_at <= now() AND (p.lease_until IS NULL OR p.lease_until <= now()) ' +
+  'ORDER BY p.available_at, p.tenant_id, p.source_id';
+
+function pollHost(address: string | URL) {
+  const url = typeof address === 'string' ? URL.parse(address) : address;
+  return url?.hostname.replace(/\.$/, '') ?? '';
+}
+
+async function claimPoll(db: Database, token: string, available?: (poll: Poll) => boolean, signal?: AbortSignal) {
+  return transaction(db, async (client) => {
+    if (signal?.aborted) return;
+    let candidate: Poll | undefined;
+    if (available) {
+      for (const poll of client.sqlite.prepare(duePolls).iterate() as IterableIterator<Poll>) {
+        if (available(poll)) {
+          candidate = poll;
+          break;
+        }
+      }
+    } else {
+      [candidate] = (await client.query<Poll>(duePolls + ' LIMIT 1')).rows;
+    }
     if (!candidate) return;
     await client.query(
       "UPDATE rss_polls SET lease_token = $3, lease_until = strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', '+90 seconds') " +
@@ -196,10 +214,11 @@ export async function pollOne(db: Database): Promise<boolean> {
     );
     return candidate;
   });
-  if (!poll) return false;
+}
 
+async function finishPoll(db: Database, poll: Poll, token: string, readHop?: ReadHop) {
   const claim = [poll.tenantId, poll.sourceId, token];
-  const result = await fetchPoll(poll).catch(() => undefined);
+  const result = await fetchPoll(poll, readHop).catch(() => undefined);
   if (!result) {
     await db.query(
       'UPDATE rss_polls SET lease_token = NULL, lease_until = NULL, failures = min(failures + 1, 12), ' +
@@ -207,7 +226,7 @@ export async function pollOne(db: Database): Promise<boolean> {
       'WHERE tenant_id = $1 AND source_id = $2 AND lease_token = $3 AND lease_until > now()',
       claim,
     );
-    return true;
+    return;
   }
 
   await transaction(db, async (client) => {
@@ -249,5 +268,81 @@ export async function pollOne(db: Database): Promise<boolean> {
       [poll.tenantId, poll.sourceId, result.entries],
     );
   });
+}
+
+export async function pollOne(db: Database): Promise<boolean> {
+  const token = randomUUID();
+  const poll = await claimPoll(db, token);
+  if (!poll) return false;
+  await finishPoll(db, poll, token);
   return true;
+}
+
+export const rssHostConcurrency = 2;
+
+export function rssConcurrency(value = process.env.SNATCH_RSS_CONCURRENCY) {
+  if (value === undefined) return 4;
+  if (!/^[1-8]$/.test(value)) throw new Error('SNATCH_RSS_CONCURRENCY must be an integer from 1 to 8');
+  return Number(value);
+}
+
+export function createRssQueue(db: Database, concurrency: number, signal: AbortSignal) {
+  if (concurrency === 1) return { next: () => pollOne(db), drain: async () => {} };
+
+  const sources = new Map<string, number>();
+  const jobs = new Set<Promise<void>>();
+  const completed = new EventEmitter();
+  const hops = new Map<string, { active: number; events: EventEmitter }>();
+  const readHop: ReadHop = async (url, signal, read) => {
+    const host = pollHost(url);
+    let slot = hops.get(host);
+    while (slot && slot.active >= rssHostConcurrency) {
+      await once(slot.events, 'release', { signal });
+      slot = hops.get(host);
+    }
+    signal.throwIfAborted();
+    if (!slot) {
+      slot = { active: 0, events: new EventEmitter() };
+      hops.set(host, slot);
+    }
+    slot.active++;
+    try {
+      return await read();
+    } finally {
+      if (--slot.active === 0) hops.delete(host);
+      slot.events.emit('release');
+    }
+  };
+
+  return {
+    async next() {
+      while (!signal.aborted) {
+        if (jobs.size < concurrency) {
+          const token = randomUUID();
+          const poll = await claimPoll(db, token, ({ address }) =>
+            (sources.get(pollHost(address)) ?? 0) < rssHostConcurrency, signal);
+          if (poll) {
+            const host = pollHost(poll.address);
+            sources.set(host, (sources.get(host) ?? 0) + 1);
+            const job = finishPoll(db, poll, token, readHop).catch(() => {
+              console.error('Worker could not process an RSS poll');
+            }).finally(() => {
+              const remaining = sources.get(host)! - 1;
+              if (remaining) sources.set(host, remaining);
+              else sources.delete(host);
+              jobs.delete(job);
+              completed.emit('poll');
+            });
+            jobs.add(job);
+            return true;
+          }
+        }
+        if (!jobs.size) break;
+        const wake = jobs.size < concurrency ? AbortSignal.any([signal, AbortSignal.timeout(1_000)]) : signal;
+        await once(completed, 'poll', { signal: wake }).catch(() => undefined);
+      }
+      return false;
+    },
+    async drain() { await Promise.all(jobs); },
+  };
 }

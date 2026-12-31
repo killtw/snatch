@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { transaction } from './db.js';
 import type { Database } from './db.js';
+import { createRssQueue } from './feeds.js';
 
 type FetchResult = { status: 'ready' | 'blocked'; title: string; html: string; markdown: string };
 export type Ingest = (url: string, browserOnly: boolean) => Promise<FetchResult>;
@@ -85,12 +86,14 @@ async function runQueue(signal: AbortSignal, nextJob: Queue, initialMs: number, 
   }
 }
 
-export function startWorker(db: Database, ingest: Ingest, queues: { interactive: Queue[]; maintenance: Queue[] }) {
+export function startWorker(db: Database, ingest: Ingest, queues: { interactive: Queue[]; maintenance: Queue[]; rss?: number }) {
   const stop = new AbortController();
   const interactive = [() => workOne(db, ingest), ...queues.interactive];
+  const rss = queues.rss === undefined ? undefined : createRssQueue(db, queues.rss, stop.signal);
   const finished = Promise.all([
     ...interactive.map(job => runQueue(stop.signal, job, 500, 10_000)),
     ...queues.maintenance.map(job => runQueue(stop.signal, job, 1_000, 30_000)),
+    rss && runQueue(stop.signal, rss.next, 1_000, 30_000).finally(rss.drain),
   ]);
   return async () => {
     stop.abort();
