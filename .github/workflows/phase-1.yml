@@ -41,6 +41,10 @@ jobs:
           load: true
           cache-from: type=gha,scope=browser-amd64
           cache-to: type=gha,mode=max,scope=browser-amd64
+      - name: Record local image sizes
+        run: |
+          docker image inspect --format '{{index .RepoTags 0}} ({{.Os}}/{{.Architecture}}) {{.Size}} bytes' \
+            snatch-app:latest snatch-browser:latest >> "$GITHUB_STEP_SUMMARY"
       - name: Run the two-service reading loop
         env:
           COMPOSE_PROJECT_NAME: snatch
