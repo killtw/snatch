@@ -261,7 +261,8 @@ test('SQLite API and ingestion worker', { timeout: 15_000 }, async (t) => {
     assert.deepEqual(await ids(list('location=feed')), [readFeed, rss]);
     assert.deepEqual(await ids(list('location=later')), [later, email]);
     assert.deepEqual(await ids(list('location=archive')), [archived, web]);
-    const body = '閱讀筆記'.repeat(50);
+    const prefix = '讀'.repeat(159);
+    const body = prefix + '👨‍👩‍👧‍👦家庭';
     await db.query("WITH RECURSIVE pages(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM pages WHERE n < 101) " +
       "INSERT INTO items (tenant_id, id, url, title, html, markdown) SELECT $1, random_uuid(), $2, 'Page', '<p>Body</p>', $3 FROM pages", [tenant, url, body]);
     assert.equal((await ids(list(''))).length, 100);
@@ -273,7 +274,7 @@ test('SQLite API and ingestion worker', { timeout: 15_000 }, async (t) => {
     const updated = await (await request(app, path + '?fields=summary', { method: 'PATCH', token, body: { isRead: true } })).json();
     assert.deepEqual(updated, { ...summaries[0], isRead: true });
     const { preview, createdAt, ...metadata } = summaries[0]!;
-    assert.equal(preview, body.slice(0, 160));
+    assert.equal(preview, prefix);
     assert.ok(Number.isFinite(Date.parse(createdAt)));
     assert.deepEqual(await (await triage(metadata.id, { isRead: true })).json(), { ...metadata, isRead: true, html: '<p>Body</p>', markdown: body });
     for (const query of ['sort=random', 'sort=', 'limit=0', 'limit=101', 'offset=-1', 'offset=1.5']) {
