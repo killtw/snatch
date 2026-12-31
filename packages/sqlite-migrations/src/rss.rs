@@ -12,32 +12,50 @@ pub struct PollKey {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Claim {
-    address: String,
-    needs_title: i64,
-    validator_url: Option<String>,
-    etag: Option<String>,
-    last_modified: Option<String>,
-    token: String,
+    pub address: String,
+    pub needs_title: i64,
+    pub validator_url: Option<String>,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub token: String,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PollResult {
-    validator_url: Option<String>,
-    etag: Option<String>,
-    last_modified: Option<String>,
-    title: Option<String>,
-    entries: Vec<Entry>,
+    pub validator_url: Option<String>,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub title: Option<String>,
+    pub entries: Vec<Entry>,
 }
 
 #[derive(Deserialize, Serialize)]
-struct Entry {
-    external_id: String,
-    url: String,
-    title: String,
-    html: String,
-    markdown: String,
-    published_at: Option<String>,
+pub struct Entry {
+    pub external_id: String,
+    pub url: String,
+    pub title: String,
+    pub html: String,
+    pub markdown: String,
+    pub published_at: Option<String>,
+}
+
+pub fn next_due(conn: &Connection) -> rusqlite::Result<Option<PollKey>> {
+    conn.query_row(
+        "SELECT p.tenant_id, p.source_id
+         FROM rss_polls p JOIN sources s ON s.tenant_id = p.tenant_id AND s.id = p.source_id
+         WHERE s.kind = 'rss' AND p.available_at <= strftime('%Y-%m-%dT%H:%M:%f000Z', 'now')
+           AND (p.lease_until IS NULL OR p.lease_until <= strftime('%Y-%m-%dT%H:%M:%f000Z', 'now'))
+         ORDER BY p.available_at, p.tenant_id, p.source_id LIMIT 1",
+        [],
+        |row| {
+            Ok(PollKey {
+                tenant_id: row.get(0)?,
+                source_id: row.get(1)?,
+            })
+        },
+    )
+    .optional()
 }
 
 pub fn claim(conn: &mut Connection, key: &PollKey) -> rusqlite::Result<Option<Claim>> {

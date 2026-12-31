@@ -3,7 +3,7 @@ use std::{collections::HashSet, env, io, net::IpAddr, sync::LazyLock, time::Dura
 use axum::http::{HeaderMap, StatusCode, header};
 use snatch_article::{
     feed_html,
-    feed_xml::{self, FEED_LIMIT, Feed},
+    feed_xml::{self, FEED_LIMIT, Feed, Link},
     transport::{HopHead, HopResponse, HttpClient, PinnedRequest, RequestMethod, TransferBudget},
 };
 use tokio::{io::AsyncWrite, net::lookup_host, time::timeout};
@@ -56,30 +56,24 @@ pub async fn discover(url: Url, api_port: u16) -> Option<Subscription> {
             (alternate, final_url, feed, page_title)
         }
     };
-    let mut title = feed_html::feed_title(&feed.title_html);
-    if title.is_empty() {
-        title = page_title;
-    }
-    if title.is_empty()
-        && let Some(site) = site_url(&feed, &final_url)
-        && site != final_url
-        && let Some((_, body)) = transport.download(site).await
-    {
-        title = feed_html::page_metadata(&String::from_utf8_lossy(&body)).0;
-    }
-    if title.is_empty() {
-        title = final_url.host_str()?.to_owned();
-    }
+    let bases = feed_bases(&feed, &final_url);
+    let title = transport
+        .feed_title(&feed, &final_url, &bases, page_title)
+        .await?;
     Some(Subscription::discovered(address, title))
 }
 
-fn site_url(feed: &Feed, base: &Url) -> Option<Url> {
+pub fn feed_bases(feed: &Feed, base: &Url) -> Vec<Url> {
     let mut bases = Vec::with_capacity(feed.bases.len());
     for scope in &feed.bases {
         let inherited = scope.parent.map_or(base, |index| &bases[index as usize]);
         bases.push(feed_url(&scope.value, Some(inherited)).unwrap_or_else(|| inherited.clone()));
     }
-    feed.links.iter().find_map(|link| {
+    bases
+}
+
+pub fn alternate_link(links: &[Link], base: &Url, bases: &[Url]) -> Option<Url> {
+    links.iter().find_map(|link| {
         let inherited = link.base.map_or(base, |index| &bases[index as usize]);
         feed_url(&link.value, Some(inherited))
     })
@@ -105,23 +99,77 @@ impl ResourceTransport {
         })
     }
 
+    pub async fn feed_title(
+        &self,
+        feed: &Feed,
+        final_url: &Url,
+        bases: &[Url],
+        page_title: String,
+    ) -> Option<String> {
+        let mut title = feed_html::feed_title(&feed.title_html);
+        if title.is_empty() {
+            title = page_title;
+        }
+        if title.is_empty()
+            && let Some(site) = alternate_link(&feed.links, final_url, bases)
+            && site != *final_url
+            && let Some((_, body)) = self.download(site).await
+        {
+            title = feed_html::page_metadata(&String::from_utf8_lossy(&body)).0;
+        }
+        if title.is_empty() {
+            title = final_url.host_str()?.to_owned();
+        }
+        Some(title)
+    }
+
     async fn download(&self, url: Url) -> Option<(Url, Vec<u8>)> {
+        let (url, response) = self.download_feed(url, None).await.ok()?;
+        (response.status == StatusCode::OK).then_some((url, response.body))
+    }
+
+    pub async fn download_feed(
+        &self,
+        url: Url,
+        conditional: Option<(&Url, &HeaderMap)>,
+    ) -> io::Result<(Url, HopResponse)> {
         let mut body = Vec::new();
-        let (url, status) = self.download_to(url, FEED_LIMIT, &mut body).await.ok()?;
-        (status == StatusCode::OK).then_some((url, body))
+        let (url, HopHead { status, headers }) = self
+            .fetch_to(url, FEED_LIMIT, &mut body, conditional)
+            .await?;
+        Ok((
+            url,
+            HopResponse {
+                status,
+                headers,
+                body,
+            },
+        ))
     }
 
     pub async fn download_to(
         &self,
-        mut url: Url,
+        url: Url,
         limit: usize,
         output: &mut (impl AsyncWrite + Unpin),
     ) -> io::Result<(Url, StatusCode)> {
+        self.fetch_to(url, limit, output, None)
+            .await
+            .map(|(url, head)| (url, head.status))
+    }
+
+    async fn fetch_to(
+        &self,
+        mut url: Url,
+        limit: usize,
+        output: &mut (impl AsyncWrite + Unpin),
+        conditional: Option<(&Url, &HeaderMap)>,
+    ) -> io::Result<(Url, HopHead)> {
         url.set_fragment(None);
         if url.as_str().encode_utf16().count() > 8192 {
             return Err(blocked());
         }
-        timeout(FETCH_TIMEOUT, self.follow(url, limit, output))
+        timeout(FETCH_TIMEOUT, self.follow(url, limit, output, conditional))
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
     }
@@ -131,7 +179,8 @@ impl ResourceTransport {
         mut url: Url,
         limit: usize,
         output: &mut (impl AsyncWrite + Unpin),
-    ) -> io::Result<(Url, StatusCode)> {
+        conditional: Option<(&Url, &HeaderMap)>,
+    ) -> io::Result<(Url, HopHead)> {
         let budget = TransferBudget::new(limit);
         let mut service_addresses = None;
         for redirects in 0..=REDIRECT_LIMIT {
@@ -145,7 +194,9 @@ impl ResourceTransport {
                         url: url.clone(),
                         addresses,
                         method: RequestMethod::Get,
-                        headers: HeaderMap::new(),
+                        headers: conditional
+                            .filter(|(target, _)| *target == &url)
+                            .map_or_else(HeaderMap::new, |(_, headers)| headers.clone()),
                         limit,
                     },
                     &budget,
@@ -157,7 +208,7 @@ impl ResourceTransport {
                 .filter(|value| !value.is_empty())
                 .filter(|_| matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308))
             else {
-                return Ok((url, status));
+                return Ok((url, HopHead { status, headers }));
             };
             if redirects == REDIRECT_LIMIT {
                 break;

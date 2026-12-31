@@ -3,12 +3,14 @@ mod book_cleanup;
 mod book_format;
 mod book_upload;
 mod books;
+mod content;
 mod email;
 mod feed_fetch;
 mod http;
 mod items;
 mod mcp;
 mod outbound;
+mod rss;
 mod secrets;
 mod sources;
 
@@ -151,6 +153,13 @@ async fn run() -> MainResult<()> {
     let cleanup_enabled = env_enabled("SNATCH_RUST_API_BOOK_CLEANUP");
     let ai_enabled = env_enabled("SNATCH_RUST_API_AI_WORKER");
     let outbound_enabled = env_enabled("SNATCH_RUST_API_OUTBOUND_WORKER");
+    let rss_enabled = env_enabled("SNATCH_RUST_API_RSS_WORKER");
+    if rss_enabled && !write {
+        return Err(invalid_input(
+            "RSS background polling requires SNATCH_RUST_API_DATABASE_WRITE=true",
+        )
+        .into());
+    }
     if outbound_enabled && !write {
         return Err(invalid_input(
             "Outbound background work requires SNATCH_RUST_API_DATABASE_WRITE=true",
@@ -216,6 +225,13 @@ async fn run() -> MainResult<()> {
                 .write_connection()
         })
         .transpose()?;
+    let rss_conn = rss_enabled
+        .then(|| {
+            auth.as_ref()
+                .expect("writes require a database path")
+                .write_connection()
+        })
+        .transpose()?;
     let (stop_cleanup, cleanup_stop) = mpsc::channel();
     let cleanup = if cleanup_enabled {
         let conn = auth
@@ -239,6 +255,10 @@ async fn run() -> MainResult<()> {
             outbound::run_background(conn, address.port(), outbound_stop)
         })
     });
+    let (stop_rss, rss_stop) = mpsc::channel();
+    let rss_worker = rss_conn.map(|conn| {
+        tokio::task::spawn_blocking(move || rss::run_background(conn, address.port(), rss_stop))
+    });
     let app = http::app(root, auth, address.port(), email, book_storage);
     println!("Snatch Rust API listening on http://{}", address);
     let server = axum::serve(listener, app)
@@ -250,6 +270,7 @@ async fn run() -> MainResult<()> {
             let _ = stop_cleanup.send(());
             let _ = stop_ai.send(());
             let _ = stop_outbound.send(());
+            let _ = stop_rss.send(());
         })
         .await;
     if let Some(cleanup) = cleanup {
@@ -260,6 +281,9 @@ async fn run() -> MainResult<()> {
     }
     if let Some(outbound_worker) = outbound_worker {
         outbound_worker.await?;
+    }
+    if let Some(rss_worker) = rss_worker {
+        rss_worker.await?;
     }
     server?;
     Ok(())

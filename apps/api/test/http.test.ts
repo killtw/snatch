@@ -21,6 +21,7 @@ import { createSession, createToken, revokeSession, revokeToken, seedAdmin, sign
 import { createNodeBookCleanupQueue } from '../src/book-cleanup-jobs.js';
 import { extractOne } from '../src/books.js';
 import { Database, migrate } from '../src/db.js';
+import { pollOne } from '../src/feeds.js';
 import { createHttpApp } from '../src/http.js';
 import { cleanDeletedBook } from '../src/mcp-items.js';
 import { deliverOne } from '../src/outbound.js';
@@ -3012,6 +3013,126 @@ test('Rust and Node share outbound targets, signing, and delivery history', { sk
     assert.deepEqual(check(await send(peer, 'POST', endpoint + '/rotate', member), 404), missing);
     assert.equal(await deliverOne(db), false);
   }
+});
+
+test('Rust polls RSS by opt-in and hands the SQLite queue back to Node', { skip: !rustBinary, timeout: 15_000 }, async (t) => {
+  const root = await readerRoot(t);
+  const data = await mkdtemp(join(tmpdir(), 'snatch-http-rss-'));
+  const path = join(data, 'test.db');
+  const db = new Database(path);
+  t.after(async () => {
+    await db.end();
+    await rm(data, { recursive: true, force: true });
+  });
+  await migrate(db);
+  const env = { SNATCH_RUST_API_DATABASE_PATH: path, ALLOW_PRIVATE_FETCH: 'true', BROWSER_URL: 'ws://127.0.0.1:3001/' };
+  const write = { ...env, SNATCH_RUST_API_DATABASE_WRITE: 'true' };
+  const enabled = { ...write, SNATCH_RUST_API_RSS_WORKER: 'true' };
+  for (const [options, expected] of [
+    [{ ...env, SNATCH_RUST_API_RSS_WORKER: 'true' }, /requires SNATCH_RUST_API_DATABASE_WRITE=true/],
+    [{ SNATCH_RUST_API_RSS_WORKER: 'true', SNATCH_RUST_API_DATABASE_WRITE: 'true' }, /requires? SNATCH_RUST_API_DATABASE_PATH/],
+  ] as const) {
+    const rejected = startRust(t, root, 0, options);
+    const error = text(rejected.child.stderr);
+    assert.deepEqual(await rejected.closed, [1, null]);
+    assert.match(await error, expected);
+  }
+
+  const requests: Array<[string | undefined, string | undefined]> = [];
+  const received = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const feed = '<rss><channel><title>Fixture feed</title><item><guid isPermaLink="false">fixture</guid>' +
+    '<title>Fixture article</title><link>/article</link><description><![CDATA[<p>Read <a href="relative">this</a>' +
+    '<script>bad()</script></p>]]></description><pubDate>Wed, 21 Oct 2015 07:28:00 GMT</pubDate></item></channel></rss>';
+  const fixture = createServer(async (req, res) => {
+    requests.push([req.url, req.headers['if-none-match']]);
+    if (req.url === '/bad') return res.writeHead(200).end('<invalid>');
+    if (req.url === '/start') return res.writeHead(302, { Location: '/feed' }).end();
+    if (req.url === '/blocked') return res.writeHead(302, { Location: 'http://127.0.0.1:' + apiPort + '/api/health' }).end();
+    if (req.headers['if-none-match']) return res.writeHead(304).end();
+    received.resolve();
+    await release.promise;
+    res.writeHead(200, { ETag: '"fixture"' }).end(feed);
+  }).listen(0, '127.0.0.1');
+  let apiPort = 0;
+  await once(fixture, 'listening');
+  t.after(() => {
+    release.resolve();
+    fixture.closeAllConnections();
+    return new Promise<void>((resolve, reject) => fixture.close(error => error ? reject(error) : resolve()));
+  });
+  const address = fixture.address();
+  assert.ok(address && typeof address === 'object');
+  const url = 'http://127.0.0.1:' + address.port;
+  const past = new Date(0);
+  const id = randomUUID();
+  const seed = async (tenant: string, sourceId: string, route: string, scheduled: Date, leased = false) => {
+    await db.query('INSERT INTO tenants VALUES ($1) ON CONFLICT DO NOTHING', [tenant]);
+    await db.query("INSERT INTO sources (tenant_id, id, kind, address, title, auto_inbox, fetch_full_content) VALUES ($1, $2, 'rss', $3, $3, true, true)",
+      [tenant, sourceId, url + route]);
+    await db.query('INSERT INTO rss_polls (tenant_id, source_id, available_at, lease_token, lease_until) VALUES ($1, $2, $3, $4, $5)',
+      [tenant, sourceId, scheduled, leased ? 'held fixture' : null, leased ? new Date('2099-01-01') : null]);
+  };
+  await seed('first', id, '/start', new Date(3));
+  await seed('second', id, '/start', past, true);
+  await seed('first', randomUUID(), '/bad', past);
+  const disabled = await startRustListener(t, root, write);
+  await delay(1_100, undefined, { signal: t.signal });
+  assert.deepEqual(requests, []);
+  disabled.child.kill('SIGTERM');
+  assert.deepEqual(await disabled.closed, [0, null]);
+
+  const rust = await startRustListener(t, root, enabled);
+  await received.promise;
+  assert.equal(await pollOne(db), false);
+  const blockedId = randomUUID();
+  await seed('first', blockedId, '/blocked', past);
+  const { rows: [failed] } = await db.query(
+    "SELECT failures, available_at > now() AS deferred, lease_until FROM rss_polls p JOIN sources s ON p.tenant_id = s.tenant_id AND p.source_id = s.id WHERE s.address = $1",
+    [url + '/bad']);
+  assert.deepEqual(failed, { failures: 1, deferred: 1, lease_until: null });
+  rust.child.kill('SIGTERM');
+  await delay(100, undefined, { signal: t.signal });
+  assert.equal(rust.child.exitCode, null);
+  release.resolve();
+  assert.deepEqual(await rust.closed, [0, null]);
+  assert.deepEqual(requests, [['/bad', undefined], ['/start', undefined], ['/feed', undefined]]);
+  assert.deepEqual((await db.query('SELECT tenant_id, title FROM sources WHERE id = $1 ORDER BY tenant_id', [id])).rows,
+    [{ tenant_id: 'first', title: 'Fixture feed' }, { tenant_id: 'second', title: url + '/start' }]);
+  const { rows: [item] } = await db.query<{ tenant_id: string; title: string; url: string; location: string; published_at: Date; html: string; markdown: string }>(
+    'SELECT tenant_id, title, url, location, published_at, html, markdown FROM items');
+  assert.ok(item);
+  const { html, markdown, ...fields } = item;
+  assert.deepEqual(fields, { tenant_id: 'first', title: 'Fixture article', url: url + '/article', location: 'inbox', published_at: new Date('2015-10-21T07:28:00Z') });
+  assert.match(html, /href="http:\/\/127\.0\.0\.1:\d+\/relative"/);
+  assert.doesNotMatch(html, /script|bad\(\)/);
+  assert.match(markdown, /Read \[this\]/);
+  assert.equal((await db.query('SELECT tenant_id FROM ingestion_jobs')).rows.length, 1);
+
+  await db.query("UPDATE rss_polls SET available_at = $2 WHERE tenant_id = 'first' AND source_id = $1", [blockedId, new Date('2099-01-01')]);
+  const next = await startRustListener(t, root, enabled);
+  apiPort = next.port;
+  await db.query("UPDATE rss_polls SET available_at = CASE WHEN source_id = $2 THEN $3 ELSE $4 END WHERE tenant_id = 'first' AND source_id IN ($1, $2)", [id, blockedId, past, new Date(3)]);
+  for (;;) {
+    const { rows } = await db.query('SELECT 1 FROM rss_polls WHERE available_at <= now() AND (lease_until IS NULL OR lease_until <= now())');
+    const { rows: active } = await db.query("SELECT 1 FROM rss_polls WHERE tenant_id = 'first' AND lease_until IS NOT NULL");
+    if (!rows.length && !active.length) break;
+    await delay(25, undefined, { signal: t.signal });
+  }
+  next.child.kill('SIGTERM');
+  assert.deepEqual(await next.closed, [0, null]);
+  assert.deepEqual(requests.slice(3), [['/blocked', undefined], ['/start', undefined], ['/feed', '"fixture"']]);
+
+  const savedPrivateFetch = process.env.ALLOW_PRIVATE_FETCH;
+  process.env.ALLOW_PRIVATE_FETCH = 'true';
+  t.after(() => {
+    if (savedPrivateFetch === undefined) delete process.env.ALLOW_PRIVATE_FETCH;
+    else process.env.ALLOW_PRIVATE_FETCH = savedPrivateFetch;
+  });
+  await db.query("UPDATE rss_polls SET available_at = $2, validator_url = NULL, etag = NULL WHERE tenant_id = 'first' AND source_id = $1", [id, past]);
+  assert.equal(await pollOne(db), true);
+  assert.deepEqual((await db.query('SELECT tenant_id FROM items')).rows, [{ tenant_id: 'first' }]);
+  assert.deepEqual((await db.query('SELECT tenant_id FROM ingestion_jobs')).rows, [{ tenant_id: 'first' }]);
 });
 
 test('Rust delivers outbound webhooks only by opt-in and shares leases with Node', { skip: !rustBinary, timeout: 15_000 }, async (t) => {
