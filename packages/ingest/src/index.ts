@@ -2,6 +2,7 @@ import { extractArticle, isHtml } from './article.js';
 import { loadRustExtractor, RustExtractionError } from './article-rust.js';
 import { render } from './browser.js';
 import { BlockedDestination, documentLimit, httpUrl, timeoutMs, transport } from './transport.js';
+import type { ReadHop } from './transport.js';
 
 export interface IngestionResult {
   status: 'ready' | 'blocked';
@@ -72,7 +73,7 @@ export async function ingest(value: string, browserOnly: boolean): Promise<Inges
 
 export { sanitizeContent } from './article.js';
 
-export function fetchResource(value: string, options: { limit: number; headers?: Record<string, string>; headersUrl?: URL }) {
+export function fetchResource(value: string, options: { limit: number; headers?: Record<string, string>; headersUrl?: URL; readHop?: ReadHop }) {
   const url = httpUrl(value);
   const endpoint = process.env.BROWSER_URL || 'ws://browser:3001/';
   return transport(AbortSignal.timeout(timeoutMs), endpoint, options.limit)(url, {
@@ -80,3 +81,4 @@ export function fetchResource(value: string, options: { limit: number; headers?:
   });
 }
 export { validateDestination, postResource, transportBackend } from './transport.js';
+export type { ReadHop } from './transport.js';

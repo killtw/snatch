@@ -46,24 +46,26 @@ if (service === 'browser') {
   const { createApp } = await import('../apps/api/dist/app.js');
   const { createHttpApp } = await import('../apps/api/dist/http.js');
   const { startWorker } = await import('../apps/api/dist/worker.js');
-  const { pollOne } = await import('../apps/api/dist/feeds.js');
+  const { rssConcurrency, rssHostConcurrency } = await import('../apps/api/dist/feeds.js');
   const { feedParser } = await import('../apps/api/dist/feed-xml.js');
   const { extractOne } = await import('../apps/api/dist/books.js');
   const { cleanDeletedBook } = await import('../apps/api/dist/mcp-items.js');
   const { workAi } = await import('../apps/api/dist/ai.js');
   const { deliverOne } = await import('../apps/api/dist/outbound.js');
 
+  const rss = rssConcurrency();
   const db = new Database(join(process.env.STORAGE_DIR, 'snatch.db'));
   await migrate(db);
   const app = createApp(db, { singleUser: false, allowSignup: true, autoLogin: false });
   const http = createHttpApp(app, join(process.env.STORAGE_DIR, 'web'));
   const server = serve({ fetch: http.fetch, hostname: '127.0.0.1', port: 0 }, ({ port }) => {
     process.env.PORT = String(port);
-    process.send({ port, feedParser, transportBackend });
+    process.send({ port, feedParser, transportBackend, rss, rssHostConcurrency });
   });
   const stopWorker = startWorker(db, ingest, {
     interactive: [() => extractOne(db), () => workAi(db), () => deliverOne(db)],
-    maintenance: [() => pollOne(db), () => cleanDeletedBook(db)],
+    maintenance: [() => cleanDeletedBook(db)],
+    rss,
   });
   serveUntilStopped(async () => {
     await Promise.all([new Promise(resolve => server.close(resolve)), stopWorker()]);

@@ -1,4 +1,5 @@
 import { fetchResource } from '@snatch/ingest';
+import type { ReadHop } from '@snatch/ingest';
 import { parse, parseFragment } from 'parse5';
 import type { DefaultTreeAdapterTypes } from 'parse5';
 import { feedXmlLimit, httpUrl, parseFeed } from './feed-xml.js';
@@ -50,18 +51,18 @@ export class FeedSubscriptionError extends Error {
   }
 }
 
-async function download(url: URL) {
-  const response = await fetchResource(url.href, { limit: feedXmlLimit });
+async function download(url: URL, readHop?: ReadHop) {
+  const response = await fetchResource(url.href, { limit: feedXmlLimit, readHop });
   if (response.status !== 200) throw new FeedSubscriptionError();
   return response;
 }
 
-export async function feedTitle(feed: ParsedFeed, feedUrl: URL, pageTitle = ''): Promise<string> {
+export async function feedTitle(feed: ParsedFeed, feedUrl: URL, pageTitle = '', readHop?: ReadHop): Promise<string> {
   const title = textTitle(parseFragment(feed.titleHtml).childNodes);
   if (title || pageTitle) return title || pageTitle;
   if (feed.siteUrl && feed.siteUrl.href !== feedUrl.href) {
     try {
-      const site = await download(feed.siteUrl);
+      const site = await download(feed.siteUrl, readHop);
       const siteTitle = pageMetadata(site.body, site.url).title;
       if (siteTitle) return siteTitle;
     } catch { return feedUrl.hostname; }

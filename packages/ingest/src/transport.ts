@@ -62,12 +62,15 @@ export interface HttpResponse {
   body: Buffer;
 }
 
+export type ReadHop = (url: URL, signal: AbortSignal, read: () => Promise<HttpResponse>) => Promise<HttpResponse>;
+
 interface ReadOptions {
   headersUrl?: URL;
   limit: number;
   sameOrigin?: boolean;
   method?: 'GET' | 'HEAD';
   headers?: Record<string, string>;
+  readHop?: ReadHop;
 }
 
 type RequestOptions = ReadOptions | (Omit<ReadOptions, 'method'> & { method: 'POST'; body: string });
@@ -152,9 +155,10 @@ export function transport(signal: AbortSignal, browserEndpoint: string, budget =
       const addresses = await targets(url);
       const hopOptions = options.headersUrl && options.headersUrl.href !== url.href
         ? { ...options, headers: undefined } : options;
-      const response = rustRead
-        ? await rustRead(url, addresses, signal, hopOptions)
-        : await readHop(url, addresses, signal, hopOptions, consume);
+      const read = () => rustRead
+        ? rustRead(url, addresses, signal, hopOptions)
+        : readHop(url, addresses, signal, hopOptions, consume);
+      const response = await (options.readHop ? options.readHop(url, signal, read) : read());
       const location = response.headers.location;
       if (!redirectStatuses.has(response.status) || !location) return response;
       url = httpUrl(location, url);

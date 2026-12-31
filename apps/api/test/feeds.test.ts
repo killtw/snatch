@@ -5,31 +5,137 @@ import { createServer } from 'node:http';
 import type { RequestListener } from 'node:http';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
+import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import { createApp } from '../src/app.js';
 import { createToken } from '../src/auth.js';
 import { Database, migrate } from '../src/db.js';
-import { workOne } from '../src/worker.js';
-import { pollOne } from '../src/feeds.js';
+import { startWorker, workOne } from '../src/worker.js';
+import { pollOne, rssConcurrency, subscribeFeed } from '../src/feeds.js';
 import type { Source } from '../src/feeds.js';
 import type { Item } from '../src/items.js';
 
 const lastModified = 'Wed, 21 Oct 2015 07:28:00 GMT';
 
-async function fixture(t: TestContext, listener: RequestListener) {
+async function fixture(t: TestContext, listener: RequestListener, bind = '127.0.0.1') {
   const previous = process.env.ALLOW_PRIVATE_FETCH;
   process.env.ALLOW_PRIVATE_FETCH = 'true';
-  const server = createServer(listener).listen(0, '127.0.0.1');
-  t.after(async () => {
+  if (previous !== 'true') t.after(() => {
     if (previous === undefined) delete process.env.ALLOW_PRIVATE_FETCH;
     else process.env.ALLOW_PRIVATE_FETCH = previous;
+  });
+  const server = createServer(listener).listen(0, bind);
+  t.after(async () => {
     server.closeAllConnections();
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
   });
   await once(server, 'listening');
   const listen = server.address();
   assert.ok(listen && typeof listen === 'object');
-  return 'http://127.0.0.1:' + listen.port;
+  return 'http://' + (bind === '::1' ? '[::1]' : bind) + ':' + listen.port;
 }
+
+test('RSS worker skips saturated hosts, keeps leases exclusive and drains on shutdown', { timeout: 10_000 }, async t => {
+  const db = new Database(':memory:');
+  t.after(() => db.end());
+  await migrate(db);
+  const tenantId = randomUUID();
+  await db.query('INSERT INTO tenants (tenant_id) VALUES ($1)', [tenantId]);
+  const reached = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const requests: string[] = [];
+  const respond: RequestListener = (req, res) => {
+    requests.push(req.url!);
+    if (requests.length === 4) reached.resolve();
+    void release.promise.then(() => {
+      res.end('<rss><channel><item><title>' + req.url + '</title></item></channel></rss>');
+    });
+  };
+  const origin = await fixture(t, respond);
+  const third = await fixture(t, respond, '::1');
+  const alternate = third.replace('[::1]', 'localhost');
+  for (const [index, address] of [origin, origin, origin, alternate, third, third].entries()) {
+    const source = await subscribeFeed(db, tenantId, new URL(address + '/' + index), 'Local fixture');
+    await db.query('UPDATE rss_polls SET available_at = $2 WHERE source_id = $1', [source!.id, new Date(index)]);
+  }
+
+  const stop = startWorker(db, async () => assert.fail(), { interactive: [], maintenance: [], rss: 4 });
+  try {
+    await Promise.race([reached.promise, once(t.signal, 'abort')]);
+    assert.deepEqual(requests.toSorted(), ['/0', '/1', '/3', '/4']);
+    let stopped = false;
+    const done = stop().then(() => { stopped = true; });
+    await setImmediate();
+    assert.equal(stopped, false);
+    release.resolve();
+    await done;
+    assert.deepEqual(requests.toSorted(), ['/0', '/1', '/3', '/4']);
+    assert.equal((await db.query('SELECT 1 FROM rss_polls WHERE lease_until IS NOT NULL')).rowCount, 0);
+    assert.deepEqual((await db.query('SELECT title FROM items ORDER BY title')).rows.map(row => row.title), requests.toSorted());
+
+    assert.equal(await pollOne(db), true);
+    assert.equal(await pollOne(db), true);
+    assert.equal(await pollOne(db), false);
+    assert.deepEqual(requests.toSorted(), ['/0', '/1', '/2', '/3', '/4', '/5']);
+  } finally {
+    release.resolve();
+    await stop();
+  }
+});
+
+test('RSS concurrency accepts the serial fallback and rejects invalid limits', () => {
+  assert.equal(rssConcurrency('1'), 1);
+  assert.equal(rssConcurrency('8'), 8);
+  for (const invalid of ['', '0', '9', '2.5', '4x']) assert.throws(() => rssConcurrency(invalid));
+});
+
+test('RSS redirects share the destination host limit across ports', { timeout: 10_000 }, async t => {
+  const db = new Database(':memory:');
+  t.after(() => db.end());
+  await migrate(db);
+  const tenantId = randomUUID();
+  await db.query('INSERT INTO tenants (tenant_id) VALUES ($1)', [tenantId]);
+
+  const redirects = Promise.withResolvers<void>();
+  const targetReached = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let redirected = 0;
+  let active = 0;
+  let peak = 0;
+  let received = 0;
+  const target: RequestListener = (req, res) => {
+    peak = Math.max(peak, ++active);
+    if (++received === 2) targetReached.resolve();
+    void release.promise.then(() => {
+      active--;
+      res.end('<rss><channel><item><title>' + req.url + '</title></item></channel></rss>');
+    });
+  };
+  const destinations = [await fixture(t, target), await fixture(t, target)];
+  const origin = await fixture(t, (req, res) => {
+    const index = Number(req.url?.slice(1));
+    res.writeHead(302, { location: destinations[index % 2]! + req.url! }).end();
+    if (++redirected === 4) redirects.resolve();
+  }, '::1');
+  for (const [index, host] of ['localhost', 'localhost', '[::1]', '[::1]'].entries()) {
+    await subscribeFeed(db, tenantId, new URL(origin.replace('[::1]', host) + '/' + index), 'Local fixture');
+  }
+
+  const stop = startWorker(db, async () => assert.fail(), { interactive: [], maintenance: [], rss: 4 });
+  try {
+    await Promise.race([Promise.all([redirects.promise, targetReached.promise]), once(t.signal, 'abort')]);
+    await delay(100, undefined, { signal: t.signal });
+    assert.equal(received, 2);
+    const done = stop();
+    release.resolve();
+    await done;
+    assert.equal(peak, 2);
+    assert.equal(received, 4);
+    assert.equal((await db.query('SELECT title FROM items')).rowCount, 4);
+  } finally {
+    release.resolve();
+    await stop();
+  }
+});
 
 test('RSS sources, OPML and polling use SQLite', { timeout: 20_000 }, async (t) => {
   const db = new Database(':memory:');
