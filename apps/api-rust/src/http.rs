@@ -23,6 +23,7 @@ use tower::ServiceExt;
 use tower_http::{compression::CompressionLayer, services::ServeFile};
 use url::Url;
 
+use crate::book_upload::{self, StagedBook, UploadError};
 use crate::books::{self, AssetVariant, BookStorage, Progress, ProgressUpdate};
 use crate::email::{Email, EmailConfig, MailgunDelivery, MailgunForm, StoreEmail};
 
@@ -36,6 +37,7 @@ static VITE_ASSET: LazyLock<Regex> =
 const API_BODY_LIMIT: usize = 1_250_000;
 const OPML_BODY_LIMIT: usize = 512 * 1024;
 static PASSWORD_WORK: Semaphore = Semaphore::const_new(4);
+static BOOK_UPLOADS: Semaphore = Semaphore::const_new(2);
 
 #[derive(Clone, Copy)]
 enum AuthWrite {
@@ -364,6 +366,12 @@ async fn api(
         && let Some(route) = SourceRoute::from_request(&request, auth.can_write())
     {
         source_request(auth.clone(), route, request, api_port).await
+    } else if request.method() == Method::POST
+        && request.uri().path() == "/api/books/upload"
+        && let Some(auth) = auth.as_ref().filter(|auth| auth.can_write())
+        && let Some(storage) = book_storage.as_ref()
+    {
+        upload_book(auth.clone(), storage.clone(), request).await
     } else if let Some(auth) = auth.as_ref()
         && let Some(route) = BookRoute::from_request(&request, auth.can_write())
     {
@@ -774,6 +782,88 @@ async fn subscribe_feed(
         Ok(Ok(Some(source))) => (StatusCode::CREATED, Json(source)).into_response(),
         Ok(Ok(None)) => conflict(),
         _ => internal_error(),
+    }
+}
+
+async fn upload_book(auth: Auth, storage: Arc<BookStorage>, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let headers = parts.headers;
+    let (auth, actor, headers) = match tokio::task::spawn_blocking(move || {
+        let actor = auth.authenticate(&headers);
+        (auth, actor, headers)
+    })
+    .await
+    {
+        Ok((auth, Ok(Some(actor)), headers)) => (auth, actor, headers),
+        Ok((_, Ok(None), _)) => {
+            return api_error(StatusCode::UNAUTHORIZED, "Authentication required");
+        }
+        _ => return internal_error(),
+    };
+    if matches!(
+        actor,
+        Actor::Token {
+            scope: Scope::ReadOnly,
+            ..
+        }
+    ) {
+        return api_error(StatusCode::FORBIDDEN, "Insufficient permission");
+    }
+    let Ok(slot) = BOOK_UPLOADS.try_acquire() else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Book uploads are busy; retry shortly",
+        );
+    };
+    let Some(limit) = book_upload::limit() else {
+        return internal_error();
+    };
+    if headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+        .is_some_and(|length| length > limit)
+    {
+        return upload_error(UploadError::TooLarge);
+    }
+    let staged = match StagedBook::receive(body, limit).await {
+        Ok(staged) => staged,
+        Err(error) => return upload_error(error),
+    };
+    let result = tokio::spawn(async move {
+        let _slot = slot;
+        let raw_name = headers.get("x-filename").map(|value| {
+            value
+                .as_bytes()
+                .iter()
+                .map(|&byte| char::from(byte))
+                .collect::<String>()
+        });
+        staged
+            .save(
+                auth,
+                &storage,
+                actor.tenant_id().to_owned(),
+                raw_name.as_deref(),
+            )
+            .await
+    })
+    .await;
+    match result {
+        Ok(Ok(id)) => (StatusCode::CREATED, Json(json!({ "id": id }))).into_response(),
+        Ok(Err(error)) => upload_error(error),
+        Err(_) => internal_error(),
+    }
+}
+
+fn upload_error(error: UploadError) -> Response {
+    match error {
+        UploadError::TooLarge => api_error(StatusCode::PAYLOAD_TOO_LARGE, "Book is too large"),
+        UploadError::InvalidBook => api_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected a valid PDF or EPUB",
+        ),
+        UploadError::TimedOut => api_error(StatusCode::REQUEST_TIMEOUT, "Upload timed out"),
+        UploadError::Internal => internal_error(),
     }
 }
 

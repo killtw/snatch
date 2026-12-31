@@ -1106,6 +1106,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
+name = "rawzip"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ebe3170012078772481d436f07d89252ed3334a1173de1ea99247459a2931313"
+
+[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1155,6 +1161,15 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "roxmltree"
+version = "0.21.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
@@ -1405,6 +1420,7 @@ dependencies = [
  "axum",
  "data-encoding",
  "dom_query",
+ "flate2",
  "futures-util",
  "htmd",
  "http-body-util",
@@ -1412,13 +1428,16 @@ dependencies = [
  "multer",
  "percent-encoding",
  "pkg-config",
+ "rawzip",
  "regex",
  "ring",
+ "roxmltree",
  "rusqlite",
  "rustix",
  "serde_json",
  "snatch-article",
  "snatch-sqlite-migrations",
+ "tempfile",
  "time",
  "tokio",
  "tokio-util",
@@ -1426,6 +1445,7 @@ dependencies = [
  "tower-http",
  "unicode-segmentation",
  "url",
+ "uuid",
  "webpki-roots",
 ]
 
@@ -1558,6 +1578,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.14",
+]
+
+[[package]]
+name = "tempfile"
+version = "3.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+dependencies = [
+ "fastrand",
+ "getrandom 0.4.4",
+ "once_cell",
+ "rustix",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -3,7 +3,7 @@ use std::{fs::File, io, path::Path};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rustix::{
-    fs::{CWD, Mode, OFlags, openat},
+    fs::{AtFlags, CWD, Mode, OFlags, mkdirat, openat, renameat, unlinkat},
     io::Errno,
 };
 use serde_json::{Value, json};
@@ -91,6 +91,34 @@ pub struct BookAsset {
 
 pub struct BookStorage(File);
 
+pub struct PendingOriginal {
+    tenant: File,
+    directory: File,
+    id: String,
+    committed: bool,
+}
+
+impl PendingOriginal {
+    pub fn publish(&self) -> io::Result<()> {
+        renameat(&self.directory, "pending", &self.directory, "original")?;
+        Ok(())
+    }
+
+    pub fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for PendingOriginal {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = unlinkat(&self.directory, "pending", AtFlags::empty());
+            let _ = unlinkat(&self.directory, "original", AtFlags::empty());
+            let _ = unlinkat(&self.tenant, &self.id, AtFlags::REMOVEDIR);
+        }
+    }
+}
+
 fn path_component(name: &str) -> bool {
     !matches!(name, "" | "." | "..") && !name.contains(['/', '\\', ':', '\0'])
 }
@@ -105,6 +133,46 @@ impl BookStorage {
         Ok(Self(
             openat(CWD, root, Self::DIRECTORY, Mode::empty())?.into(),
         ))
+    }
+
+    pub fn create_original(&self, tenant: &str, id: String) -> io::Result<(PendingOriginal, File)> {
+        if !path_component(tenant) || !path_component(&id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid book path",
+            ));
+        }
+        let private = Mode::RUSR | Mode::WUSR | Mode::XUSR;
+        let ensure_directory = |parent: &File, name: &str| -> io::Result<File> {
+            match mkdirat(parent, name, private) {
+                Ok(()) | Err(Errno::EXIST) => (),
+                Err(error) => return Err(error.into()),
+            }
+            Ok(openat(parent, name, Self::DIRECTORY, Mode::empty())?.into())
+        };
+        let books = ensure_directory(&self.0, "books")?;
+        let tenant = ensure_directory(&books, tenant)?;
+        mkdirat(&tenant, &id, private)?;
+        let directory = match openat(&tenant, &id, Self::DIRECTORY, Mode::empty()) {
+            Ok(directory) => File::from(directory),
+            Err(error) => {
+                let _ = unlinkat(&tenant, &id, AtFlags::REMOVEDIR);
+                return Err(error.into());
+            }
+        };
+        let pending = PendingOriginal {
+            tenant,
+            directory,
+            id,
+            committed: false,
+        };
+        let file = openat(
+            &pending.directory,
+            "pending",
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::RUSR | Mode::WUSR,
+        )?;
+        Ok((pending, file.into()))
     }
 
     pub fn get(

@@ -1,3 +1,5 @@
+mod book_format;
+mod book_upload;
 mod books;
 mod email;
 mod feed_fetch;

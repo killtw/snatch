@@ -82,7 +82,9 @@ The same switch enables `POST /api/items`, `PATCH /api/items/:id`, and `POST /ap
 
 Authenticated readers can fetch their tenant's book details with `GET /api/books/:id` in either database mode. With writes enabled, members and read-write API tokens can save progress with `PATCH /api/books/:id/progress`. Send JSON with a `page` for PDF or a `cfi` for EPUB.
 
-Set `SNATCH_RUST_API_STORAGE_DIR` to the existing development directory used as `STORAGE_DIR` by Node. Keep this directory outside the Reader root. This enables authenticated `GET` and `HEAD` requests to `/api/books/:id/file` and `/api/books/:id/cover` in either database mode. Rust reads the `books/` directory without following symbolic links. Use Node to upload or import books.
+Set `SNATCH_RUST_API_STORAGE_DIR` to the existing development directory used as `STORAGE_DIR` by Node. Keep this directory outside the Reader root. This enables authenticated `GET` and `HEAD` requests to `/api/books/:id/file` and `/api/books/:id/cover` in either database mode. Rust accesses the `books/` directory without following symbolic links.
+
+With database writes and book storage enabled, members and read-write API tokens can send a PDF or EPUB as the raw body of `POST /api/books/upload`. Set `X-Filename` to the URL-encoded filename. Rust uses `MAX_UPLOAD_MB` (100 by default) and Poppler's `pdfinfo` for PDF validation. Run the Node worker against the same storage directory and SQLite file to extract uploaded books. Use Node for URL imports.
 
 Signed-in members can list their tenant's personal access tokens with `GET /api/tokens` in either database mode. With writes enabled, members can create tokens with `POST /api/tokens` and revoke them with `DELETE /api/tokens/:id`. Node and Rust accept tokens created by either server against the same SQLite file. The plaintext token appears only in the creation response.
 
