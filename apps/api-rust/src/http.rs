@@ -335,16 +335,28 @@ async fn cloudflare_email(auth: Option<Auth>, config: EmailConfig, request: Requ
     {
         return api_error(StatusCode::PAYLOAD_TOO_LARGE, "Request too large");
     }
+    let (Some(auth), Some(domain), Some(secret)) = (auth, config.domain, config.cloudflare) else {
+        return reject_cloudflare(
+            &parts.headers,
+            body,
+            StatusCode::NOT_FOUND,
+            "Webhook unavailable",
+        )
+        .await;
+    };
+    if !secret.matches(&parts.headers) {
+        return reject_cloudflare(
+            &parts.headers,
+            body,
+            StatusCode::UNAUTHORIZED,
+            "Unauthorized webhook",
+        )
+        .await;
+    }
     let body = match to_bytes(body, API_BODY_LIMIT).await {
         Ok(body) => body,
         Err(error) => return body_error(&error, "Invalid email"),
     };
-    let (Some(auth), Some(domain), Some(secret)) = (auth, config.domain, config.cloudflare) else {
-        return api_error(StatusCode::NOT_FOUND, "Webhook unavailable");
-    };
-    if !secret.matches(&parts.headers) {
-        return api_error(StatusCode::UNAUTHORIZED, "Unauthorized webhook");
-    }
     if !is_json(&parts.headers) {
         return api_error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -366,6 +378,28 @@ async fn cloudflare_email(auth: Option<Auth>, config: EmailConfig, request: Requ
     })
     .await
     .unwrap_or_else(|_| internal_error())
+}
+
+async fn reject_cloudflare(
+    headers: &HeaderMap,
+    mut body: Body,
+    status: StatusCode,
+    message: &str,
+) -> Response {
+    // Hono applies the global size limit first for streams of unknown length.
+    if !headers.contains_key(header::CONTENT_LENGTH) {
+        use http_body_util::BodyExt;
+        let mut remaining = API_BODY_LIMIT;
+        while let Some(Ok(frame)) = body.frame().await {
+            if let Some(data) = frame.data_ref() {
+                let Some(left) = remaining.checked_sub(data.len()) else {
+                    return api_error(StatusCode::PAYLOAD_TOO_LARGE, "Request too large");
+                };
+                remaining = left;
+            }
+        }
+    }
+    api_error(status, message)
 }
 
 async fn email_alias(

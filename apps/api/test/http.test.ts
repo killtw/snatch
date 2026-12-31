@@ -1638,6 +1638,20 @@ test('Rust and Node share Cloudflare webhook validation and storage', { skip: !r
     check(await post(port, json, { ...wrong, 'Sec-Fetch-Site': 'cross-site' }), 403, 'Cross-origin request');
     check(await post(port, '', tooLarge), 413, 'Request too large');
     check(await post(port, '{', wrong), 401, 'Unauthorized webhook');
+    const status = await new Promise<number | undefined>((resolve, reject) => {
+      const req = request({
+        host: '127.0.0.1', port, path: '/api/webhooks/email/cloudflare', method: 'POST', agent: false,
+        headers: { ...wrong, 'Content-Length': '100' },
+      }, (res) => {
+        resolve(res.statusCode);
+        req.destroy();
+      });
+      req.on('error', reject);
+      req.setTimeout(3000, () => req.destroy(new Error('Webhook waited for the unauthorized body')));
+      req.flushHeaders();
+    });
+    assert.equal(status, 401);
+    check(await post(port, ' '.repeat(1_250_001), { ...wrong, 'Transfer-Encoding': 'chunked' }), 413, 'Request too large');
     check(await post(port, json, { 'X-Webhook-Secret': '' }), 401, 'Unauthorized webhook');
     check(await post(port, json, { 'X-Webhook-Secret': [secret, secret] }), 401, 'Unauthorized webhook');
     check(await post(port, '{', { 'Content-Type': 'text/plain' }), 415, 'Unsupported content type');
