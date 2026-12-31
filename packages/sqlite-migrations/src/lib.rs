@@ -8,6 +8,7 @@ use rusqlite::{
 use uuid::Uuid;
 
 pub mod ingestion;
+pub mod outbound;
 pub mod rss;
 
 pub struct Migration<'a> {

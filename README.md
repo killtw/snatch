@@ -88,6 +88,14 @@ Run `pnpm build:rust-migrations` in Devbox. Set `SNATCH_RUST_RSS_WORKER` to the 
 
 Node selects due sources and enforces the per-host fetch limit. Rust claims one selected source at a time and records retries, feed items, and full-content jobs in SQLite. Feed fetching and parsing run outside the transaction. To switch back to Node, unset `SNATCH_RUST_RSS_WORKER` and restart with the same database. Unfinished polls become eligible again when their leases expire.
 
+### Try the Rust outbound webhook worker
+
+Run `pnpm build:rust-migrations` in Devbox. Set `SNATCH_RUST_OUTBOUND_WORKER` to the absolute path of `packages/sqlite-migrations/target/release/snatch-outbound-worker` before starting the API with a file-backed database. For Compose, mount an executable built for the container's platform and set the variable to its path inside the container using a Compose override.
+
+Rust claims deliveries and records results and retries in SQLite. Node reads the payload, signs it, and sends the POST outside the SQLite transaction. Node launches the Rust worker only when a delivery appears due or a result needs to be recorded.
+
+To switch back to Node, unset `SNATCH_RUST_OUTBOUND_WORKER` and restart with the same database. Both workers can reclaim expired leases and reuse the same `X-Snatch-Delivery` identifier on retry.
+
 ## AI
 
 Set `APP_ENCRYPTION_KEY` to the base64 encoding of 32 random bytes before saving provider credentials or creating webhook targets. Keep this key with your deployment secrets and back it up separately from the data volume. Changing it makes existing encrypted credentials unreadable.

@@ -8,12 +8,13 @@ import { createHttpApp } from './http.js';
 import { startWorker } from './worker.js';
 import { createRustIngestionClaim } from './ingestion-rust.js';
 import { createRustRssClaim } from './rss-rust.js';
+import { createRustOutboundClaim } from './outbound-rust.js';
 
 import { rssConcurrency } from './feeds.js';
 import { extractOne } from './books.js';
 import { cleanDeletedBook } from './mcp-items.js';
 import { workAi } from './ai.js';
-import { deliverOne } from './outbound.js';
+import { deliverOne, type ClaimOutbound } from './outbound-worker.js';
 
 async function main() {
   const rss = rssConcurrency();
@@ -25,12 +26,16 @@ async function main() {
   const db = new Database();
   let claimIngestion;
   let claimRss;
+  let claimOutbound: ClaimOutbound | undefined;
   try {
     if (process.env.SNATCH_RUST_INGESTION_WORKER) {
       claimIngestion = createRustIngestionClaim(db, process.env.SNATCH_RUST_INGESTION_WORKER);
     }
     if (process.env.SNATCH_RUST_RSS_WORKER) {
       claimRss = createRustRssClaim(db, process.env.SNATCH_RUST_RSS_WORKER);
+    }
+    if (process.env.SNATCH_RUST_OUTBOUND_WORKER) {
+      claimOutbound = createRustOutboundClaim(db, process.env.SNATCH_RUST_OUTBOUND_WORKER);
     }
     await migrate(db, process.env.SNATCH_RUST_MIGRATIONS);
     if (config.singleUser) await seedAdmin(db, { email: process.env.ADMIN_EMAIL, password: process.env.ADMIN_PASSWORD });
@@ -44,7 +49,7 @@ async function main() {
 
   const server = serve({ fetch: app.fetch, port: 3000 });
   const stopWorker = startWorker(db, ingest, {
-    interactive: [() => extractOne(db), () => workAi(db), () => deliverOne(db)],
+    interactive: [() => extractOne(db), () => workAi(db), () => deliverOne(db, claimOutbound)],
     maintenance: [() => cleanDeletedBook(db)],
     rss,
     claimIngestion,

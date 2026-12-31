@@ -1,36 +1,56 @@
 import assert from 'node:assert/strict';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createServer } from 'node:http';
 import type { IncomingHttpHeaders } from 'node:http';
 import { test } from 'node:test';
 import { createApp } from '../src/app.js';
 import { Database, migrate, transaction } from '../src/db.js';
 import { deliverOne } from '../src/outbound.js';
+import { createRustOutboundClaim } from '../src/outbound-rust.js';
 
+const runner = process.env.SNATCH_RUST_OUTBOUND_WORKER;
 const allEvents = ['item.created', 'item.updated', 'item.archived'];
 
 type CreatedTarget = { id: string; secret: string };
 type Delivery = { id: string; event: string; status: string; attempts: number; targetId: string; createdAt: string };
 type Received = { body: string; method?: string; url?: string; headers: IncomingHttpHeaders };
 
-test('outbound webhooks use SQLite and deliver signed HTTP requests', { timeout: 20_000 }, async (t) => {
+test('outbound webhooks use SQLite and deliver signed HTTP requests (' + (runner ? 'Rust' : 'Node') + ')', { timeout: 20_000 }, async (t) => {
   process.env.APP_ENCRYPTION_KEY = randomBytes(32).toString('base64');
   delete process.env.ALLOW_PRIVATE_WEBHOOKS;
   process.env.ALLOW_PRIVATE_FETCH = 'true';
 
-  const db = new Database(':memory:');
-  t.after(() => db.end());
+  const dir = runner ? await mkdtemp(join(tmpdir(), 'snatch-outbound-')) : undefined;
+  const db = new Database(dir ? join(dir, 'snatch.db') : ':memory:');
+  t.after(async () => {
+    await db.end();
+    if (dir) await rm(dir, { recursive: true, force: true });
+  });
   await migrate(db);
+  const claim = runner ? createRustOutboundClaim(db, runner) : undefined;
+  const deliver = () => deliverOne(db, claim);
   const app = createApp(db, { singleUser: false, autoLogin: false, allowSignup: true });
 
   const requests: Received[] = [];
+  let heldResponse: { onArrival: () => void; release: Promise<void> } | undefined;
   const server = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk);
     requests.push({ body: Buffer.concat(chunks).toString('utf8'), method: req.method, url: req.url, headers: req.headers });
     if (req.url === '/redirect') res.writeHead(307, { Location: '/should-not-follow' });
-    else res.writeHead(204);
+    else if (req.url === '/takeover') {
+      const held = heldResponse;
+      heldResponse = undefined;
+      if (held) {
+        held.onArrival();
+        await held.release;
+      }
+      res.writeHead(held ? 204 : 503);
+    } else res.writeHead(204);
     res.end();
   }).listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -163,7 +183,7 @@ test('outbound webhooks use SQLite and deliver signed HTTP requests', { timeout:
     });
     assert.deepEqual(await deliveries(other.cookie), []);
 
-    const outcome = await Promise.all([deliverOne(db), deliverOne(db)]);
+    const outcome = await Promise.all([deliver(), deliver()]);
     assert.deepEqual(outcome.sort(), [false, true]);
     assert.equal(requests.length, 1);
     assertSigned(requests[0]!, queued.id, 'item.created', target.secret);
@@ -180,14 +200,14 @@ test('outbound webhooks use SQLite and deliver signed HTTP requests', { timeout:
     await db.query('UPDATE items SET is_read = true WHERE tenant_id = $1 AND id = $2', [first.tenantId, id]);
     const updated = (await deliveries()).find(({ event }) => event === 'item.updated');
     assert.ok(updated);
-    assert.equal(await deliverOne(db), true);
+    assert.equal(await deliver(), true);
     assertSigned(requests[1]!, updated.id, 'item.updated', secret);
     assert.equal((await request('/targets/' + target.id, 'PATCH', { location: 'archive' })).status, 200);
     await db.query("UPDATE items SET location = 'archive' WHERE tenant_id = $1 AND id = $2", [first.tenantId, id]);
     const archived = (await deliveries()).find(({ event }) => event === 'item.archived');
     assert.ok(archived);
     assert.equal((await deliveries()).filter(({ event }) => event === 'item.updated').length, 1);
-    assert.equal(await deliverOne(db), true);
+    assert.equal(await deliver(), true);
     assertSigned(requests[2]!, archived.id, 'item.archived', secret);
     assert.equal(JSON.parse(requests[2]!.body).location, 'archive');
     assert.equal((await request('/targets/' + target.id, 'DELETE')).status, 204);
@@ -200,7 +220,7 @@ test('outbound webhooks use SQLite and deliver signed HTTP requests', { timeout:
     assert.equal((await deliveries()).filter(({ targetId, status }) => targetId === target.id && status === 'pending').length, 5);
     assert.equal((await request('/targets/' + target.id, 'PATCH', { enabled: false })).status, 200);
     await insertItem(first.tenantId, 'web');
-    assert.equal(await deliverOne(db), false);
+    assert.equal(await deliver(), false);
     assert.equal((await deliveries()).filter(({ targetId, status }) => targetId === target.id && status === 'canceled').length, 5);
   });
 
@@ -213,9 +233,9 @@ test('outbound webhooks use SQLite and deliver signed HTTP requests', { timeout:
       'UPDATE outbound_deliveries SET lease_token = $2, lease_until = $3, attempts = 1 WHERE id = $1',
       [queued.id, randomUUID(), new Date(Date.now() + 60_000)],
     );
-    assert.equal(await deliverOne(db), false);
+    assert.equal(await deliver(), false);
     await db.query('UPDATE outbound_deliveries SET lease_until = $2 WHERE id = $1', [queued.id, new Date(Date.now() - 1_000)]);
-    assert.equal(await deliverOne(db), true);
+    assert.equal(await deliver(), true);
     assert.equal(requests.length, started + 1);
     assertSigned(requests[started]!, queued.id, 'item.created', target.secret);
     assert.deepEqual((await deliveries()).find(({ id }) => id === queued.id), { ...queued, status: 'delivered', attempts: 2 });
@@ -226,7 +246,7 @@ test('outbound webhooks use SQLite and deliver signed HTTP requests', { timeout:
       'UPDATE outbound_deliveries SET lease_token = $2, lease_until = $3, attempts = 4 WHERE id = $1',
       [exhausted.id, randomUUID(), new Date(Date.now() - 1_000)],
     );
-    assert.equal(await deliverOne(db), true);
+    assert.equal(await deliver(), true);
     assert.equal(requests.length, started + 1);
     assert.deepEqual((await deliveries()).find(({ id }) => id === exhausted.id), { ...exhausted, status: 'failed', attempts: 4 });
     assert.equal((await request('/targets/' + target.id, 'DELETE')).status, 204);
@@ -238,20 +258,20 @@ test('outbound webhooks use SQLite and deliver signed HTTP requests', { timeout:
     const started = requests.length;
     const batch = async () => (await deliveries()).find(({ targetId }) => targetId === target.id)!;
     delete process.env.ALLOW_PRIVATE_WEBHOOKS;
-    assert.equal(await deliverOne(db), true);
+    assert.equal(await deliver(), true);
     assert.equal(requests.length, started);
     assert.equal((await batch()).status, 'pending');
     assert.equal((await batch()).attempts, 1);
-    assert.equal(await deliverOne(db), false);
+    assert.equal(await deliver(), false);
 
     process.env.ALLOW_PRIVATE_WEBHOOKS = 'true';
     const queued = await batch();
     for (let attempt = 2; attempt <= 4; attempt++) {
       await dueNow(queued.id);
-      assert.equal(await deliverOne(db), true);
+      assert.equal(await deliver(), true);
       assert.equal((await batch()).attempts, attempt);
       assert.equal((await batch()).status, attempt === 4 ? 'failed' : 'pending');
-      assert.equal(await deliverOne(db), false);
+      assert.equal(await deliver(), false);
     }
     const sent = requests.slice(started);
     assert.deepEqual(sent.map(({ url }) => url), ['/redirect', '/redirect', '/redirect']);
@@ -260,6 +280,58 @@ test('outbound webhooks use SQLite and deliver signed HTTP requests', { timeout:
       assertSigned(received, queued.id, 'item.created', target.secret);
     }
     await dueNow(queued.id);
-    assert.equal(await deliverOne(db), false);
+    assert.equal(await deliver(), false);
+    assert.equal((await request('/targets/' + target.id, 'DELETE')).status, 204);
   });
+
+  await t.test('both backends reclaim an expired lease and ignore the old HTTP result', { skip: !runner }, async () => {
+    const deliverNode = () => deliverOne(db);
+    for (const [firstWorker, secondWorker] of [[deliverNode, deliver], [deliver, deliverNode]] as const) {
+      const target = await createTarget({ url: origin + '/takeover', events: ['item.created'] });
+      await insertItem(first.tenantId, 'web');
+      const queued = (await deliveries()).find(({ targetId }) => targetId === target.id)!;
+      const start = requests.length;
+      const arrived = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      heldResponse = { onArrival: arrived.resolve, release: release.promise };
+      const inFlight = firstWorker();
+      try {
+        await Promise.race([arrived.promise, inFlight.then(() => assert.fail('POST did not reach the fixture'))]);
+        assert.equal(await secondWorker(), false);
+        await db.query('UPDATE outbound_deliveries SET lease_until = $3 WHERE tenant_id = $1 AND id = $2',
+          [first.tenantId, queued.id, new Date(Date.now() - 1_000)]);
+        const beforeRetry = Date.now();
+        assert.equal(await secondWorker(), true);
+        const afterRetry = Date.now();
+        release.resolve();
+        assert.equal(await inFlight, true);
+
+        const sent = requests.slice(start);
+        assert.equal(sent.length, 2);
+        assert.equal(sent[0]!.body, sent[1]!.body);
+        for (const received of sent) assertSigned(received, queued.id, queued.event, target.secret);
+        assert.deepEqual((await deliveries()).find(({ id }) => id === queued.id), { ...queued, status: 'pending', attempts: 2 });
+        const { rows: [retry] } = await db.query<{ available_at: Date }>(
+          'SELECT available_at FROM outbound_deliveries WHERE tenant_id = $1 AND id = $2', [first.tenantId, queued.id]);
+        assert.ok(retry && +retry.available_at >= beforeRetry + 4_000 && +retry.available_at <= afterRetry + 4_000);
+        assert.equal((await request('/targets/' + target.id, 'DELETE')).status, 204);
+      } finally {
+        release.resolve();
+        await inFlight;
+      }
+    }
+  });
+});
+
+test('idle outbound polling does not launch the Rust executable', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'snatch-outbound-idle-'));
+  const db = new Database(join(dir, 'snatch.db'));
+  t.after(async () => {
+    await db.end();
+    await rm(dir, { recursive: true, force: true });
+  });
+  await migrate(db);
+  const executable = join(dir, 'fail-if-launched');
+  await writeFile(executable, '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+  assert.equal(await deliverOne(db, createRustOutboundClaim(db, executable)), false);
 });
