@@ -26,7 +26,7 @@ use tokio_rustls::{
     rustls::{
         ClientConfig, RootCertStore,
         crypto::aws_lc_rs,
-        pki_types::{CertificateDer, ServerName},
+        pki_types::{CertificateDer, ServerName, TrustAnchor},
     },
 };
 use tokio_util::{io::StreamReader, task::AbortOnDropHandle};
@@ -82,6 +82,16 @@ impl HttpClient {
     pub fn new(roots: impl IntoIterator<Item = CertificateDer<'static>>) -> Self {
         let mut store = RootCertStore::empty();
         store.add_parsable_certificates(roots);
+        Self::with_root_store(store)
+    }
+
+    pub fn with_trust_anchors(roots: &[TrustAnchor<'static>]) -> Self {
+        Self::with_root_store(RootCertStore {
+            roots: roots.to_vec(),
+        })
+    }
+
+    fn with_root_store(store: RootCertStore) -> Self {
         let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions()
             .expect("AWS-LC supplies safe protocol versions")

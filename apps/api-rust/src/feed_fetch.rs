@@ -1,0 +1,257 @@
+use std::{collections::HashSet, env, net::IpAddr, sync::LazyLock, time::Duration};
+
+use axum::http::{HeaderMap, StatusCode, header};
+use snatch_article::{
+    feed_html,
+    feed_xml::{self, FEED_LIMIT, Feed},
+    transport::{HopResponse, HttpClient, PinnedRequest, ReadMethod, TransferBudget},
+};
+use tokio::{net::lookup_host, time::timeout};
+use url::{Host, Url};
+
+use crate::{items::trim_text, sources::Subscription};
+
+const SERVICE_HOSTS: [&str; 3] = ["app", "browser", "postgres"];
+const REDIRECT_LIMIT: usize = 8;
+const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+static CLIENT: LazyLock<HttpClient> =
+    LazyLock::new(|| HttpClient::with_trust_anchors(webpki_roots::TLS_SERVER_ROOTS));
+
+pub fn feed_url(value: &str, base: Option<&Url>) -> Option<Url> {
+    if trim_text(value).is_empty() || value.contains('\0') || value.encode_utf16().count() > 8192 {
+        return None;
+    }
+    let mut url = Url::options().base_url(base).parse(value).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    url.set_fragment(None);
+    (url.as_str().encode_utf16().count() <= 8192).then_some(url)
+}
+
+pub async fn discover(url: Url, api_port: u16) -> Option<Subscription> {
+    let transport = FeedTransport::new(api_port)?;
+    let (final_url, body) = transport.download(url.clone()).await?;
+    let (address, final_url, feed, page_title) = match feed_xml::parse_feed(&body) {
+        Ok(feed) => (url, final_url, feed, String::new()),
+        Err(_) => {
+            let (page_title, alternates) =
+                feed_html::page_metadata(&String::from_utf8_lossy(&body));
+            let alternate = alternates
+                .iter()
+                .find_map(|href| feed_url(href, Some(&final_url)))?;
+            if alternate == final_url {
+                return None;
+            }
+            let (final_url, body) = transport.download(alternate.clone()).await?;
+            let feed = feed_xml::parse_feed(&body).ok()?;
+            (alternate, final_url, feed, page_title)
+        }
+    };
+    let mut title = feed_html::feed_title(&feed.title_html);
+    if title.is_empty() {
+        title = page_title;
+    }
+    if title.is_empty()
+        && let Some(site) = site_url(&feed, &final_url)
+        && site != final_url
+        && let Some((_, body)) = transport.download(site).await
+    {
+        title = feed_html::page_metadata(&String::from_utf8_lossy(&body)).0;
+    }
+    if title.is_empty() {
+        title = final_url.host_str()?.to_owned();
+    }
+    Some(Subscription::discovered(address, title))
+}
+
+fn site_url(feed: &Feed, base: &Url) -> Option<Url> {
+    let mut bases = Vec::with_capacity(feed.bases.len());
+    for scope in &feed.bases {
+        let inherited = scope.parent.map_or(base, |index| &bases[index as usize]);
+        bases.push(feed_url(&scope.value, Some(inherited)).unwrap_or_else(|| inherited.clone()));
+    }
+    feed.links.iter().find_map(|link| {
+        let inherited = link.base.map_or(base, |index| &bases[index as usize]);
+        feed_url(&link.value, Some(inherited))
+    })
+}
+
+struct FeedTransport {
+    own_addresses: HashSet<IpAddr>,
+    browser_host: String,
+    browser_port: u16,
+    api_port: u16,
+    node_port: Option<u16>,
+    allow_private: bool,
+}
+
+impl FeedTransport {
+    fn new(api_port: u16) -> Option<Self> {
+        let browser = env::var("BROWSER_URL")
+            .ok()
+            .filter(|value| !value.is_empty());
+        let browser = Url::parse(browser.as_deref().unwrap_or("ws://browser:3001/")).ok()?;
+        Some(Self {
+            own_addresses: if_addrs::get_if_addrs()
+                .ok()?
+                .into_iter()
+                .filter(|interface| !interface.is_loopback())
+                .map(|interface| interface.ip().to_canonical())
+                .collect(),
+            browser_host: browser
+                .host()?
+                .to_string()
+                .trim_matches(['[', ']'])
+                .to_owned(),
+            browser_port: browser.port().unwrap_or(if browser.scheme() == "wss" {
+                443
+            } else {
+                80
+            }),
+            api_port,
+            node_port: env::var("PORT").ok().and_then(|port| port.parse().ok()),
+            allow_private: env::var("ALLOW_PRIVATE_FETCH").as_deref() == Ok("true"),
+        })
+    }
+
+    async fn download(&self, url: Url) -> Option<(Url, Vec<u8>)> {
+        timeout(FETCH_TIMEOUT, self.follow(url)).await.ok()?
+    }
+
+    async fn follow(&self, mut url: Url) -> Option<(Url, Vec<u8>)> {
+        let budget = TransferBudget::new(FEED_LIMIT);
+        let mut service_addresses = None;
+        for redirects in 0..=REDIRECT_LIMIT {
+            let (host, port) = (url.host()?, url.port_or_known_default()?);
+            let name = url.host_str()?.trim_matches(['[', ']']);
+            if SERVICE_HOSTS.contains(&name.strip_suffix('.').unwrap_or(name))
+                || (name == self.browser_host && port == self.browser_port)
+            {
+                return None;
+            }
+            let mut addresses = match host {
+                Host::Ipv4(ip) => vec![ip.into()],
+                Host::Ipv6(ip) => vec![ip.into()],
+                Host::Domain(name) => resolve(name, port).await?,
+            };
+            if self.allow_private && service_addresses.is_none() {
+                let mut services = HashSet::new();
+                for host in SERVICE_HOSTS
+                    .into_iter()
+                    .chain([self.browser_host.as_str()])
+                {
+                    services.extend(
+                        resolve(host, 0)
+                            .await
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|ip| ip.to_canonical()),
+                    );
+                }
+                service_addresses = Some(services);
+            }
+            if addresses.is_empty()
+                || addresses.iter().any(|&ip| {
+                    let ip = ip.to_canonical();
+                    self.own_addresses.contains(&ip)
+                        || (!self.allow_private && !is_public(ip))
+                        || (service_addresses
+                            .as_ref()
+                            .is_some_and(|services| services.contains(&ip))
+                            && (!ip.is_loopback() || port == self.browser_port))
+                        || (ip.is_loopback()
+                            && (port == 3000
+                                || port == self.api_port
+                                || self.node_port == Some(port)))
+                })
+            {
+                return None;
+            }
+            addresses.truncate(4);
+            let HopResponse {
+                status,
+                headers,
+                body,
+            } = CLIENT
+                .read(
+                    PinnedRequest {
+                        url: url.clone(),
+                        addresses,
+                        method: ReadMethod::Get,
+                        headers: HeaderMap::new(),
+                        limit: FEED_LIMIT,
+                    },
+                    &budget,
+                )
+                .await
+                .ok()?;
+            if status == StatusCode::OK {
+                return Some((url, body));
+            }
+            if redirects == REDIRECT_LIMIT
+                || !matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+            {
+                return None;
+            }
+            let location = headers.get(header::LOCATION)?.as_bytes();
+            if location.is_empty() {
+                return None;
+            }
+            let location: String = location.iter().copied().map(char::from).collect();
+            url = feed_url(&location, Some(&url))?;
+        }
+        None
+    }
+}
+
+async fn resolve(host: &str, port: u16) -> Option<Vec<IpAddr>> {
+    if let Ok(ip) = host.parse() {
+        return Some(vec![ip]);
+    }
+    Some(
+        lookup_host((host, port))
+            .await
+            .ok()?
+            .map(|address| address.ip())
+            .collect(),
+    )
+}
+
+fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            !matches!(
+                (a, b, c),
+                (0 | 10 | 127 | 224..=255, _, _)
+                    | (100, 64..=127, _)
+                    | (169, 254, _)
+                    | (172, 16..=31, _)
+                    | (192, 168, _)
+                    | (192, 0, 0 | 2)
+                    | (192, 88, 99)
+                    | (192, 31, 196)
+                    | (192, 52, 193)
+                    | (192, 175, 48)
+                    | (198, 18 | 19, _)
+                    | (198, 51, 100)
+                    | (203, 0, 113)
+            )
+        }
+        IpAddr::V6(ip) => {
+            let [a, b, c, ..] = ip.segments();
+            matches!(a, 0x2000..=0x3fff)
+                && !matches!(
+                    (a, b, c),
+                    (0x2001, 0..=0x1ff | 0xdb8, _)
+                        | (0x2002, _, _)
+                        | (0x2620, 0x4f, 0x8000)
+                        | (0x3fff, 0..=0xfff, _)
+                )
+        }
+    }
+}

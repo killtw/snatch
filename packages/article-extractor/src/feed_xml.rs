@@ -6,7 +6,7 @@ use std::{
 
 use xmlparser::{ElementEnd, Token, Tokenizer};
 
-const FEED_LIMIT: usize = 2 * 1024 * 1024;
+pub const FEED_LIMIT: usize = 2 * 1024 * 1024;
 const OPML_LIMIT: usize = 512 * 1024;
 const ATOM: &str = "http://www.w3.org/2005/Atom";
 const RSS1: &str = "http://purl.org/rss/1.0/";

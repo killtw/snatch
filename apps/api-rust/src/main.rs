@@ -1,3 +1,4 @@
+mod feed_fetch;
 mod http;
 mod items;
 mod sources;
@@ -64,11 +65,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
-    println!(
-        "Snatch Rust API listening on http://{}",
-        listener.local_addr()?
-    );
-    axum::serve(listener, http::app(root, auth))
+    let address = listener.local_addr()?;
+    println!("Snatch Rust API listening on http://{}", address);
+    axum::serve(listener, http::app(root, auth, address.port()))
         .with_graceful_shutdown(async move {
             tokio::select! {
                 _ = terminate.recv() => {},

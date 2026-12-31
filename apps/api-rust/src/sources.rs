@@ -3,7 +3,9 @@ use std::collections::HashSet;
 use rusqlite::{Connection, OptionalExtension, Row, params, types::ValueRef};
 use serde_json::{Value, json};
 use snatch_article::feed_xml::{self, Outline, ParseError};
+use url::Url;
 
+use crate::feed_fetch::feed_url;
 use crate::items::{article_url, filter_text, trim_text};
 
 const FIELDS: &str = "id, kind, address, title, auto_inbox, fetch_full_content";
@@ -11,6 +13,50 @@ const FIELDS: &str = "id, kind, address, title, auto_inbox, fetch_full_content";
 pub struct Subscription {
     address: String,
     title: String,
+    custom_title: bool,
+}
+
+impl Subscription {
+    pub fn discovered(url: Url, title: String) -> Self {
+        Self {
+            address: url.into(),
+            title,
+            custom_title: false,
+        }
+    }
+}
+
+pub enum SubscribeInput {
+    Custom(Subscription),
+    Discover(Url),
+}
+
+impl SubscribeInput {
+    pub fn parse(input: &Value) -> Option<Self> {
+        let input = input.as_object()?;
+        if input
+            .keys()
+            .any(|key| !matches!(key.as_str(), "url" | "title"))
+        {
+            return None;
+        }
+        let url = feed_url(input.get("url")?.as_str()?, None)?;
+        match input.get("title") {
+            None => Some(Self::Discover(url)),
+            Some(title) => Some(Self::Custom(Subscription {
+                address: url.into(),
+                title: filter_text(title.as_str()?, 1, 512)?.to_owned(),
+                custom_title: true,
+            })),
+        }
+    }
+
+    pub fn address(&self) -> &str {
+        match self {
+            Self::Custom(subscription) => &subscription.address,
+            Self::Discover(url) => url.as_str(),
+        }
+    }
 }
 
 pub struct SourcePatch<'a> {
@@ -121,41 +167,58 @@ pub fn parse_opml(body: &[u8]) -> Result<Vec<Subscription>, ParseError> {
                     })
                     .flatten()
                     .collect();
-                Some(Subscription { address, title })
+                Some(Subscription {
+                    address,
+                    title,
+                    custom_title: false,
+                })
             },
         )
         .collect())
 }
 
-pub fn import_subscriptions(
+pub fn subscribed(conn: &Connection, tenant_id: &str, address: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sources WHERE tenant_id = ?1 AND kind = 'rss' AND address = ?2)",
+        params![tenant_id, address],
+        |row| row.get(0),
+    )
+}
+
+pub fn add_subscriptions(
     conn: &mut Connection,
     tenant_id: &str,
     subscriptions: &[Subscription],
-) -> rusqlite::Result<usize> {
+) -> rusqlite::Result<Vec<Value>> {
     let tx = conn.transaction()?;
-    let mut imported = 0;
+    let mut added = Vec::new();
     {
-        let mut insert = tx.prepare(
-            "INSERT INTO sources (tenant_id, kind, address, title) VALUES (?1, 'rss', ?2, ?3)
-             ON CONFLICT (tenant_id, kind, address) DO NOTHING RETURNING id",
-        )?;
+        let mut insert = tx.prepare(&format!(
+            "INSERT INTO sources (tenant_id, kind, address, title, title_is_custom) VALUES (?1, 'rss', ?2, ?3, ?4)
+             ON CONFLICT (tenant_id, kind, address) DO NOTHING RETURNING {FIELDS}"
+        ))?;
         let mut schedule =
             tx.prepare("INSERT INTO rss_polls (tenant_id, source_id) VALUES (?1, ?2)")?;
         for subscription in subscriptions {
-            let id = insert
+            let source = insert
                 .query_row(
-                    params![tenant_id, subscription.address, subscription.title],
-                    |row| row.get::<_, String>(0),
+                    params![
+                        tenant_id,
+                        subscription.address,
+                        subscription.title,
+                        subscription.custom_title
+                    ],
+                    |row| Ok((row.get::<_, String>(0)?, source_row(row)?)),
                 )
                 .optional()?;
-            if let Some(id) = id {
+            if let Some((id, source)) = source {
                 schedule.execute(params![tenant_id, id])?;
-                imported += 1;
+                added.push(source);
             }
         }
     }
     tx.commit()?;
-    Ok(imported)
+    Ok(added)
 }
 
 pub fn unsubscribe(conn: &Connection, tenant_id: &str, id: &str) -> rusqlite::Result<bool> {

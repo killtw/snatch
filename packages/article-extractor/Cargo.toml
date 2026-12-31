@@ -16,6 +16,7 @@ async-compression = { version = "0.4", features = ["tokio", "brotli", "gzip", "z
 dom_smoothie = "0.20.0"
 futures-util = { version = "0.3", default-features = false }
 htmd = "0.8.1"
+html5ever = "0.40"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }

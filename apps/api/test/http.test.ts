@@ -3,12 +3,12 @@ import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
-import { request } from 'node:http';
+import { createServer, request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test, { type TestContext } from 'node:test';
-import { gunzipSync, inflateSync } from 'node:zlib';
+import { gzipSync, gunzipSync, inflateSync } from 'node:zlib';
 import { serve } from '@hono/node-server';
 import { Hono } from 'hono';
 import { createApp } from '../src/app.js';
@@ -1204,6 +1204,146 @@ test('Rust and Node share OPML import validation and tenant-scoped polling', { s
     assert.deepEqual((await polls()).rows, initial);
     assert.equal((await db.query('SELECT id FROM sources')).rowCount, initial.length);
   }
+});
+
+test('Rust and Node share feed subscription discovery and write rules', { skip: !rustBinary, timeout: 30_000 }, async (t) => {
+  const root = await readerRoot(t);
+  const data = await mkdtemp(join(tmpdir(), 'snatch-http-subscribe-'));
+  const path = join(data, 'test.db');
+  const db = new Database(path);
+  t.after(async () => {
+    await db.end();
+    await rm(data, { recursive: true, force: true });
+  });
+  await migrate(db);
+  const reader = await signup(db, { email: 'reader@example.test', password: 'synthetic test password' });
+  const other = await signup(db, { email: 'other@example.test', password: 'synthetic test password' });
+  assert.ok(reader && other);
+  const member = { Cookie: ['snatch_session', await createSession(db, reader)].join('=') };
+  const write = { Authorization: 'Bearer ' + (await createToken(db, other.tenantId, 'writer', 'read_write')).token };
+  const read = { Authorization: 'Bearer ' + (await createToken(db, reader.tenantId, 'reader', 'read_only')).token };
+  const node = await startNodeListener(t, root, db, { singleUser: false, autoLogin: false, allowSignup: false });
+  const env = { SNATCH_RUST_API_DATABASE_PATH: path, SINGLE_USER_MODE: 'false', BROWSER_URL: 'ws://127.0.0.1:3001/' };
+  const { port: rust } = await startRustListener(t, root, { ...env, SNATCH_RUST_API_DATABASE_WRITE: 'true', ALLOW_PRIVATE_FETCH: 'true' });
+  const { port: publicOnly } = await startRustListener(t, root, { ...env, SNATCH_RUST_API_DATABASE_WRITE: 'true' });
+  const { port: readOnly } = await startRustListener(t, root, env);
+  const hits: string[] = [];
+  const rss = (title: string) => '<rss version="2.0"><channel>' + title + '</channel></rss>';
+  const server = createServer((req, res) => {
+    const url = new URL(req.url!, 'http://127.0.0.1');
+    hits.push(url.pathname);
+    const redirect = (location: string) => res.writeHead(302, { Location: location }).end();
+    switch (url.pathname) {
+      case '/direct': return redirect('/rss');
+      case '/rss': return res.end(rss('<title><![CDATA[ <b>RSS &amp; Notes</b><script>hidden</script> ]]></title>'));
+      case '/page': return redirect('/blog/index');
+      case '/blog/index': return res.end('<title> Page &amp; Notes </title><base href="/wrong/">' +
+        '<link rel="alternate" type="application/rss+xml" href="ftp://127.0.0.1/feed">' +
+        '<link rel="next ALTERNATE" type=" Application/Atom+XML ; charset=utf-8" href="atom#fragment">');
+      case '/blog/atom': return redirect('/atom');
+      case '/atom': return res.end('<feed xmlns="http://www.w3.org/2005/Atom"/>');
+      case '/site-title': return res.end('<feed xmlns="http://www.w3.org/2005/Atom" xml:base="/blog/">' +
+        '<link rel="self" href="/site-title"/><link href="index"/></feed>');
+      case '/long-title': return res.end(rss('<title>' + '\u{1FAB4}'.repeat(512) + ' trailing</title>'));
+      case '/host-title': return res.end(rss('<link>/missing</link>'));
+      case '/blocked-redirect': return redirect('http://127.0.0.1:3000/feed');
+      case '/own-api': return redirect('http://127.0.0.1:' + rust + '/api/health');
+      case '/loop': return redirect('/loop');
+      case '/large': return res.writeHead(200, { 'Content-Encoding': 'gzip' })
+        .end(gzipSync(rss('<title>' + 'a'.repeat(2 * 1024 * 1024) + '</title>')));
+      case '/body-alternate': return res.end('<body><link rel="alternate" type="application/rss+xml" href="/rss">');
+      default: return res.writeHead(404).end();
+    }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const origin = 'http://127.0.0.1:' + address.port;
+  const privateBefore = process.env.ALLOW_PRIVATE_FETCH;
+  const browserBefore = process.env.BROWSER_URL;
+  process.env.ALLOW_PRIVATE_FETCH = 'true';
+  process.env.BROWSER_URL = env.BROWSER_URL;
+  t.after(() => {
+    if (privateBefore === undefined) delete process.env.ALLOW_PRIVATE_FETCH;
+    else process.env.ALLOW_PRIVATE_FETCH = privateBefore;
+    if (browserBefore === undefined) delete process.env.BROWSER_URL;
+    else process.env.BROWSER_URL = browserBefore;
+  });
+  const json = { 'Content-Type': 'Application/JSON; charset=utf-8' };
+  const post = (port: number, body: unknown, headers: RequestOptions['headers'], endpoint = '/api/feeds') =>
+    getResponse(port, endpoint, { method: 'POST', headers, body: typeof body === 'string' ? body : JSON.stringify(body) });
+  function check(response: HttpResponse, status: number, expected?: unknown) {
+    assert.equal(response.status, status, response.body.slice(0, 200));
+    assert.equal(response.headers.get('Cache-Control'), 'no-store');
+    assert.equal(response.headers.get('Content-Type')?.split(';')[0], 'application/json');
+    const body = JSON.parse(response.body);
+    if (expected !== undefined) assert.deepEqual(body, expected);
+    return body;
+  }
+  const invalid = { error: 'Enter an HTTP or HTTPS feed URL without credentials' };
+  const duplicate = { error: 'Feed is already subscribed' };
+  const unavailable = { error: 'Unable to find an RSS or Atom feed at this URL' };
+  const missing = { error: 'API endpoint not found' };
+  const custom = { url: ' HTTP://127.0.0.1:' + address.port + '/custom#initial ', title: '  Custom name  ' };
+  check(await post(readOnly, custom, { ...member, ...json }), 404, missing);
+  check(await post(publicOnly, { url: origin + '/rss' }, { ...member, ...json }), 422, unavailable);
+  assert.equal(hits.length, 0);
+
+  const expected: { tenant: string; id: string; address: string; custom: boolean }[] = [];
+  function created(response: HttpResponse, tenant: string, address: string, title: string, custom = false) {
+    const { id, ...source } = check(response, 201);
+    assert.match(id, /^[0-9a-f-]{36}$/);
+    assert.deepEqual(source, { kind: 'rss', address, title, autoInbox: false, fetchFullContent: false });
+    expected.push({ tenant, id, address, custom });
+  }
+  for (const [port, auth, tenant] of [[node, member, reader.tenantId], [rust, write, other.tenantId]] as const) {
+    const headers = { ...auth, ...json };
+    check(await post(port, custom, json), 401, { error: 'Authentication required' });
+    check(await post(port, custom, { ...read, ...json }), 403, { error: 'Insufficient permission' });
+    check(await post(port, custom, { ...headers, Origin: 'https://foreign.example.test' }), 403, { error: 'Cross-origin request' });
+    check(await post(port, custom, headers, '/api/sources'), 404, missing);
+    check(await post(port, custom, auth), 400, invalid);
+    for (const body of ['{', [], {}, { ...custom, extra: true }, { ...custom, title: null }, { ...custom, title: ' ' },
+      { ...custom, title: '\u{1FAB4}'.repeat(513) }, { ...custom, title: 'bad\u0000title' },
+      { url: '/rss' }, { url: 'ftp://127.0.0.1/rss' }, { url: 'http://fixture@127.0.0.1/rss' },
+      { url: origin + '/\u0000rss' }, { url: origin + '/' + '\u{1FAB4}'.repeat(800) }]) {
+      check(await post(port, body, headers), 400, invalid);
+    }
+    const before: number = hits.length;
+    created(await post(port, custom, headers), tenant, origin + '/custom', 'Custom name', true);
+    check(await post(port, { url: origin + '/custom#duplicate' }, headers), 409, duplicate);
+    assert.equal(hits.length, before);
+    created(await post(port, { url: origin + '/direct#entry' }, headers), tenant, origin + '/direct', 'RSS & Notes');
+    created(await post(port, { url: origin + '/page' }, headers), tenant, origin + '/blog/atom', 'Page & Notes');
+    check(await post(port, { url: origin + '/page' }, headers), 409, duplicate);
+    created(await post(port, { url: origin + '/site-title' }, headers), tenant, origin + '/site-title', 'Page & Notes');
+    created(await post(port, { url: origin + '/host-title' }, headers), tenant, origin + '/host-title', '127.0.0.1');
+    created(await post(port, { url: origin + '/long-title' }, headers), tenant, origin + '/long-title', '\u{1FAB4}'.repeat(512));
+    for (const path of ['/missing', '/body-alternate', '/loop', '/blocked-redirect', '/large']) {
+      check(await post(port, { url: origin + path }, headers), 422, unavailable);
+    }
+  }
+  check(await post(rust, { url: origin + '/own-api' }, { ...member, ...json }), 422, unavailable);
+
+  const raceUrl = origin + '/race';
+  const race = await Promise.all([node, rust, rust].map(port => post(port, { url: raceUrl, title: 'Race' }, { ...member, ...json })));
+  assert.deepEqual(race.map(result => result.status).sort(), [201, 409, 409]);
+  for (const response of race) {
+    if (response.status === 201) created(response, reader.tenantId, raceUrl, 'Race', true);
+    else check(response, 409, duplicate);
+  }
+  await db.query("CREATE TRIGGER reject_subscription_poll BEFORE INSERT ON rss_polls BEGIN SELECT RAISE(ABORT, 'fixture failure'); END");
+  for (const port of [node, rust]) {
+    check(await post(port, { url: origin + '/rollback', title: 'Rollback' }, { ...member, ...json }), 500, { error: 'Internal server error' });
+  }
+  const rows = await db.query<(typeof expected)[number] & { failures: number; due: number }>(
+    'SELECT s.tenant_id AS tenant, s.id, s.address, s.title_is_custom AS custom, p.failures, ' +
+    "p.available_at <= strftime('%Y-%m-%dT%H:%M:%f000Z', 'now') AS due " +
+    'FROM sources s LEFT JOIN rss_polls p ON p.tenant_id = s.tenant_id AND p.source_id = s.id');
+  const byId = (a: { id: string }, b: { id: string }) => a.id.localeCompare(b.id);
+  assert.deepEqual(rows.rows.sort(byId), expected.map(source => ({ ...source, failures: 0, due: 1 })).sort(byId));
 });
 
 test('Rust requires an explicit existing development SQLite file', { skip: !rustBinary, timeout: 10_000 }, async (t) => {

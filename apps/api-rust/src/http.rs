@@ -23,7 +23,7 @@ use url::Url;
 use crate::items::{
     self, ItemPatch, ItemQuery, MarkReadScope, decode_component, filter_text, parse_id,
 };
-use crate::sources::{self, SourcePatch};
+use crate::sources::{self, SourcePatch, SubscribeInput};
 
 static VITE_ASSET: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/assets/[^/]+-[A-Za-z0-9_-]{8}\.[^/.]+$").unwrap());
@@ -79,6 +79,7 @@ enum SourceRoute {
     List,
     ExportOpml,
     ImportOpml,
+    Subscribe,
     Patch(String),
     Unsubscribe(String),
 }
@@ -94,6 +95,9 @@ impl SourceRoute {
         }
         match (request.method(), id) {
             (&Method::GET | &Method::HEAD, "") if !rest.ends_with('/') => Some(Self::List),
+            (&Method::POST, "") if resource == "feeds" && can_write && !rest.ends_with('/') => {
+                Some(Self::Subscribe)
+            }
             (&Method::GET | &Method::HEAD, id)
                 if resource == "feeds" && decode_component(id) == "opml" =>
             {
@@ -185,12 +189,17 @@ impl ItemRead {
 struct AppState {
     root: PathBuf,
     auth: Option<Auth>,
+    api_port: u16,
 }
 
-pub fn app(root: PathBuf, auth: Option<Auth>) -> Router {
+pub fn app(root: PathBuf, auth: Option<Auth>, api_port: u16) -> Router {
     Router::new()
         .fallback(dispatch)
-        .with_state(AppState { root, auth })
+        .with_state(AppState {
+            root,
+            auth,
+            api_port,
+        })
         .layer(CompressionLayer::new().compress_when(compressible))
         .layer(middleware::from_fn(
             async |mut request: Request, next: Next| {
@@ -211,7 +220,7 @@ async fn dispatch(State(state): State<AppState>, request: Request) -> Response {
         .split(['/', '\\'])
         .next();
     let mut response = match namespace {
-        Some("api") => api(state.auth, request).await,
+        Some("api") => api(state.auth, state.api_port, request).await,
         Some("mcp") => mcp_unavailable(),
         _ if request.method() == Method::GET || head => reader(&state.root, request).await,
         _ => not_found(),
@@ -226,7 +235,7 @@ async fn dispatch(State(state): State<AppState>, request: Request) -> Response {
     response
 }
 
-async fn api(auth: Option<Auth>, request: Request) -> Response {
+async fn api(auth: Option<Auth>, api_port: u16, request: Request) -> Response {
     let response = if !matches!(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS
@@ -253,7 +262,7 @@ async fn api(auth: Option<Auth>, request: Request) -> Response {
     } else if let Some(auth) = auth.as_ref()
         && let Some(route) = SourceRoute::from_request(&request, auth.can_write())
     {
-        source_request(auth.clone(), route, request).await
+        source_request(auth.clone(), route, request, api_port).await
     } else if matches!(*request.method(), Method::GET | Method::HEAD)
         && let Some(auth) = auth.as_ref()
         && let Some(route) = ItemRead::from_path(request.uri().path())
@@ -279,8 +288,14 @@ async fn api(auth: Option<Auth>, request: Request) -> Response {
     no_store(response)
 }
 
-async fn source_request(auth: Auth, route: SourceRoute, request: Request) -> Response {
+async fn source_request(
+    auth: Auth,
+    route: SourceRoute,
+    request: Request,
+    api_port: u16,
+) -> Response {
     const INVALID: &str = "Invalid source update";
+    const INVALID_SUBSCRIPTION: &str = "Enter an HTTP or HTTPS feed URL without credentials";
     let (parts, body) = request.into_parts();
     let content_length = parts
         .headers
@@ -296,29 +311,52 @@ async fn source_request(auth: Auth, route: SourceRoute, request: Request) -> Res
     } else {
         match to_bytes(body, API_BODY_LIMIT).await {
             Ok(body) => body,
-            Err(error) => return body_error(&error, INVALID),
+            Err(error) => {
+                return body_error(
+                    &error,
+                    if matches!(route, SourceRoute::Subscribe) {
+                        INVALID_SUBSCRIPTION
+                    } else {
+                        INVALID
+                    },
+                );
+            }
         }
     };
-    tokio::task::spawn_blocking(move || {
-        let actor = match auth.authenticate(&parts.headers) {
-            Ok(Some(actor)) => actor,
-            Ok(None) => return api_error(StatusCode::UNAUTHORIZED, "Authentication required"),
-            Err(_) => return internal_error(),
+    let actor = match tokio::task::spawn_blocking({
+        let auth = auth.clone();
+        let headers = parts.headers.clone();
+        move || auth.authenticate(&headers)
+    })
+    .await
+    {
+        Ok(Ok(Some(actor))) => actor,
+        Ok(Ok(None)) => return api_error(StatusCode::UNAUTHORIZED, "Authentication required"),
+        _ => return internal_error(),
+    };
+    if !matches!(route, SourceRoute::List | SourceRoute::ExportOpml)
+        && matches!(
+            actor,
+            Actor::Token {
+                scope: Scope::ReadOnly,
+                ..
+            }
+        )
+    {
+        return api_error(StatusCode::FORBIDDEN, "Insufficient permission");
+    }
+    if matches!(route, SourceRoute::Subscribe) {
+        let input = is_json(&parts.headers).then(|| parse_json(&body)).flatten();
+        let Some(input) = input.as_ref().and_then(SubscribeInput::parse) else {
+            return api_error(StatusCode::BAD_REQUEST, INVALID_SUBSCRIPTION);
         };
+        return subscribe_feed(auth, actor, input, api_port).await;
+    }
+    tokio::task::spawn_blocking(move || {
         let tenant_id = actor.tenant_id();
-        if !matches!(route, SourceRoute::List | SourceRoute::ExportOpml)
-            && matches!(
-                actor,
-                Actor::Token {
-                    scope: Scope::ReadOnly,
-                    ..
-                }
-            )
-        {
-            return api_error(StatusCode::FORBIDDEN, "Insufficient permission");
-        }
         let not_found = || api_error(StatusCode::NOT_FOUND, "Source not found");
         match route {
+            SourceRoute::Subscribe => unreachable!(),
             SourceRoute::List => match auth
                 .read_connection()
                 .and_then(|conn| sources::list(&conn, tenant_id))
@@ -360,13 +398,13 @@ async fn source_request(auth: Auth, route: SourceRoute, request: Request) -> Res
                     return api_error(StatusCode::BAD_REQUEST, "Invalid OPML document");
                 };
                 match auth.write_connection().and_then(|mut conn| {
-                    Ok(sources::import_subscriptions(
+                    Ok(sources::add_subscriptions(
                         &mut conn,
                         tenant_id,
                         &subscriptions,
                     )?)
                 }) {
-                    Ok(imported) => Json(json!({ "imported": imported })).into_response(),
+                    Ok(added) => Json(json!({ "imported": added.len() })).into_response(),
                     Err(_) => internal_error(),
                 }
             }
@@ -404,6 +442,51 @@ async fn source_request(auth: Auth, route: SourceRoute, request: Request) -> Res
     })
     .await
     .unwrap_or_else(|_| internal_error())
+}
+
+async fn subscribe_feed(
+    auth: Auth,
+    actor: Actor,
+    input: SubscribeInput,
+    api_port: u16,
+) -> Response {
+    let conflict = || api_error(StatusCode::CONFLICT, "Feed is already subscribed");
+    let tenant_id = actor.tenant_id().to_owned();
+    let address = input.address().to_owned();
+    match tokio::task::spawn_blocking({
+        let auth = auth.clone();
+        let tenant_id = tenant_id.clone();
+        move || sources::subscribed(&auth.read_connection()?, &tenant_id, &address)
+    })
+    .await
+    {
+        Ok(Ok(true)) => return conflict(),
+        Ok(Ok(false)) => {}
+        _ => return internal_error(),
+    }
+    let subscription = match input {
+        SubscribeInput::Custom(subscription) => subscription,
+        SubscribeInput::Discover(url) => match crate::feed_fetch::discover(url, api_port).await {
+            Some(subscription) => subscription,
+            None => {
+                return api_error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Unable to find an RSS or Atom feed at this URL",
+                );
+            }
+        },
+    };
+    match tokio::task::spawn_blocking(move || {
+        auth.write_connection().and_then(|mut conn| {
+            Ok(sources::add_subscriptions(&mut conn, &tenant_id, &[subscription])?.pop())
+        })
+    })
+    .await
+    {
+        Ok(Ok(Some(source))) => (StatusCode::CREATED, Json(source)).into_response(),
+        Ok(Ok(None)) => conflict(),
+        _ => internal_error(),
+    }
 }
 
 async fn item_read(auth: Auth, route: ItemRead, request: Request) -> Response {

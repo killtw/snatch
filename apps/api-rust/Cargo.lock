@@ -748,6 +748,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "if-addrs"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0a05c691e1fae256cf7013d99dad472dc52d5543322761f83ec8d47eab40d2b"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1326,6 +1336,7 @@ dependencies = [
  "axum",
  "data-encoding",
  "http-body-util",
+ "if-addrs",
  "percent-encoding",
  "pkg-config",
  "regex",
@@ -1340,6 +1351,7 @@ dependencies = [
  "tower-http",
  "unicode-segmentation",
  "url",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -1351,6 +1363,7 @@ dependencies = [
  "dom_smoothie",
  "futures-util",
  "htmd",
+ "html5ever",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -1783,6 +1796,15 @@ dependencies = [
  "phf_codegen",
  "string_cache",
  "string_cache_codegen",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
+dependencies = [
+ "rustls-pki-types",
 ]
 
 [[package]]

@@ -7,6 +7,7 @@ use htmd::{
 };
 use url::Url;
 
+pub mod feed_html;
 pub mod feed_xml;
 pub mod transport;
 
