@@ -1,6 +1,6 @@
 use std::{
     path::{Path, PathBuf},
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
 };
 
 use axum::{
@@ -17,12 +17,13 @@ use serde_json::{Value, json};
 use snatch_api::auth::{
     Actor, Auth, SESSION_COOKIE, SESSION_LIFETIME, Scope, TokenSummary, validate_credentials,
 };
-use tokio::sync::Semaphore;
+use tokio::{io::AsyncReadExt, sync::Semaphore};
+use tokio_util::io::ReaderStream;
 use tower::ServiceExt;
 use tower_http::{compression::CompressionLayer, services::ServeFile};
 use url::Url;
 
-use crate::books::{self, Progress, ProgressUpdate};
+use crate::books::{self, AssetVariant, BookStorage, Progress, ProgressUpdate};
 use crate::email::{Email, EmailConfig, MailgunDelivery, MailgunForm, StoreEmail};
 
 use crate::items::{
@@ -215,6 +216,7 @@ impl ItemRead {
 
 enum BookRoute {
     Detail(String),
+    Asset(String, AssetVariant),
     Progress(String),
 }
 
@@ -228,6 +230,14 @@ impl BookRoute {
         match (request.method(), id.split_once('/')) {
             (&Method::GET | &Method::HEAD, None) if !id.is_empty() => {
                 Some(Self::Detail(decode_component(id).into_owned()))
+            }
+            (&Method::GET | &Method::HEAD, Some((id, action))) if !id.is_empty() => {
+                let variant = match decode_component(action).as_ref() {
+                    "file" => AssetVariant::Original,
+                    "cover" => AssetVariant::Cover,
+                    _ => return None,
+                };
+                Some(Self::Asset(decode_component(id).into_owned(), variant))
             }
             (&Method::PATCH, Some((id, action)))
                 if can_write && !id.is_empty() && decode_component(action) == "progress" =>
@@ -245,9 +255,16 @@ struct AppState {
     auth: Option<Auth>,
     api_port: u16,
     email: EmailConfig,
+    book_storage: Option<Arc<BookStorage>>,
 }
 
-pub fn app(root: PathBuf, auth: Option<Auth>, api_port: u16, email: EmailConfig) -> Router {
+pub fn app(
+    root: PathBuf,
+    auth: Option<Auth>,
+    api_port: u16,
+    email: EmailConfig,
+    book_storage: Option<Arc<BookStorage>>,
+) -> Router {
     Router::new()
         .fallback(dispatch)
         .with_state(AppState {
@@ -255,6 +272,7 @@ pub fn app(root: PathBuf, auth: Option<Auth>, api_port: u16, email: EmailConfig)
             auth,
             api_port,
             email,
+            book_storage,
         })
         .layer(CompressionLayer::new().compress_when(compressible))
         .layer(middleware::from_fn(
@@ -276,7 +294,16 @@ async fn dispatch(State(state): State<AppState>, request: Request) -> Response {
         .split(['/', '\\'])
         .next();
     let mut response = match namespace {
-        Some("api") => api(state.auth, state.api_port, state.email, request).await,
+        Some("api") => {
+            api(
+                state.auth,
+                state.api_port,
+                state.email,
+                state.book_storage,
+                request,
+            )
+            .await
+        }
         Some("mcp") => mcp_unavailable(),
         _ if request.method() == Method::GET || head => reader(&state.root, request).await,
         _ => not_found(),
@@ -291,7 +318,13 @@ async fn dispatch(State(state): State<AppState>, request: Request) -> Response {
     response
 }
 
-async fn api(auth: Option<Auth>, api_port: u16, email: EmailConfig, request: Request) -> Response {
+async fn api(
+    auth: Option<Auth>,
+    api_port: u16,
+    email: EmailConfig,
+    book_storage: Option<Arc<BookStorage>>,
+    request: Request,
+) -> Response {
     let response = if !matches!(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS
@@ -334,7 +367,7 @@ async fn api(auth: Option<Auth>, api_port: u16, email: EmailConfig, request: Req
     } else if let Some(auth) = auth.as_ref()
         && let Some(route) = BookRoute::from_request(&request, auth.can_write())
     {
-        book_request(auth.clone(), route, request).await
+        book_request(auth.clone(), route, book_storage, request).await
     } else if matches!(*request.method(), Method::GET | Method::HEAD)
         && let Some(auth) = auth.as_ref()
         && let Some(route) = ItemRead::from_path(request.uri().path())
@@ -744,7 +777,12 @@ async fn subscribe_feed(
     }
 }
 
-async fn book_request(auth: Auth, route: BookRoute, request: Request) -> Response {
+async fn book_request(
+    auth: Auth,
+    route: BookRoute,
+    storage: Option<Arc<BookStorage>>,
+    request: Request,
+) -> Response {
     const INVALID: &str = "Invalid book progress";
     let (parts, body) = request.into_parts();
     let body = if matches!(route, BookRoute::Progress(_)) {
@@ -784,6 +822,49 @@ async fn book_request(auth: Auth, route: BookRoute, request: Request) -> Respons
                     Ok(None) => not_found(),
                     Err(_) => internal_error(),
                 }
+            }
+            BookRoute::Asset(id, variant) => {
+                let (Some(id), Some(storage)) = (parse_id(&id), storage) else {
+                    return not_found();
+                };
+                let asset = match auth
+                    .read_connection()
+                    .and_then(|conn| books::get(&conn, tenant_id, &id))
+                {
+                    Ok(Some(book)) => book.asset(variant),
+                    Ok(None) => None,
+                    Err(_) => return internal_error(),
+                };
+                let Some(asset) = asset else {
+                    return not_found();
+                };
+                let (file, length) = match storage.get(tenant_id, &id, &asset) {
+                    Ok(Some(file)) => file,
+                    Ok(None) => return not_found(),
+                    Err(_) => return internal_error(),
+                };
+                let body = if parts.method == Method::HEAD {
+                    Body::empty()
+                } else {
+                    Body::from_stream(ReaderStream::new(
+                        tokio::fs::File::from_std(file).take(length),
+                    ))
+                };
+                let mut response = Response::new(body);
+                let headers = response.headers_mut();
+                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(asset.mime));
+                headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+                headers.insert(
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static("sandbox; default-src 'none'"),
+                );
+                if let Some(attachment) = asset.attachment {
+                    let Ok(value) = HeaderValue::from_str(&attachment) else {
+                        return internal_error();
+                    };
+                    headers.insert(header::CONTENT_DISPOSITION, value);
+                }
+                response
             }
             BookRoute::Progress(id) => {
                 if matches!(

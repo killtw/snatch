@@ -1,5 +1,19 @@
+use std::{fs::File, io, path::Path};
+
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rustix::{
+    fs::{CWD, Mode, OFlags, openat},
+    io::Errno,
+};
 use serde_json::{Value, json};
+
+const FILENAME_ESCAPE: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'!')
+    .remove(b'~');
 
 pub struct Book {
     id: String,
@@ -10,7 +24,8 @@ pub struct Book {
     page: Option<i64>,
     cfi: Option<String>,
     page_count: Option<i64>,
-    has_cover: bool,
+    cover_type: Option<String>,
+    cover_key: Option<String>,
 }
 
 impl Book {
@@ -18,8 +33,110 @@ impl Book {
         json!({
             "id": self.id, "kind": self.kind, "title": self.title, "filename": self.filename,
             "author": self.author, "page": self.page, "cfi": self.cfi,
-            "pageCount": self.page_count, "hasCover": self.has_cover,
+            "pageCount": self.page_count, "hasCover": self.cover_type.is_some(),
         })
+    }
+
+    pub fn asset(&self, variant: AssetVariant) -> Option<BookAsset> {
+        match variant {
+            AssetVariant::Original => {
+                let mime = match self.kind.as_str() {
+                    "pdf" => "application/pdf",
+                    "epub" => "application/epub+zip",
+                    _ => return None,
+                };
+                let kind = &self.kind;
+                let name = utf8_percent_encode(&self.filename, FILENAME_ESCAPE);
+                Some(BookAsset {
+                    name: "original".into(),
+                    mime,
+                    attachment: Some(format!(
+                        "attachment; filename=\"book.{kind}\"; filename*=UTF-8''{name}"
+                    )),
+                })
+            }
+            AssetVariant::Cover => {
+                let mime = match self.cover_type.as_deref()? {
+                    "image/png" => "image/png",
+                    "image/jpeg" => "image/jpeg",
+                    "image/gif" => "image/gif",
+                    "image/webp" => "image/webp",
+                    _ => return None,
+                };
+                let name = match self.cover_key.as_deref() {
+                    None | Some("") => "cover".into(),
+                    Some(key) if path_component(key) => format!("cover.{key}"),
+                    Some(_) => return None,
+                };
+                Some(BookAsset {
+                    name,
+                    mime,
+                    attachment: None,
+                })
+            }
+        }
+    }
+}
+
+pub enum AssetVariant {
+    Original,
+    Cover,
+}
+
+pub struct BookAsset {
+    name: String,
+    pub mime: &'static str,
+    pub attachment: Option<String>,
+}
+
+pub struct BookStorage(File);
+
+fn path_component(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.contains(['/', '\\', ':', '\0'])
+}
+
+impl BookStorage {
+    const DIRECTORY: OFlags = OFlags::RDONLY
+        .union(OFlags::DIRECTORY)
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::CLOEXEC);
+
+    pub fn open(root: &Path) -> io::Result<Self> {
+        Ok(Self(
+            openat(CWD, root, Self::DIRECTORY, Mode::empty())?.into(),
+        ))
+    }
+
+    pub fn get(
+        &self,
+        tenant: &str,
+        id: &str,
+        asset: &BookAsset,
+    ) -> io::Result<Option<(File, u64)>> {
+        if !path_component(tenant) || !path_component(id) {
+            return Ok(None);
+        }
+        let open = || {
+            // Resolve each component relative to an open directory to avoid check/open races.
+            let books = openat(&self.0, "books", Self::DIRECTORY, Mode::empty())?;
+            let tenant = openat(&books, tenant, Self::DIRECTORY, Mode::empty())?;
+            let book = openat(&tenant, id, Self::DIRECTORY, Mode::empty())?;
+            openat(
+                &book,
+                asset.name.as_str(),
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+            )
+        };
+        let file = match open() {
+            Ok(fd) => File::from(fd),
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::NAMETOOLONG) => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let metadata = file.metadata()?;
+        Ok(metadata.is_file().then_some((file, metadata.len())))
     }
 }
 
@@ -56,7 +173,7 @@ pub enum ProgressUpdate {
 pub fn get(conn: &Connection, tenant_id: &str, id: &str) -> rusqlite::Result<Option<Book>> {
     conn.query_row(
         "SELECT i.id, i.kind, i.title, b.filename, b.author, b.page, b.cfi, b.page_count,
-                b.cover_type IS NOT NULL
+                b.cover_type, b.cover_key
            FROM ebooks b JOIN items i ON i.tenant_id = b.tenant_id AND i.id = b.item_id
           WHERE b.tenant_id = ?1 AND b.item_id = ?2",
         params![tenant_id, id],
@@ -70,7 +187,8 @@ pub fn get(conn: &Connection, tenant_id: &str, id: &str) -> rusqlite::Result<Opt
                 page: row.get(5)?,
                 cfi: row.get(6)?,
                 page_count: row.get(7)?,
-                has_cover: row.get(8)?,
+                cover_type: row.get(8)?,
+                cover_key: row.get(9)?,
             })
         },
     )

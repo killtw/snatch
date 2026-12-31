@@ -112,7 +112,7 @@ test('uses no-cache for index.html and HTML fallbacks, including missing hashed 
 const rustBinary = process.env.SNATCH_RUST_API_BINARY;
 
 type RequestOptions = { method?: string; headers?: Record<string, string | string[]>; body?: string };
-type HttpResponse = { status: number | undefined; headers: Headers; body: string };
+type HttpResponse = { status: number | undefined; headers: Headers; body: string; bytes: Buffer };
 
 function getResponse(port: number, path: string, { body: requestBody, ...options }: RequestOptions = {}) {
   return new Promise<HttpResponse>((resolve, reject) => {
@@ -127,7 +127,7 @@ function getResponse(port: number, path: string, { body: requestBody, ...options
         for (const [name, values] of Object.entries(res.headersDistinct)) {
           for (const value of values ?? []) headers.append(name, value);
         }
-        resolve({ status: res.statusCode, headers, body: body.toString() });
+        resolve({ status: res.statusCode, headers, body: body.toString(), bytes: body });
       } catch (error) {
         reject(error);
       }
@@ -798,6 +798,114 @@ test('Rust and Node share tenant-scoped book details and reading progress', { sk
     assert.deepEqual(await get(ro, pdf), { ...pdfDetails, page: 8 });
     assert.equal(await itemProgress(ro, pdf), 1);
   }
+});
+
+test('Rust and Node serve tenant-scoped book originals and covers', { skip: !rustBinary, timeout: 15_000 }, async (t) => {
+  const root = await readerRoot(t);
+  const data = await mkdtemp(join(tmpdir(), 'snatch-http-book-assets-'));
+  const path = join(data, 'test.db');
+  const storageRoot = join(data, 'storage');
+  const storage = process.env.STORAGE_DIR;
+  const db = new Database(path);
+  process.env.STORAGE_DIR = storageRoot;
+  t.after(async () => {
+    if (storage === undefined) delete process.env.STORAGE_DIR;
+    else process.env.STORAGE_DIR = storage;
+    await db.end();
+    await rm(data, { recursive: true, force: true });
+  });
+  await migrate(db);
+  const reader = await signup(db, { email: 'reader@example.test', password: 'synthetic test password' });
+  const other = await signup(db, { email: 'other@example.test', password: 'synthetic test password' });
+  assert.ok(reader && other);
+  const member = { Cookie: ['snatch_session', await createSession(db, reader)].join('=') };
+  const read = { Authorization: 'Bearer ' + (await createToken(db, reader.tenantId, 'reader', 'read_only')).token };
+  const write = { Authorization: 'Bearer ' + (await createToken(db, reader.tenantId, 'writer', 'read_write')).token };
+  const foreign = { Authorization: 'Bearer ' + (await createToken(db, other.tenantId, 'other', 'read_only')).token };
+  const pdf = 'abcdef00-0000-4000-8000-000000000001';
+  const epub = randomUUID();
+  const missing = randomUUID();
+  const noCover = randomUUID();
+  const coverKey = randomUUID();
+  const bookDir = (tenant: string, id: string) => join(storageRoot, 'books', tenant, id);
+  const bookPath = (id: string, variant: string) => '/api/books/' + id + '/' + variant;
+  async function seed(tenant: string, id: string, kind: string, filename: string, coverType: string | null, key: string | null) {
+    await db.query("INSERT INTO items (tenant_id, id, kind, title, url) VALUES ($1, $2, $3, 'Fixture', '')", [tenant, id, kind]);
+    await db.query('INSERT INTO ebooks (tenant_id, item_id, filename, byte_length, cover_type, cover_key) VALUES ($1, $2, $3, 1, $4, $5)',
+      [tenant, id, filename, coverType, key]);
+    await mkdir(bookDir(tenant, id), { recursive: true });
+  }
+  await seed(reader.tenantId, pdf, 'pdf', "\u66F8!~'()*%.pdf", 'image/png', null);
+  await seed(reader.tenantId, epub, 'epub', 'fixture.epub', 'image/webp', coverKey);
+  await seed(reader.tenantId, missing, 'pdf', 'missing.pdf', 'image/jpeg', coverKey);
+  await seed(reader.tenantId, noCover, 'pdf', 'no-cover.pdf', null, null);
+  await seed(other.tenantId, pdf, 'pdf', 'foreign.pdf', null, null);
+  const pdfBytes = randomBytes(256 * 1024);
+  const epubBytes = Buffer.from([0x50, 0x4b, 0, 0xff]);
+  const legacyCover = Buffer.from([0x89, 0x50, 0, 0xff]);
+  const keyedCover = Buffer.from([0x52, 0x49, 0, 0xff]);
+  const foreignBytes = Buffer.from('other tenant');
+  await Promise.all([
+    writeFile(join(bookDir(reader.tenantId, pdf), 'original'), pdfBytes),
+    writeFile(join(bookDir(reader.tenantId, pdf), 'cover'), legacyCover),
+    writeFile(join(bookDir(reader.tenantId, epub), 'original'), epubBytes),
+    writeFile(join(bookDir(reader.tenantId, epub), 'cover.' + coverKey), keyedCover),
+    writeFile(join(bookDir(reader.tenantId, missing), 'cover'), legacyCover),
+    writeFile(join(bookDir(reader.tenantId, noCover), 'cover'), legacyCover),
+    writeFile(join(bookDir(other.tenantId, pdf), 'original'), foreignBytes),
+  ]);
+
+  const env = { SNATCH_RUST_API_DATABASE_PATH: path, SINGLE_USER_MODE: 'false' };
+  const configured = { ...env, SNATCH_RUST_API_STORAGE_DIR: storageRoot };
+  const node = await startNodeListener(t, root, db, { singleUser: false, autoLogin: false, allowSignup: false });
+  const ro = (await startRustListener(t, root, configured)).port;
+  const rw = (await startRustListener(t, root, { ...configured, SNATCH_RUST_API_DATABASE_WRITE: 'true' })).port;
+  const unconfigured = (await startRustListener(t, root, { ...env, STORAGE_DIR: storageRoot })).port;
+  const cases = [
+    [pdf.toUpperCase(), 'file', read, pdfBytes, 'application/pdf', "attachment; filename=\"book.pdf\"; filename*=UTF-8''%E6%9B%B8!~%27%28%29%2A%25.pdf"],
+    [epub, 'file', write, epubBytes, 'application/epub+zip', "attachment; filename=\"book.epub\"; filename*=UTF-8''fixture.epub"],
+    [pdf, 'cover', member, legacyCover, 'image/png', null],
+    [epub, 'cover', read, keyedCover, 'image/webp', null],
+    [pdf, 'file', foreign, foreignBytes, 'application/pdf', "attachment; filename=\"book.pdf\"; filename*=UTF-8''foreign.pdf"],
+  ] as const;
+  for (const port of [node, ro, rw]) {
+    for (const method of ['GET', 'HEAD']) {
+      for (const [id, variant, headers, bytes, mime, disposition] of cases) {
+        const response = await getResponse(port, bookPath(id, variant), { method, headers: { ...headers, 'Accept-Encoding': 'gzip' } });
+        assert.equal(response.status, 200, method + ' ' + bookPath(id, variant));
+        assert.equal(response.headers.get('Content-Type'), mime);
+        assert.equal(response.headers.get('Content-Disposition'), disposition);
+        assert.equal(response.headers.get('Content-Length'), String(bytes.length));
+        assert.equal(response.headers.get('Content-Encoding'), null);
+        assert.equal(response.headers.get('Content-Security-Policy'), "sandbox; default-src 'none'");
+        assert.equal(response.headers.get('X-Content-Type-Options'), 'nosniff');
+        assert.equal(response.headers.get('Cache-Control'), 'no-store');
+        assert.deepEqual(response.bytes, method === 'GET' ? bytes : Buffer.alloc(0));
+      }
+      for (const variant of ['file', 'cover']) {
+        for (const [id, headers, status] of [[pdf, {}, 401], [epub, foreign, 404], [missing, read, 404], ['%2e%2e%2f', read, 404]] as const) {
+          const response = await getResponse(port, bookPath(id, variant), { method, headers });
+          assert.equal(response.status, status);
+          assert.equal(response.headers.get('Cache-Control'), 'no-store');
+          assert.equal(response.body, method === 'HEAD' ? '' : JSON.stringify({ error: status === 401 ? 'Authentication required' : 'Book not found' }));
+        }
+      }
+    }
+    assert.equal((await getResponse(port, bookPath(noCover, 'cover'), { headers: read })).status, 404);
+  }
+  assert.equal((await getResponse(unconfigured, bookPath(pdf, 'file'), { headers: read })).status, 404);
+
+  const outside = join(data, 'outside');
+  await mkdir(outside);
+  await writeFile(join(outside, 'original'), pdfBytes);
+  await symlink(join(outside, 'original'), join(bookDir(reader.tenantId, missing), 'original'));
+  assert.equal((await getResponse(ro, bookPath(missing, 'file'), { headers: read })).status, 404);
+  await rm(bookDir(reader.tenantId, missing), { recursive: true });
+  await symlink(outside, bookDir(reader.tenantId, missing));
+  assert.equal((await getResponse(ro, bookPath(missing, 'file'), { headers: read, method: 'HEAD' })).status, 404);
+  await db.query('UPDATE ebooks SET cover_key = $3 WHERE tenant_id = $1 AND item_id = $2', [reader.tenantId, epub, 'child/../cover']);
+  await writeFile(join(bookDir(reader.tenantId, epub), 'cover'), legacyCover);
+  assert.equal((await getResponse(ro, bookPath(epub, 'cover'), { headers: read })).status, 404);
 });
 
 test('Rust auth writes share accounts and sessions with Node', { skip: !rustBinary, timeout: 20_000 }, async (t) => {

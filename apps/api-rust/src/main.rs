@@ -10,6 +10,7 @@ use std::{
     env,
     io::{self, IsTerminal, Read},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use tokio::{
     net::TcpListener,
@@ -141,6 +142,16 @@ async fn run() -> MainResult<()> {
         .into());
     }
     let auth = open_auth(Some(&root), config, write)?;
+    let book_storage = env::var_os("SNATCH_RUST_API_STORAGE_DIR")
+        .map(|path| -> MainResult<_> {
+            let path = PathBuf::from(path).canonicalize()?;
+            let books = path.join("books");
+            if path.starts_with(&root) || root.starts_with(&books) {
+                return Err(invalid_input("Book storage must be outside the Reader root").into());
+            }
+            Ok(Arc::new(books::BookStorage::open(&path)?))
+        })
+        .transpose()?;
 
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -163,7 +174,7 @@ async fn run() -> MainResult<()> {
         cloudflare_secret.as_deref(),
         mailgun_key.as_deref(),
     );
-    let app = http::app(root, auth, address.port(), email);
+    let app = http::app(root, auth, address.port(), email, book_storage);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             tokio::select! {

@@ -82,6 +82,8 @@ The same switch enables `POST /api/items`, `PATCH /api/items/:id`, and `POST /ap
 
 Authenticated readers can fetch their tenant's book details with `GET /api/books/:id` in either database mode. With writes enabled, members and read-write API tokens can save progress with `PATCH /api/books/:id/progress`. Send JSON with a `page` for PDF or a `cfi` for EPUB.
 
+Set `SNATCH_RUST_API_STORAGE_DIR` to the existing development directory used as `STORAGE_DIR` by Node. Keep this directory outside the Reader root. This enables authenticated `GET` and `HEAD` requests to `/api/books/:id/file` and `/api/books/:id/cover` in either database mode. Rust reads the `books/` directory without following symbolic links. Use Node to upload or import books.
+
 Signed-in members can list their tenant's personal access tokens with `GET /api/tokens` in either database mode. With writes enabled, members can create tokens with `POST /api/tokens` and revoke them with `DELETE /api/tokens/:id`. Node and Rust accept tokens created by either server against the same SQLite file. The plaintext token appears only in the creation response.
 
 Authenticated readers can list RSS and email sources with `GET /api/sources` or `GET /api/feeds` in either database mode. Export RSS subscriptions with `GET /api/feeds/opml`. With writes enabled, members and read-write API tokens can subscribe with `POST /api/feeds`, import OPML with `POST /api/feeds/opml`, update source settings with `PATCH /api/sources/:id` or `PATCH /api/feeds/:id`, and unsubscribe with `DELETE /api/feeds/:id`. Send JSON with a `url` and an optional `title` to subscribe. When you supply a title, the API saves the URL without fetching it. Otherwise, the API reads an RSS or Atom feed or discovers one from an HTML page.
