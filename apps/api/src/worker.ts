@@ -3,14 +3,14 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { transaction } from './db.js';
 import type { Database } from './db.js';
 import { createRssQueue } from './feeds.js';
+import type { ClaimIngestion, FetchResult } from './ingestion-rust.js';
 
-type FetchResult = { status: 'ready' | 'blocked'; title: string; html: string; markdown: string };
 export type Ingest = (url: string, browserOnly: boolean) => Promise<FetchResult>;
 type Job = { tenantId: string; itemId: string; kind: string; url: string; browserOnly: boolean; attempts: number };
 const maxAttempts = 3;
 const defaultLeaseMs = 90_000;
 
-export async function workOne(db: Database, ingest: Ingest, leaseMs = defaultLeaseMs): Promise<boolean> {
+async function claimInNode(db: Database, leaseMs: number) {
   const token = randomUUID();
   const job = await transaction(db, async (client) => {
     const { rows: [candidate] } = await client.query<Job>(
@@ -27,12 +27,16 @@ export async function workOne(db: Database, ingest: Ingest, leaseMs = defaultLea
     );
     return candidate;
   });
-  if (!job) return false;
+  if (!job) return;
+  return {
+    url: job.url,
+    browserOnly: job.browserOnly,
+    shouldFetch: job.attempts <= maxAttempts,
+    finish: (result: FetchResult | undefined) => finishInNode(db, job, token, result),
+  };
+}
 
-  const result = job.attempts <= maxAttempts
-    ? await ingest(job.url, job.browserOnly).catch(() => undefined)
-    : undefined;
-
+async function finishInNode(db: Database, job: Job, token: string, result: FetchResult | undefined) {
   const claim = [job.tenantId, job.itemId, token];
   if (!result && job.attempts < maxAttempts) {
     await db.query(
@@ -40,7 +44,7 @@ export async function workOne(db: Database, ingest: Ingest, leaseMs = defaultLea
       "available_at = strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', $4) WHERE tenant_id = $1 AND item_id = $2 AND lease_token = $3",
       [...claim, 2 ** job.attempts + ' seconds'],
     );
-    return true;
+    return;
   }
 
   await transaction(db, async (client) => {
@@ -65,6 +69,13 @@ export async function workOne(db: Database, ingest: Ingest, leaseMs = defaultLea
         article?.html ?? null, article?.markdown ?? null],
     );
   });
+}
+
+export async function workOne(db: Database, ingest: Ingest, leaseMs = defaultLeaseMs, claimIngestion?: ClaimIngestion): Promise<boolean> {
+  const job = await (claimIngestion ? claimIngestion(leaseMs) : claimInNode(db, leaseMs));
+  if (!job) return false;
+  const result = job.shouldFetch ? await ingest(job.url, job.browserOnly).catch(() => undefined) : undefined;
+  await job.finish(result);
   return true;
 }
 
@@ -86,9 +97,11 @@ async function runQueue(signal: AbortSignal, nextJob: Queue, initialMs: number, 
   }
 }
 
-export function startWorker(db: Database, ingest: Ingest, queues: { interactive: Queue[]; maintenance: Queue[]; rss?: number }) {
+export function startWorker(db: Database, ingest: Ingest, queues: {
+  interactive: Queue[]; maintenance: Queue[]; rss?: number; claimIngestion?: ClaimIngestion;
+}) {
   const stop = new AbortController();
-  const interactive = [() => workOne(db, ingest), ...queues.interactive];
+  const interactive = [() => workOne(db, ingest, undefined, queues.claimIngestion), ...queues.interactive];
   const rss = queues.rss === undefined ? undefined : createRssQueue(db, queues.rss, stop.signal);
   const finished = Promise.all([
     ...interactive.map(job => runQueue(stop.signal, job, 500, 10_000)),

@@ -76,6 +76,12 @@ Run `pnpm build:rust-migrations` in Devbox with a stable Rust toolchain. Set `SN
 
 Both runners read the same SQL files and share `schema_migrations`. Rust applies all pending files on a dedicated connection in one write transaction. A runner error stops startup. Unset `SNATCH_RUST_MIGRATIONS` and restart to use the default Node runner with the same database. SQL migrations must leave transaction control to the runner.
 
+### Try the Rust article ingestion worker
+
+Run `pnpm build:rust-migrations` in Devbox. This also builds `packages/sqlite-migrations/target/release/snatch-ingestion-worker`. Set `SNATCH_RUST_INGESTION_WORKER` to its absolute path before starting the API with a file-backed database. For Compose, provide an executable built for the container's platform and use its path inside the container.
+
+Rust claims jobs and records retries or results in SQLite. Node fetches articles outside the transaction and launches the Rust worker only when a job appears due. You can select the migrations runner separately. To switch back to Node, unset `SNATCH_RUST_INGESTION_WORKER` and restart with the same database. Abandoned jobs become eligible again when their leases expire.
+
 ## AI
 
 Set `APP_ENCRYPTION_KEY` to the base64 encoding of 32 random bytes before saving provider credentials or creating webhook targets. Keep this key with your deployment secrets and back it up separately from the data volume. Changing it makes existing encrypted credentials unreadable.

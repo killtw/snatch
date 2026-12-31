@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { copyFile, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { Database, migrate } from '../src/db.js';
+import { createRustIngestionClaim } from '../src/ingestion-rust.js';
 import { startWorker, workOne } from '../src/worker.js';
 import type { Ingest } from '../src/worker.js';
 
@@ -72,4 +76,151 @@ test('shutdown cancels pending interactive and maintenance timers', { timeout: 2
   await setImmediate();
   await stop();
   assert.equal(polls, 2);
+});
+
+const runner = process.env.SNATCH_RUST_INGESTION_WORKER;
+const rustOnly = { skip: !runner, timeout: 10_000 };
+
+async function fileDatabase(t: TestContext) {
+  const directory = await mkdtemp(join(tmpdir(), 'snatch-ingestion-worker-'));
+  const path = join(directory, 'test.db');
+  const db = new Database(path);
+  t.after(async () => {
+    await db.end();
+    await rm(directory, { recursive: true, force: true });
+  });
+  await migrate(db);
+  return { db, directory, path };
+}
+
+async function enqueue(db: Database, tenant: string, id: string) {
+  await db.query('INSERT INTO tenants (tenant_id) VALUES ($1)', [tenant]);
+  await db.query("INSERT INTO items (tenant_id, id, url, title) VALUES ($1, $2, $3, 'Pending')",
+    [tenant, id, 'https://example.com/' + tenant]);
+  await db.query('INSERT INTO ingestion_jobs (tenant_id, item_id, browser_only) VALUES ($1, $2, true)', [tenant, id]);
+}
+
+test('concurrent Rust workers claim once and reclaiming fences stale writes', rustOnly, async t => {
+  const { db, path } = await fileDatabase(t);
+  const other = new Database(path);
+  const id = randomUUID();
+  await enqueue(db, 'first', id);
+  const first = createRustIngestionClaim(db, runner!);
+  const second = createRustIngestionClaim(other, runner!);
+  const attempts = await Promise.all([first(90_000), second(90_000)]).finally(() => other.end());
+  const jobs = attempts.filter(job => job !== undefined);
+  assert.equal(jobs.length, 1);
+  const [stale] = jobs;
+  assert.ok(stale);
+  assert.equal(await first(90_000), undefined);
+
+  await db.query('UPDATE ingestion_jobs SET lease_until = $1', [new Date(0)]);
+  await enqueue(db, 'other', id);
+  const reopened = new Database(path);
+  try {
+    const claim = createRustIngestionClaim(reopened, runner!);
+    const current = await claim(90_000);
+    assert.ok(current);
+    assert.equal(current.url, 'https://example.com/first');
+    assert.equal(current.browserOnly, true);
+    await stale.finish(undefined);
+    await stale.finish({ status: 'ready', title: 'Stale', html: '', markdown: 'Stale' });
+    const remaining = await claim(90_000);
+    assert.equal(remaining?.url, 'https://example.com/other');
+    await current.finish({ status: 'ready', title: 'Current', html: '', markdown: 'Current' });
+  } finally {
+    await reopened.end();
+  }
+  const { rows } = await db.query('SELECT tenant_id, status, title FROM items ORDER BY tenant_id');
+  assert.deepEqual(rows, [
+    { tenant_id: 'first', status: 'ready', title: 'Current' },
+    { tenant_id: 'other', status: 'pending', title: 'Pending' },
+  ]);
+});
+
+test('Node can reopen the queue and recover a claim abandoned by Rust', rustOnly, async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'snatch-ingestion-reopen-'));
+  const path = join(directory, 'test.db');
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const db = new Database(path);
+  try {
+    await migrate(db);
+    await enqueue(db, 'restart', randomUUID());
+    assert.ok(await createRustIngestionClaim(db, runner!)(90_000));
+  } finally {
+    await db.end();
+  }
+
+  const reopened = new Database(path);
+  try {
+    assert.equal(await workOne(reopened, async () => assert.fail('claimed job is still leased')), false);
+    await reopened.query('UPDATE ingestion_jobs SET lease_until = $1', [new Date(0)]);
+    assert.equal(await workOne(reopened, async () => ({ status: 'ready', title: 'Recovered', html: '', markdown: 'Recovered' })), true);
+    assert.deepEqual((await reopened.query('SELECT status, title FROM items')).rows, [{ status: 'ready', title: 'Recovered' }]);
+  } finally {
+    await reopened.end();
+  }
+});
+
+test('an idle Rust queue does not need to launch its executable', rustOnly, async t => {
+  const { db, directory } = await fileDatabase(t);
+  const executable = join(directory, 'worker');
+  await copyFile(runner!, executable);
+  const claim = createRustIngestionClaim(db, executable);
+  await rm(executable);
+  assert.equal(await claim(90_000), undefined);
+  await enqueue(db, 'due', randomUUID());
+  await assert.rejects(claim(90_000), { message: 'Rust ingestion worker failed' });
+});
+
+test('Rust retries with backoff and never fetches beyond the third attempt', rustOnly, async t => {
+  const { db } = await fileDatabase(t);
+  const claim = createRustIngestionClaim(db, runner!);
+  await enqueue(db, 'retry', randomUUID());
+  await enqueue(db, 'abandoned', randomUUID());
+  await db.query('UPDATE ingestion_jobs SET available_at = $1 WHERE tenant_id = $2', [new Date('2099-01-01'), 'abandoned']);
+  let fetches = 0;
+  const fail: Ingest = async () => { fetches++; throw new Error('Synthetic fetch failure'); };
+  for (const seconds of [2, 4]) {
+    const start = Date.now();
+    assert.equal(await workOne(db, fail, undefined, claim), true);
+    const { rows: [job] } = await db.query<{ available_at: Date; lease_until: Date | null }>(
+      'SELECT available_at, lease_until FROM ingestion_jobs WHERE tenant_id = $1', ['retry'],
+    );
+    assert.equal(job?.lease_until, null);
+    assert.ok(job && job.available_at.getTime() >= start + seconds * 1000);
+    assert.ok(job.available_at.getTime() <= Date.now() + seconds * 1000);
+    assert.equal(await workOne(db, fail, undefined, claim), false);
+    await db.query('UPDATE ingestion_jobs SET available_at = $1 WHERE tenant_id = $2', [new Date(0), 'retry']);
+  }
+  assert.equal(await workOne(db, fail, undefined, claim), true);
+  assert.equal(fetches, 3);
+  assert.equal(await workOne(db, fail, undefined, claim), false);
+
+  await db.query('UPDATE ingestion_jobs SET attempts = 2, available_at = $1 WHERE tenant_id = $2', [new Date(0), 'abandoned']);
+  assert.equal((await claim(90_000))?.shouldFetch, true);
+  await db.query('UPDATE ingestion_jobs SET lease_until = $1', [new Date(0)]);
+  assert.equal(await workOne(db, fail, undefined, claim), true);
+  assert.equal(fetches, 3);
+  assert.equal(await workOne(db, fail, undefined, claim), false);
+  assert.deepEqual((await db.query('SELECT DISTINCT status, title FROM items')).rows, [{ status: 'blocked', title: 'Pending' }]);
+});
+
+test('the normal worker loop can consume the Rust queue', rustOnly, async t => {
+  const { db } = await fileDatabase(t);
+  await enqueue(db, 'worker', randomUUID());
+  await db.query(
+    'INSERT INTO outbound_targets (tenant_id, id, url, signing_secret, enabled, events) VALUES ($1, $2, $3, $4, 1, $5)',
+    ['worker', randomUUID(), 'https://example.com/webhook', 'synthetic-fixture', ['item.updated']],
+  );
+  const started = Promise.withResolvers<void>();
+  const stop = startWorker(db, async () => {
+    started.resolve();
+    return { status: 'ready', title: 'Fetched', html: '', markdown: 'Fetched' };
+  }, { interactive: [], maintenance: [], claimIngestion: createRustIngestionClaim(db, runner!) });
+  t.after(stop);
+  await started.promise;
+  await stop();
+  assert.deepEqual((await db.query('SELECT status, markdown FROM items')).rows, [{ status: 'ready', markdown: 'Fetched' }]);
+  assert.deepEqual((await db.query('SELECT event FROM outbound_deliveries')).rows, [{ event: 'item.updated' }]);
 });

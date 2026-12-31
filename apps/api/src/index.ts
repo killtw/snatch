@@ -6,6 +6,7 @@ import { seedAdmin } from './auth.js';
 import { Database, migrate } from './db.js';
 import { createHttpApp } from './http.js';
 import { startWorker } from './worker.js';
+import { createRustIngestionClaim } from './ingestion-rust.js';
 
 import { rssConcurrency } from './feeds.js';
 import { extractOne } from './books.js';
@@ -21,7 +22,11 @@ async function main() {
     autoLogin: process.env.AUTO_LOGIN_SINGLE_USER === 'true',
   };
   const db = new Database();
+  let claimIngestion;
   try {
+    if (process.env.SNATCH_RUST_INGESTION_WORKER) {
+      claimIngestion = createRustIngestionClaim(db, process.env.SNATCH_RUST_INGESTION_WORKER);
+    }
     await migrate(db, process.env.SNATCH_RUST_MIGRATIONS);
     if (config.singleUser) await seedAdmin(db, { email: process.env.ADMIN_EMAIL, password: process.env.ADMIN_PASSWORD });
   } catch (error) {
@@ -37,6 +42,7 @@ async function main() {
     interactive: [() => extractOne(db), () => workAi(db), () => deliverOne(db)],
     maintenance: [() => cleanDeletedBook(db)],
     rss,
+    claimIngestion,
   });
   let shutdownStarted = false;
   async function shutdown() {

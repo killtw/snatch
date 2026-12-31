@@ -7,9 +7,22 @@ use rusqlite::{
 };
 use uuid::Uuid;
 
+pub mod ingestion;
+
 pub struct Migration<'a> {
     pub name: &'a str,
     pub sql: &'a str,
+}
+
+pub fn open_database(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.create_scalar_function("random_uuid", 0, FunctionFlags::SQLITE_UTF8, |_| {
+        Ok(Uuid::new_v4().to_string())
+    })?;
+    Ok(conn)
 }
 
 /// Apply the ordered migrations to an existing SQLite file on a dedicated connection.
@@ -17,14 +30,7 @@ pub fn migrate(
     path: &Path,
     migrations: &[Migration<'_>],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    conn.busy_timeout(Duration::from_secs(5))?;
-    conn.pragma_update(None, "foreign_keys", true)?;
-    conn.pragma_update(None, "synchronous", "NORMAL")?;
-    conn.create_scalar_function("random_uuid", 0, FunctionFlags::SQLITE_UTF8, |_| {
-        Ok(Uuid::new_v4().to_string())
-    })?;
-
+    let mut conn = open_database(path)?;
     // The dedicated connection rolls back any open transaction when dropped.
     conn.execute_batch(
         "BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY NOT NULL)",
