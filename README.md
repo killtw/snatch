@@ -94,7 +94,7 @@ The Rust API's static article worker is off by default. Set `SNATCH_RUST_API_ING
 
 Run the Node background worker with Chromium against the same SQLite file. Rust skips browser-only jobs and hands off articles it cannot extract statically without using a retry attempt. Node and Rust share 90-second SQLite leases. On shutdown, Rust finishes the current job. Unset `SNATCH_RUST_API_INGESTION_WORKER` and restart the Rust API to return to Node-only extraction.
 
-To test the handoff, build the Rust API and `@snatch/ingest`, then run `SNATCH_TEST_RUST_API="$PWD/apps/api-rust/target/release/snatch-api" pnpm --filter @snatch/api exec tsx --test test/worker.test.ts`. The test uses a temporary SQLite file and a loopback HTTP fixture.
+To test the handoff, build the Rust API and `@snatch/ingest`, then run `SNATCH_RUST_API_BINARY="$PWD/apps/api-rust/target/release/snatch-api" pnpm --filter @snatch/api exec tsx --test test/worker.test.ts`. The test uses a temporary SQLite file and a loopback HTTP fixture.
 
 The Rust API's RSS worker is off by default. Set `SNATCH_RUST_API_RSS_WORKER=true` and `SNATCH_RUST_API_DATABASE_WRITE=true` with an existing, migrated database to enable it. Rust polls one due subscription at a time. Node and Rust share 90-second SQLite leases, a 30-minute interval after success, and exponential backoff after failures. Feed requests honor `ALLOW_PRIVATE_FETCH` and check every redirect destination. On shutdown, Rust finishes the current poll before exiting. Unset `SNATCH_RUST_API_RSS_WORKER` and restart the Rust API to return to Node-only polling. Run the Node background worker to process any jobs queued for full article content.
 

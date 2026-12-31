@@ -83,7 +83,7 @@ test('shutdown cancels pending interactive and maintenance timers', { timeout: 2
 
 const runner = process.env.SNATCH_RUST_INGESTION_WORKER;
 const rustOnly = { skip: !runner, timeout: 10_000 };
-const rustApi = process.env.SNATCH_TEST_RUST_API;
+const rustApi = process.env.SNATCH_RUST_API_BINARY;
 
 async function fileDatabase(t: TestContext) {
   const directory = await mkdtemp(join(tmpdir(), 'snatch-ingestion-worker-'));
