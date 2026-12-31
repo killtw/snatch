@@ -513,8 +513,7 @@ impl Tool {
             return Err(INVALID);
         }
         if matches!(self, Self::SubscribeFeed) {
-            let input = sources::SubscribeInput::parse(args)
-                .ok_or("Enter an HTTP or HTTPS feed URL without credentials")?;
+            let input = sources::SubscribeInput::parse(args)?;
             return sources::subscribe(&session.auth, &session.tenant_id, input, session.api_port)
                 .await
                 .map_err(|error| match error {

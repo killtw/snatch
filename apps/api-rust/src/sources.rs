@@ -33,20 +33,29 @@ pub enum SubscribeInput {
 }
 
 impl SubscribeInput {
-    pub fn parse(input: &Value) -> Option<Self> {
-        let input = input.as_object()?;
+    pub fn parse(input: &Value) -> Result<Self, &'static str> {
+        const INVALID_URL: &str = "Enter an HTTP or HTTPS feed URL without credentials";
+        let input = input.as_object().ok_or("Invalid subscription")?;
         if input
             .keys()
             .any(|key| !matches!(key.as_str(), "url" | "title"))
         {
-            return None;
+            return Err("Invalid subscription");
         }
-        let url = feed_url(input.get("url")?.as_str()?, None)?;
+        let url = input
+            .get("url")
+            .and_then(Value::as_str)
+            .and_then(|raw| feed_url(raw, None))
+            .ok_or(INVALID_URL)?;
         match input.get("title") {
-            None => Some(Self::Discover(url)),
-            Some(title) => Some(Self::Custom(Subscription {
+            None => Ok(Self::Discover(url)),
+            Some(title) => Ok(Self::Custom(Subscription {
                 address: url.into(),
-                title: mcp_filter_text(title.as_str()?, 512)?.to_owned(),
+                title: title
+                    .as_str()
+                    .and_then(|raw| mcp_filter_text(raw, 512))
+                    .ok_or("Invalid feed title")?
+                    .to_owned(),
                 custom_title: true,
             })),
         }

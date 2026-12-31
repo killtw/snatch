@@ -743,7 +743,10 @@ async fn source_request(
     }
     if matches!(route, SourceRoute::Subscribe) {
         let input = is_json(&parts.headers).then(|| parse_json(&body)).flatten();
-        let Some(input) = input.as_ref().and_then(SubscribeInput::parse) else {
+        let Some(input) = input
+            .as_ref()
+            .and_then(|value| SubscribeInput::parse(value).ok())
+        else {
             return api_error(StatusCode::BAD_REQUEST, INVALID_SUBSCRIPTION);
         };
         return match sources::subscribe(&auth, actor.tenant_id(), input, api_port).await {

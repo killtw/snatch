@@ -3182,6 +3182,12 @@ test('Rust and Node serve stateless MCP with tenant-scoped PATs', { skip: !rustB
     await failure(client, 'unsubscribe_feed', { id: emailSource }, 'Feed not found');
     await failure(client, 'save_url', { url: 'https://fixture@example.test' }, 'Enter an HTTP or HTTPS URL without credentials');
     await failure(client, 'subscribe_feed', { url: 'https://fixture@example.test' }, 'Enter an HTTP or HTTPS feed URL without credentials');
+    for (const title of ['   ', 'a'.repeat(513)]) {
+      const result = await client.callTool({ name: 'subscribe_feed', arguments: { url: origin, title } });
+      assert.equal(result.isError, true);
+      assert.ok(Array.isArray(result.content) && result.content[0]?.type === 'text');
+      assert.match(result.content[0].text, /title/i);
+    }
     await failure(client, 'save_url', { url: origin, unexpected: true });
     const url = origin + '/article-' + backend + '#section';
     const { id } = await success(client, 'save_url', { url: '  ' + url + '  ' });
