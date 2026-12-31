@@ -80,6 +80,8 @@ Set `SNATCH_RUST_API_DATABASE_WRITE=true` with the database path to enable `POST
 
 The same switch enables `POST /api/items`, `PATCH /api/items/:id`, and `POST /api/items/mark-all-read` for member sessions and read-write API tokens. It also enables `POST` requests to `/api/items/:id/full-content`, `/api/items/:id/refetch`, and `/api/items/:id/paste`. Run the Node background workers to process ingestion jobs queued in SQLite.
 
+Signed-in members can list their tenant's personal access tokens with `GET /api/tokens` in either database mode. With writes enabled, members can create tokens with `POST /api/tokens` and revoke them with `DELETE /api/tokens/:id`. Node and Rust accept tokens created by either server against the same SQLite file. The plaintext token appears only in the creation response.
+
 Match Node's auth settings. `SINGLE_USER_MODE` defaults to `true` and uses an admin account already seeded by Node. For multi-tenant mode, set `SINGLE_USER_MODE=false`. Set `ALLOW_SIGNUP=true` to allow signup in multi-tenant write mode. Set `AUTO_LOGIN_SINGLE_USER=true` to use the existing admin automatically in single-user mode.
 
 With `SNATCH_RUST_API_DATABASE_PATH` unset, the entry point runs without a database. Unavailable `/api` routes return JSON 404 errors, and `/mcp` returns a JSON-RPC 501 error. Use the Node API for the remaining library endpoints, MCP, and background jobs. Compose starts the Node API.

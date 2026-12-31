@@ -28,7 +28,7 @@ static UUID: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\A(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)\z").unwrap()
 });
 
-pub fn item_id(value: &str) -> Option<String> {
+pub fn parse_id(value: &str) -> Option<String> {
     UUID.is_match(value).then(|| value.to_ascii_lowercase())
 }
 
@@ -105,7 +105,7 @@ impl ItemQuery {
         };
         let search = filter_text(get("q").unwrap_or_default(), 0, 400)?;
         let source_id = match get("sourceId") {
-            Some(value) => Some(item_id(value)?),
+            Some(value) => Some(parse_id(value)?),
             None => None,
         };
         let sort = match get("sort") {
@@ -216,7 +216,7 @@ impl MarkReadScope {
         if object.get("location").and_then(Value::as_str) == Some("feed") {
             Some(Self::Feed)
         } else {
-            Some(Self::Source(item_id(object.get("sourceId")?.as_str()?)?))
+            Some(Self::Source(parse_id(object.get("sourceId")?.as_str()?)?))
         }
     }
 }
@@ -229,7 +229,7 @@ fn page_number(value: &str, min: u32, max: u32) -> Option<u32> {
     (min..=max).contains(&number).then_some(number)
 }
 
-fn filter_text(value: &str, min: usize, max: usize) -> Option<&str> {
+pub fn filter_text(value: &str, min: usize, max: usize) -> Option<&str> {
     let value = trim_text(value);
     (!value.contains('\0') && (min..=max).contains(&value.chars().count())).then_some(value)
 }
@@ -520,7 +520,7 @@ fn projected_item(row: &Row<'_>, summary: bool) -> rusqlite::Result<Value> {
     Ok(item)
 }
 
-fn timestamp(value: Option<String>) -> Option<String> {
+pub fn timestamp(value: Option<String>) -> Option<String> {
     let date = OffsetDateTime::parse(&value?, &Rfc3339).ok()?.to_utc();
     let (year, month, day) = date.to_calendar_date();
     let (hour, minute, second, millis) = date.as_hms_milli();

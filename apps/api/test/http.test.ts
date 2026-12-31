@@ -806,6 +806,133 @@ test('Rust auth writes share accounts and sessions with Node', { skip: !rustBina
   session(await post(rust, 'signup', rolledBackInput), 201, rolledBackEmail);
 });
 
+test('Rust and Node share tenant-scoped token management', { skip: !rustBinary, timeout: 15_000 }, async (t) => {
+  const root = await readerRoot(t);
+  const data = await mkdtemp(join(tmpdir(), 'snatch-http-tokens-'));
+  const path = join(data, 'test.db');
+  const db = new Database(path);
+  t.after(async () => {
+    await db.end();
+    await rm(data, { recursive: true, force: true });
+  });
+  await migrate(db);
+  const reader = await signup(db, { email: 'reader@example.test', password: 'synthetic test password' });
+  const other = await signup(db, { email: 'other@example.test', password: 'synthetic test password' });
+  assert.ok(reader && other);
+  const member = { Cookie: 'snatch_session=' + await createSession(db, reader) };
+  const outsider = { Cookie: 'snatch_session=' + await createSession(db, other) };
+  const item = randomUUID();
+  await db.query('INSERT INTO items (tenant_id, id, url, title) VALUES ($1, $2, $3, $4)',
+    [reader.tenantId, item, 'https://example.test/fixture', 'Fixture']);
+
+  const env = { SNATCH_RUST_API_DATABASE_PATH: path, SINGLE_USER_MODE: 'false' };
+  const node = await startNodeListener(t, root, db, { singleUser: false, autoLogin: false, allowSignup: false });
+  const { port: rust } = await startRustListener(t, root, { ...env, SNATCH_RUST_API_DATABASE_WRITE: 'true' });
+  const { port: readOnly } = await startRustListener(t, root, env);
+  const tokens = '/api/tokens';
+  const itemPath = '/api/items/' + item;
+  const valid = JSON.stringify({ name: 'Fixture', scope: 'read_only' });
+  const post = (port: number, headers: RequestOptions['headers'], body = valid) => getResponse(port, tokens, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body,
+  });
+  const remove = (port: number, id: string, headers: RequestOptions['headers']) =>
+    getResponse(port, tokens + '/' + id, { method: 'DELETE', headers });
+  const check = (response: HttpResponse, status: number, message?: string) => {
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get('cache-control') === 'no-store', true);
+    if (message !== undefined) assert.equal(response.body === JSON.stringify({ error: message }), true, message);
+    if (status === 204) assert.equal(response.body === '', true);
+  };
+  const parse = (response: HttpResponse) => {
+    try {
+      return JSON.parse(response.body);
+    } catch {
+      assert.fail('Expected a JSON response');
+    }
+  };
+  type Summary = { id: string; name: string; scope: 'read_only' | 'read_write'; createdAt: string };
+  const list = async (port: number, headers: RequestOptions['headers'], expected: Summary[]) => {
+    const response = await getResponse(port, tokens, { headers });
+    check(response, 200);
+    const rows = parse(response) as Summary[];
+    assert.equal(Array.isArray(rows), true);
+    assert.equal(rows.length, expected.length);
+    for (const [i, wanted] of expected.entries()) {
+      const row = rows[i];
+      assert.equal(row != null && Object.keys(row).length === 4 && row.id === wanted.id &&
+        row.name === wanted.name && row.scope === wanted.scope && row.createdAt === wanted.createdAt,
+      true, 'Token summaries differ');
+    }
+  };
+  const create = async (port: number, name: string, trimmed: string, scope: Summary['scope']) => {
+    const response = await post(port, member, JSON.stringify({ name, scope, ignored: true }));
+    check(response, 201);
+    const created = parse(response) as Summary & { token: string };
+    const { id, createdAt, token } = created;
+    assert.equal(typeof id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id), true);
+    assert.equal(created.name === trimmed && created.scope === scope, true);
+    assert.equal(typeof createdAt === 'string' && /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}\.[0-9]{3}Z$/.test(createdAt), true);
+    assert.equal(typeof token === 'string' && /^snatch_[A-Za-z0-9_-]{43}$/.test(token), true);
+    assert.equal(Object.keys(created).length, 5);
+    return { summary: { id, name: trimmed, scope, createdAt }, bearer: { Authorization: 'Bearer ' + token } };
+  };
+
+  for (const port of [node, rust]) {
+    check(await getResponse(port, tokens), 401, 'Authentication required');
+    check(await post(port, {}), 401, 'Authentication required');
+    check(await remove(port, 'bad-id', {}), 401, 'Authentication required');
+    check(await remove(port, 'bad-id', member), 404, 'Token not found');
+    check(await post(port, { ...member, 'Sec-Fetch-Site': 'cross-site' }), 403, 'Cross-origin request');
+    const invalid = [
+      { name: ' \uFEFF ', scope: 'read_only' }, { name: 'a\0b', scope: 'read_only' },
+      { name: '\u{1FAB4}'.repeat(101), scope: 'read_only' }, { name: 'Fixture', scope: 'admin' },
+    ];
+    for (const body of ['{', '{}', ...invalid.map(value => JSON.stringify(value))]) {
+      check(await post(port, member, body), 400, 'Invalid token name or scope');
+    }
+    check(await post(port, { ...member, 'Content-Type': 'text/plain' }), 400, 'Invalid token name or scope');
+    await list(port, member, []);
+  }
+  check(await post(readOnly, member), 404, 'API endpoint not found');
+  const name = '\u{1FAB4}'.repeat(100);
+  const read = await create(rust, ' \uFEFF' + name + ' ', name, 'read_only');
+  const write = await create(node, ' Node writer ', 'Node writer', 'read_write');
+  const expected = [read.summary, write.summary].sort((a, b) =>
+    b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
+  for (const port of [node, rust, readOnly]) {
+    await list(port, member, expected);
+    await list(port, outsider, []);
+    for (const { bearer } of [read, write]) {
+      check(await getResponse(port, tokens, { headers: { ...member, ...bearer } }), 403, 'Insufficient permission');
+      check(await getResponse(port, itemPath, { headers: bearer }), 200);
+    }
+  }
+  check(await remove(readOnly, read.summary.id, member), 404, 'API endpoint not found');
+  for (const port of [node, rust]) {
+    for (const { summary, bearer } of [read, write]) {
+      check(await post(port, bearer), 403, 'Insufficient permission');
+      check(await remove(port, summary.id, bearer), 403, 'Insufficient permission');
+      check(await remove(port, summary.id, outsider), 404, 'Token not found');
+      check(await remove(port, summary.id, { ...member, Origin: 'https://other.example.test' }), 403, 'Cross-origin request');
+    }
+    const patch = (headers: RequestOptions['headers']) => getResponse(port, itemPath, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify({ isRead: true }),
+    });
+    check(await patch(read.bearer), 403, 'Insufficient permission');
+    check(await patch(write.bearer), 200);
+  }
+
+  check(await remove(node, read.summary.id.toUpperCase(), member), 204);
+  check(await remove(rust, write.summary.id.toUpperCase(), member), 204);
+  for (const port of [node, rust]) {
+    await list(port, member, []);
+    for (const { summary, bearer } of [read, write]) {
+      check(await getResponse(port, itemPath, { headers: bearer }), 401, 'Authentication required');
+      check(await remove(port, summary.id, member), 404, 'Token not found');
+    }
+  }
+});
+
 test('Rust requires an explicit existing development SQLite file', { skip: !rustBinary, timeout: 10_000 }, async (t) => {
   const root = await readerRoot(t);
   const data = await mkdtemp(join(tmpdir(), 'snatch-http-invalid-db-'));

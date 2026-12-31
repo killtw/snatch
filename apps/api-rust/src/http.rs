@@ -14,13 +14,15 @@ use axum::{
 use percent_encoding::percent_decode_str;
 use regex::Regex;
 use serde_json::{Value, json};
-use snatch_api::auth::{Actor, Auth, SESSION_COOKIE, SESSION_LIFETIME, Scope};
+use snatch_api::auth::{Actor, Auth, SESSION_COOKIE, SESSION_LIFETIME, Scope, TokenSummary};
 use tokio::sync::Semaphore;
 use tower::ServiceExt;
 use tower_http::{compression::CompressionLayer, services::ServeFile};
 use url::Url;
 
-use crate::items::{self, ItemPatch, ItemQuery, MarkReadScope, decode_component};
+use crate::items::{
+    self, ItemPatch, ItemQuery, MarkReadScope, decode_component, filter_text, parse_id,
+};
 
 static VITE_ASSET: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/assets/[^/]+-[A-Za-z0-9_-]{8}\.[^/.]+$").unwrap());
@@ -36,6 +38,33 @@ enum AuthWrite {
     Signup,
     Login,
     Logout,
+}
+
+enum TokenRoute {
+    List,
+    Create,
+    Revoke(String),
+}
+
+impl TokenRoute {
+    fn from_request(request: &Request, can_write: bool) -> Option<Self> {
+        let (namespace, rest) = request.uri().path().strip_prefix('/')?.split_once('/')?;
+        if decode_component(namespace) != "api" {
+            return None;
+        }
+        let (resource, id) = rest.split_once('/').unwrap_or((rest, ""));
+        if decode_component(resource) != "tokens" {
+            return None;
+        }
+        match (request.method(), id) {
+            (&Method::GET | &Method::HEAD, "") if !rest.ends_with('/') => Some(Self::List),
+            (&Method::POST, "") if can_write && !rest.ends_with('/') => Some(Self::Create),
+            (&Method::DELETE, id) if can_write && !id.is_empty() && !id.contains('/') => {
+                Some(Self::Revoke(decode_component(id).into_owned()))
+            }
+            _ => None,
+        }
+    }
 }
 
 enum ItemRead {
@@ -173,6 +202,10 @@ async fn api(auth: Option<Auth>, request: Request) -> Response {
         && let Some(auth) = auth
     {
         auth_me(auth, request.headers().clone()).await
+    } else if let Some(auth) = auth.as_ref()
+        && let Some(route) = TokenRoute::from_request(&request, auth.can_write())
+    {
+        tokens(auth.clone(), route, request).await
     } else if matches!(*request.method(), Method::GET | Method::HEAD)
         && let Some(auth) = auth.as_ref()
         && let Some(route) = ItemRead::from_path(request.uri().path())
@@ -217,7 +250,7 @@ async fn item_read(auth: Auth, route: ItemRead, request: Request) -> Response {
                     .map(serde_json::Value::Array)
             }
             ItemRead::Detail(id) => {
-                let Some(id) = items::item_id(&id) else {
+                let Some(id) = parse_id(&id) else {
                     return api_error(StatusCode::NOT_FOUND, "Item not found");
                 };
                 match auth
@@ -267,7 +300,7 @@ async fn item_write(auth: Auth, mut route: ItemWrite, request: Request) -> Respo
             | ItemWrite::FullContent(id)
             | ItemWrite::Refetch(id)
             | ItemWrite::Paste(id) => {
-                let Some(normalized) = items::item_id(id) else {
+                let Some(normalized) = parse_id(id) else {
                     return api_error(StatusCode::NOT_FOUND, "Item not found");
                 };
                 *id = normalized;
@@ -373,6 +406,74 @@ async fn auth_me(auth: Auth, headers: HeaderMap) -> Response {
         }
         _ => internal_error(),
     }
+}
+
+async fn tokens(auth: Auth, route: TokenRoute, request: Request) -> Response {
+    const INVALID_TOKEN: &str = "Invalid token name or scope";
+    let (parts, body) = request.into_parts();
+    let body = match to_bytes(body, API_BODY_LIMIT).await {
+        Ok(body) => body,
+        Err(error) => return body_error(&error, INVALID_TOKEN),
+    };
+    tokio::task::spawn_blocking(move || {
+        let member = match auth.authenticate(&parts.headers) {
+            Ok(Some(Actor::Member(member))) => member,
+            Ok(Some(Actor::Token { .. })) => {
+                return api_error(StatusCode::FORBIDDEN, "Insufficient permission");
+            }
+            Ok(None) => return api_error(StatusCode::UNAUTHORIZED, "Authentication required"),
+            Err(_) => return internal_error(),
+        };
+        match route {
+            TokenRoute::List => match auth.list_tokens(&member) {
+                Ok(summaries) => Json(summaries.into_iter().map(token_summary).collect::<Vec<_>>())
+                    .into_response(),
+                Err(_) => internal_error(),
+            },
+            TokenRoute::Create => {
+                let input = is_json(&parts.headers).then(|| parse_json(&body)).flatten();
+                let Some((name, scope)) = input.as_ref().and_then(token_input) else {
+                    return api_error(StatusCode::BAD_REQUEST, INVALID_TOKEN);
+                };
+                match auth.create_token(&member, name, scope) {
+                    Ok((summary, token)) => {
+                        let mut response = token_summary(summary);
+                        response["token"] = json!(token);
+                        (StatusCode::CREATED, Json(response)).into_response()
+                    }
+                    Err(_) => internal_error(),
+                }
+            }
+            TokenRoute::Revoke(id) => {
+                let not_found = || api_error(StatusCode::NOT_FOUND, "Token not found");
+                let Some(id) = parse_id(&id) else {
+                    return not_found();
+                };
+                match auth.revoke_token(&member, &id) {
+                    Ok(true) => StatusCode::NO_CONTENT.into_response(),
+                    Ok(false) => not_found(),
+                    Err(_) => internal_error(),
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| internal_error())
+}
+
+fn token_input(input: &Value) -> Option<(&str, Scope)> {
+    let name = filter_text(input.get("name")?.as_str()?, 1, 100)?;
+    let scope = Scope::parse(input.get("scope")?.as_str()?)?;
+    Some((name, scope))
+}
+
+fn token_summary(summary: TokenSummary) -> Value {
+    json!({
+        "id": summary.id,
+        "name": summary.name,
+        "scope": summary.scope.as_str(),
+        "createdAt": items::timestamp(Some(summary.created_at)),
+    })
 }
 
 async fn auth_write(auth: Auth, route: AuthWrite, request: Request) -> Response {

@@ -14,6 +14,7 @@ use crate::password;
 
 pub const SESSION_COOKIE: &str = "snatch_session";
 pub const SESSION_LIFETIME: u32 = 30 * 24 * 60 * 60;
+const TOKEN_PREFIX: &str = "snatch_";
 
 const ADMIN_MEMBER: &str = "SELECT a.tenant_id, a.user_id, u.email
     FROM single_user_admin a JOIN users u ON u.id = a.user_id";
@@ -74,13 +75,44 @@ pub enum Scope {
     ReadWrite,
 }
 
+impl Scope {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "read_only" => Some(Self::ReadOnly),
+            "read_write" => Some(Self::ReadWrite),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::ReadWrite => "read_write",
+        }
+    }
+}
+
 impl FromSql for Scope {
     fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
-        match value.as_str()? {
-            "read_only" => Ok(Self::ReadOnly),
-            "read_write" => Ok(Self::ReadWrite),
-            _ => Err(rusqlite::types::FromSqlError::InvalidType),
-        }
+        Self::parse(value.as_str()?).ok_or(rusqlite::types::FromSqlError::InvalidType)
+    }
+}
+
+pub struct TokenSummary {
+    pub id: String,
+    pub name: String,
+    pub scope: Scope,
+    pub created_at: String,
+}
+
+impl TokenSummary {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            scope: row.get(2)?,
+            created_at: row.get(3)?,
+        })
     }
 }
 
@@ -269,6 +301,41 @@ impl Auth {
         Ok(())
     }
 
+    pub fn list_tokens(&self, member: &Member) -> rusqlite::Result<Vec<TokenSummary>> {
+        let conn = self.read_connection()?;
+        let mut statement = conn.prepare(
+            "SELECT id, name, scope, created_at FROM personal_access_tokens
+             WHERE tenant_id = ?1 ORDER BY created_at DESC, id DESC",
+        )?;
+        statement
+            .query_map([&member.tenant_id], TokenSummary::from_row)?
+            .collect()
+    }
+
+    pub fn create_token(
+        &self,
+        member: &Member,
+        name: &str,
+        scope: Scope,
+    ) -> AuthResult<(TokenSummary, String)> {
+        let secret = BASE64URL_NOPAD.encode(&password::random_bytes::<32>()?);
+        let token = format!("{TOKEN_PREFIX}{secret}");
+        let summary = self.write_connection()?.query_row(
+            "INSERT INTO personal_access_tokens (tenant_id, id, name, scope, token_hash)
+             VALUES (?1, random_uuid(), ?2, ?3, ?4) RETURNING id, name, scope, created_at",
+            params![member.tenant_id, name, scope.as_str(), token_hash(&token)],
+            TokenSummary::from_row,
+        )?;
+        Ok((summary, token))
+    }
+
+    pub fn revoke_token(&self, member: &Member, id: &str) -> AuthResult<bool> {
+        Ok(self.write_connection()?.execute(
+            "DELETE FROM personal_access_tokens WHERE tenant_id = ?1 AND id = ?2",
+            params![member.tenant_id, id],
+        )? == 1)
+    }
+
     pub fn write_connection(&self) -> AuthResult<Connection> {
         if !self.can_write() {
             return Err(
@@ -314,7 +381,7 @@ fn opaque_secret(value: &str) -> bool {
 
 fn bearer_token(value: &str) -> Option<&str> {
     let (scheme, token) = value.split_once(' ')?;
-    (scheme.eq_ignore_ascii_case("Bearer") && opaque_secret(token.strip_prefix("snatch_")?))
+    (scheme.eq_ignore_ascii_case("Bearer") && opaque_secret(token.strip_prefix(TOKEN_PREFIX)?))
         .then_some(token)
 }
 
