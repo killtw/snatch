@@ -22,14 +22,22 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: sudo apt-get update && sudo apt-get install -y poppler-utils
       - run: pnpm verify
-      - name: Test Rust article extraction and feed parsing
+      - name: Test Rust article extraction, feed parsing and transport
         working-directory: packages/article-extractor
         run: cargo test --locked
       - run: pnpm build:rust-extractor
       - name: Verify ingest with the Rust module
-        run: SNATCH_RUST_EXTRACTOR="$PWD/packages/article-extractor/target/release/snatch_article.node" pnpm --filter @snatch/ingest test
+        run: |
+          addon="$PWD/packages/article-extractor/target/release/snatch_article.node"
+          SNATCH_RUST_EXTRACTOR="$addon" SNATCH_RUST_TRANSPORT="$addon" pnpm --filter @snatch/ingest test
       - name: Verify discovery, polling and OPML with the Rust module
-        run: SNATCH_RUST_FEED_PARSER="$PWD/packages/article-extractor/target/release/snatch_article.node" pnpm --filter @snatch/api exec tsx --test test/feeds.test.ts test/feed-xml.test.ts
+        run: |
+          addon="$PWD/packages/article-extractor/target/release/snatch_article.node"
+          SNATCH_RUST_FEED_PARSER="$addon" SNATCH_RUST_TRANSPORT="$addon" pnpm --filter @snatch/api exec tsx --test test/feeds.test.ts test/feed-xml.test.ts
+      - name: Verify conditional polling and Chromium with Rust transport
+        run: |
+          PLAYWRIGHT_BROWSERS_PATH=0 pnpm --filter @snatch/ingest exec playwright-core install --with-deps --only-shell chromium
+          SNATCH_RUST_TRANSPORT="$PWD/packages/article-extractor/target/release/snatch_article.node" pnpm benchmark
       - run: pnpm --filter @snatch/web exec playwright-core install --with-deps --only-shell chromium
       - run: pnpm --filter @snatch/web test:browser
       - uses: docker/setup-buildx-action@v3

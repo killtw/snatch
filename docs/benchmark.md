@@ -183,3 +183,21 @@ JSON 的 `feedParser` 由 API 子行程回報。每輪使用新的合成 SQLite 
 | 304 總時間（ms） | 1,506.2 (1,502.1 至 1,553.9) | 1,498.5 (1,444.7 至 1,500.0) |
 
 首次抓取的總時間範圍重疊，未測得端到端加速。這些場景量到整個 worker，包含閒置退避、loopback HTTP、SQLite 與約 50 ms 的完成觀測間隔。304 路徑沒有執行 XML parser。未分離量測 parser CPU，也未驗證真實 feed 大小分布。
+
+## Phase 2b 單跳 HTTP 傳輸
+
+預設使用 TypeScript。執行 `pnpm build:rust-extractor` 後，將 `SNATCH_RUST_TRANSPORT` 設為可信任的 `snatch_article.node` 絕對路徑，再啟動 API。若模組無法載入，API 會中止啟動。解除設定並重啟 API 即可切回 TypeScript。此設定獨立於正文擷取器與 feed parser。
+
+Rust 處理正文擷取、feed discovery、polling 與 Chromium 攔截中的單跳 HTTP/1.1 GET 和 HEAD。TypeScript 每跳驗證 URL 與 DNS 位址，並決定可轉送的標頭。Rust 只連線至通過驗證的 IP，使用原始主機名設定 HTTP Host 和 TLS SNI，並以 Node 的預設信任根驗證 TLS。單一渲染工作中的並行請求共用已解壓位元組預算。Webhook POST 由 TypeScript 處理。
+
+先依「重跑」一節安裝 Chromium 並建置 ingest 與 API。在 Devbox shell 內執行下列命令，僅切換傳輸實作。
+
+```sh
+pnpm build:rust-extractor
+addon="$PWD/packages/article-extractor/target/release/snatch_article.node"
+unset SNATCH_RUST_EXTRACTOR SNATCH_RUST_FEED_PARSER SNATCH_RUST_TRANSPORT
+node scripts/benchmark.mjs > benchmark-transport-ts.json
+SNATCH_RUST_TRANSPORT="$addon" node scripts/benchmark.mjs > benchmark-transport-rust.json
+```
+
+JSON 的 `transport` 由 API 子行程回報。確認兩份報告的 `ok` 為 `true`。`feeds-304` 驗證條件標頭及既有項目，`dynamic-pages` 驗證 Chromium 取得腳本後存入的正文。每版各跑一輪可驗證行為。若要比較效能，請交錯重跑至少五輪並剖析瓶頸。

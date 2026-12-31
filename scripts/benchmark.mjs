@@ -290,6 +290,7 @@ async function main() {
   };
   const rustPath = process.env.SNATCH_RUST_EXTRACTOR;
   const feedParserPath = process.env.SNATCH_RUST_FEED_PARSER;
+  const transportPath = process.env.SNATCH_RUST_TRANSPORT;
   report.extractor = rustPath === undefined ? 'typescript' : 'rust';
   const children = [];
   let fixture;
@@ -311,11 +312,14 @@ async function main() {
       ...env, STORAGE_DIR: directory,
       ...(rustPath !== undefined && { SNATCH_RUST_EXTRACTOR: rustPath }),
       ...(feedParserPath !== undefined && { SNATCH_RUST_FEED_PARSER: feedParserPath }),
+      ...(transportPath !== undefined && { SNATCH_RUST_TRANSPORT: transportPath }),
       BROWSER_URL: browserInfo.endpoint, ALLOW_PRIVATE_FETCH: 'true',
     }, children, run);
-    const [{ port, feedParser }] = await once(app, 'message', { signal: AbortSignal.any([run.signal, AbortSignal.timeout(30_000)]) });
+    const [{ port, feedParser, transportBackend }] = await once(app, 'message', { signal: AbortSignal.any([run.signal, AbortSignal.timeout(30_000)]) });
     assert.equal(feedParser, feedParserPath === undefined ? 'typescript' : 'rust');
+    assert.equal(transportBackend, transportPath === undefined ? 'typescript' : 'rust');
     report.feedParser = feedParser;
+    report.transport = transportBackend;
     const api = client('http://127.0.0.1:' + port);
     await api('/auth/signup', {
       method: 'POST', body: { email: 'benchmark@example.invalid', password: randomUUID() },

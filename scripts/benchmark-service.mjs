@@ -41,7 +41,7 @@ if (service === 'browser') {
 } else if (service === 'app') {
   const require = createRequire(new URL('../apps/api/package.json', import.meta.url));
   const { serve } = require('@hono/node-server');
-  const { ingest } = await import('../packages/ingest/dist/index.js');
+  const { ingest, transportBackend } = await import('../packages/ingest/dist/index.js');
   const { Database, migrate } = await import('../apps/api/dist/db.js');
   const { createApp } = await import('../apps/api/dist/app.js');
   const { createHttpApp } = await import('../apps/api/dist/http.js');
@@ -59,7 +59,7 @@ if (service === 'browser') {
   const http = createHttpApp(app, join(process.env.STORAGE_DIR, 'web'));
   const server = serve({ fetch: http.fetch, hostname: '127.0.0.1', port: 0 }, ({ port }) => {
     process.env.PORT = String(port);
-    process.send({ port, feedParser });
+    process.send({ port, feedParser, transportBackend });
   });
   const stopWorker = startWorker(db, ingest, {
     interactive: [() => extractOne(db), () => workAi(db), () => deliverOne(db)],
