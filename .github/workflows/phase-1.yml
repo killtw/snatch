@@ -38,9 +38,16 @@ jobs:
           SNATCH_TEST_CHROMIUM="$(pnpm --silent --filter @snatch/ingest exec node -p 'require("playwright-core").chromium.executablePath()')"
           test -x "$SNATCH_TEST_CHROMIUM"
           export SNATCH_TEST_CHROMIUM
-          userns_restriction="$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)"
-          trap 'sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns="$userns_restriction"' EXIT
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          # Allow nested user namespaces only for the Chromium test and its children.
+          profile="$RUNNER_TEMP/snatch-chromium-test"
+          cat > "$profile" <<EOF
+          abi <abi/4.0>,
+          profile snatch-chromium-test "$PWD/apps/api-rust/target/debug/deps/chromium-*" flags=(unconfined) {
+            userns,
+          }
+          EOF
+          sudo apparmor_parser -a "$profile"
+          trap 'sudo apparmor_parser -R "$profile"' EXIT
           cargo test --locked --manifest-path apps/api-rust/Cargo.toml --test chromium -- --ignored
       - run: pnpm build:rust-migrations
       - name: Verify SQLite migrations across Rust and Node
