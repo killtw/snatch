@@ -45,6 +45,7 @@ type ItemSummary = ItemMetadata & { excerpt: string };
 export const itemMetadataFields = 'id, kind, source_id AS "sourceId", url, title, published_at AS "publishedAt", ' +
   'location, is_read AS "isRead", tags, progress, status';
 const fields = itemMetadataFields + ', html, markdown';
+const listFields = itemMetadataFields + ', created_at AS "createdAt", substr(markdown, 1, 160) AS preview';
 
 const detailFields = fields + ', full_html AS "fullHtml", full_markdown AS "fullMarkdown", full_content_status AS "fullContentStatus"';
 type ItemDetail = Item & { fullHtml: string; fullMarkdown: string; fullContentStatus: Item['status'] | null };
@@ -75,7 +76,7 @@ async function findItems<T extends ItemMetadata>(db: Database, tenantId: string,
 }
 
 export function listItems(db: Database, tenantId: string, filters: ItemFilters, page: ItemPage, summary: boolean) {
-  return findItems<ItemMetadata>(db, tenantId, filters, summary ? itemMetadataFields : fields, page);
+  return findItems<ItemMetadata>(db, tenantId, filters, summary ? listFields : fields, page);
 }
 
 export function listItemSummaries(db: Database, tenantId: string, filters: ItemFilters, page: ItemPage): Promise<ItemSummary[]> {
@@ -102,7 +103,7 @@ export async function createItem(db: Database, tenantId: string, url: string): P
 export async function updateItem(db: Database, tenantId: string, id: string, patch: z.infer<typeof itemPatch>, summary: boolean) {
   const { rows: [item] } = await db.query<ItemMetadata>(
     'UPDATE items SET location = COALESCE($3, location), is_read = COALESCE($4, is_read), ' +
-    'tags = COALESCE($5, tags), progress = COALESCE($6, progress) WHERE tenant_id = $1 AND id = $2 RETURNING ' + (summary ? itemMetadataFields : fields),
+    'tags = COALESCE($5, tags), progress = COALESCE($6, progress) WHERE tenant_id = $1 AND id = $2 RETURNING ' + (summary ? listFields : fields),
     [tenantId, id, patch.location ?? null, patch.isRead ?? null, patch.tags ?? null, patch.progress ?? null],
   );
   return item ?? null;
