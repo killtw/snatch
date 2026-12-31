@@ -1,12 +1,12 @@
-use std::{collections::HashSet, env, net::IpAddr, sync::LazyLock, time::Duration};
+use std::{collections::HashSet, env, io, net::IpAddr, sync::LazyLock, time::Duration};
 
 use axum::http::{HeaderMap, StatusCode, header};
 use snatch_article::{
     feed_html,
     feed_xml::{self, FEED_LIMIT, Feed},
-    transport::{HopResponse, HttpClient, PinnedRequest, ReadMethod, TransferBudget},
+    transport::{HopHead, HttpClient, PinnedRequest, ReadMethod, TransferBudget},
 };
-use tokio::{net::lookup_host, time::timeout};
+use tokio::{io::AsyncWrite, net::lookup_host, time::timeout};
 use url::{Host, Url};
 
 use crate::{items::trim_text, sources::Subscription};
@@ -21,19 +21,24 @@ pub fn feed_url(value: &str, base: Option<&Url>) -> Option<Url> {
     if trim_text(value).is_empty() || value.contains('\0') || value.encode_utf16().count() > 8192 {
         return None;
     }
-    let mut url = Url::options().base_url(base).parse(value).ok()?;
+    let mut url = http_url(value, base)?;
+    url.set_fragment(None);
+    (url.as_str().encode_utf16().count() <= 8192).then_some(url)
+}
+
+pub fn http_url(value: &str, base: Option<&Url>) -> Option<Url> {
+    let url = Url::options().base_url(base).parse(value).ok()?;
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
         || url.password().is_some()
     {
         return None;
     }
-    url.set_fragment(None);
-    (url.as_str().encode_utf16().count() <= 8192).then_some(url)
+    Some(url)
 }
 
 pub async fn discover(url: Url, api_port: u16) -> Option<Subscription> {
-    let transport = FeedTransport::new(api_port)?;
+    let transport = ResourceTransport::new(api_port)?;
     let (final_url, body) = transport.download(url.clone()).await?;
     let (address, final_url, feed, page_title) = match feed_xml::parse_feed(&body) {
         Ok(feed) => (url, final_url, feed, String::new()),
@@ -80,7 +85,7 @@ fn site_url(feed: &Feed, base: &Url) -> Option<Url> {
     })
 }
 
-struct FeedTransport {
+pub struct ResourceTransport {
     own_addresses: HashSet<IpAddr>,
     browser_host: String,
     browser_port: u16,
@@ -89,8 +94,8 @@ struct FeedTransport {
     allow_private: bool,
 }
 
-impl FeedTransport {
-    fn new(api_port: u16) -> Option<Self> {
+impl ResourceTransport {
+    pub fn new(api_port: u16) -> Option<Self> {
         let browser = env::var("BROWSER_URL")
             .ok()
             .filter(|value| !value.is_empty());
@@ -119,24 +124,47 @@ impl FeedTransport {
     }
 
     async fn download(&self, url: Url) -> Option<(Url, Vec<u8>)> {
-        timeout(FETCH_TIMEOUT, self.follow(url)).await.ok()?
+        let mut body = Vec::new();
+        let (url, status) = self.download_to(url, FEED_LIMIT, &mut body).await.ok()?;
+        (status == StatusCode::OK).then_some((url, body))
     }
 
-    async fn follow(&self, mut url: Url) -> Option<(Url, Vec<u8>)> {
-        let budget = TransferBudget::new(FEED_LIMIT);
+    pub async fn download_to(
+        &self,
+        mut url: Url,
+        limit: usize,
+        output: &mut (impl AsyncWrite + Unpin),
+    ) -> io::Result<(Url, StatusCode)> {
+        url.set_fragment(None);
+        if url.as_str().encode_utf16().count() > 8192 {
+            return Err(blocked());
+        }
+        timeout(FETCH_TIMEOUT, self.follow(url, limit, output))
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+    }
+
+    async fn follow(
+        &self,
+        mut url: Url,
+        limit: usize,
+        output: &mut (impl AsyncWrite + Unpin),
+    ) -> io::Result<(Url, StatusCode)> {
+        let budget = TransferBudget::new(limit);
         let mut service_addresses = None;
         for redirects in 0..=REDIRECT_LIMIT {
-            let (host, port) = (url.host()?, url.port_or_known_default()?);
-            let name = url.host_str()?.trim_matches(['[', ']']);
+            let host = url.host().ok_or_else(blocked)?;
+            let port = url.port_or_known_default().ok_or_else(blocked)?;
+            let name = url.host_str().ok_or_else(blocked)?.trim_matches(['[', ']']);
             if SERVICE_HOSTS.contains(&name.strip_suffix('.').unwrap_or(name))
                 || (name == self.browser_host && port == self.browser_port)
             {
-                return None;
+                return Err(blocked());
             }
             let mut addresses = match host {
                 Host::Ipv4(ip) => vec![ip.into()],
                 Host::Ipv6(ip) => vec![ip.into()],
-                Host::Domain(name) => resolve(name, port).await?,
+                Host::Domain(name) => resolve(name, port).await.ok_or_else(blocked)?,
             };
             if self.allow_private && service_addresses.is_none() {
                 let mut services = HashSet::new();
@@ -169,43 +197,49 @@ impl FeedTransport {
                                 || self.node_port == Some(port)))
                 })
             {
-                return None;
+                return Err(blocked());
             }
             addresses.truncate(4);
-            let HopResponse {
-                status,
-                headers,
-                body,
-            } = CLIENT
-                .read(
+            let HopHead { status, headers } = CLIENT
+                .read_to(
                     PinnedRequest {
                         url: url.clone(),
                         addresses,
                         method: ReadMethod::Get,
                         headers: HeaderMap::new(),
-                        limit: FEED_LIMIT,
+                        limit,
                     },
                     &budget,
+                    output,
                 )
-                .await
-                .ok()?;
-            if status == StatusCode::OK {
-                return Some((url, body));
+                .await?;
+            let Some(location) = headers
+                .get(header::LOCATION)
+                .filter(|value| !value.is_empty())
+                .filter(|_| matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308))
+            else {
+                return Ok((url, status));
+            };
+            if redirects == REDIRECT_LIMIT {
+                break;
             }
-            if redirects == REDIRECT_LIMIT
-                || !matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
-            {
-                return None;
-            }
-            let location = headers.get(header::LOCATION)?.as_bytes();
-            if location.is_empty() {
-                return None;
-            }
-            let location: String = location.iter().copied().map(char::from).collect();
-            url = feed_url(&location, Some(&url))?;
+            let location: String = location
+                .as_bytes()
+                .iter()
+                .copied()
+                .map(char::from)
+                .collect();
+            url = feed_url(&location, Some(&url)).ok_or_else(blocked)?;
         }
-        None
+        Err(blocked())
     }
+}
+
+fn blocked() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "Disallowed download destination or redirect",
+    )
 }
 
 async fn resolve(host: &str, port: u16) -> Option<Vec<IpAddr>> {

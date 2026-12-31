@@ -18,7 +18,7 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
 };
 use tokio_rustls::{
@@ -54,6 +54,28 @@ pub struct HopResponse {
     pub body: Vec<u8>,
 }
 
+pub struct HopHead {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+}
+
+#[derive(Debug)]
+pub enum BodyError {
+    Limit(&'static str),
+    Write(io::Error),
+}
+
+impl std::fmt::Display for BodyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Limit(message) => f.write_str(message),
+            Self::Write(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for BodyError {}
+
 pub struct TransferBudget(AtomicUsize);
 
 impl TransferBudget {
@@ -69,7 +91,9 @@ impl TransferBudget {
             })
             .expect("the budget update always supplies a value");
         if previous < bytes {
-            return Err(io::Error::other("Ingestion transfer limit exceeded"));
+            return Err(io::Error::other(BodyError::Limit(
+                "Ingestion transfer limit exceeded",
+            )));
         }
         Ok(())
     }
@@ -107,6 +131,22 @@ impl HttpClient {
         request: PinnedRequest,
         budget: &TransferBudget,
     ) -> io::Result<HopResponse> {
+        let mut body = Vec::new();
+        let HopHead { status, headers } = self.read_to(request, budget, &mut body).await?;
+        Ok(HopResponse {
+            status,
+            headers,
+            body,
+        })
+    }
+
+    /// Stream one pinned response into a caller-owned sink. Redirect bodies are skipped.
+    pub async fn read_to(
+        &self,
+        request: PinnedRequest,
+        budget: &TransferBudget,
+        output: &mut (impl AsyncWrite + Unpin),
+    ) -> io::Result<HopHead> {
         let url = &request.url;
         if !matches!(url.scheme(), "http" | "https")
             || !url.username().is_empty()
@@ -162,9 +202,9 @@ impl HttpClient {
                 Host::Ipv6(ip) => ServerName::from(IpAddr::from(ip)),
             };
             let stream = self.0.connect(name, socket).await?;
-            read_http(stream, outgoing, request.limit, budget).await
+            read_http(stream, outgoing, request.limit, budget, output).await
         } else {
-            read_http(socket, outgoing, request.limit, budget).await
+            read_http(socket, outgoing, request.limit, budget, output).await
         }
     }
 }
@@ -195,7 +235,8 @@ async fn read_http(
     request: Request<Empty<Bytes>>,
     limit: usize,
     budget: &TransferBudget,
-) -> io::Result<HopResponse> {
+    output: &mut (impl AsyncWrite + Unpin),
+) -> io::Result<HopHead> {
     let (mut sender, connection) = http1::Builder::new()
         .max_header_size(32 * 1024)
         .max_headers(1000)
@@ -214,22 +255,20 @@ async fn read_http(
             .headers
             .get(header::LOCATION)
             .is_some_and(|value| !value.is_empty());
-    let body = if redirect {
-        Vec::new()
-    } else {
+    if !redirect {
         read_body(
             body,
             &parts.headers,
             limit,
             budget,
             head || matches!(parts.status.as_u16(), 204 | 304),
+            output,
         )
         .await?
-    };
-    Ok(HopResponse {
+    }
+    Ok(HopHead {
         status: parts.status,
         headers: parts.headers,
-        body,
     })
 }
 
@@ -239,17 +278,18 @@ async fn read_body(
     limit: usize,
     budget: &TransferBudget,
     without_body: bool,
-) -> io::Result<Vec<u8>> {
+    output: &mut (impl AsyncWrite + Unpin),
+) -> io::Result<()> {
     if headers
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok())
         .is_some_and(|length| length > limit as u64)
     {
-        return Err(io::Error::other("Response too large"));
+        return Err(io::Error::other(BodyError::Limit("Response too large")));
     }
     if without_body {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let mut encodings = headers.get_all(header::CONTENT_ENCODING).iter();
     let encoding = encodings
@@ -264,49 +304,56 @@ async fn read_body(
         let stream = body
             .into_data_stream()
             .map(|chunk| chunk.map_err(io::Error::other));
-        return collect(StreamReader::new(stream), limit, budget).await;
+        return copy_body(StreamReader::new(stream), limit, budget, output).await;
     }
     let mut encoded = 0usize;
     let stream = body.into_data_stream().map(|chunk| {
         let chunk = chunk.map_err(io::Error::other)?;
         encoded += chunk.len();
         if encoded > limit {
-            return Err(io::Error::other("Encoded response too large"));
+            return Err(io::Error::other(BodyError::Limit(
+                "Encoded response too large",
+            )));
         }
         Ok(chunk)
     });
     let mut source = BufReader::new(StreamReader::new(stream));
-    let result = match encoding.as_slice() {
+    match encoding.as_slice() {
         b"gzip" | b"x-gzip" => {
             let mut decoder = GzipDecoder::new(&mut source);
             decoder.multiple_members(true);
-            collect(decoder, limit, budget).await
+            copy_body(decoder, limit, budget, output).await
         }
-        b"deflate" => collect(ZlibDecoder::new(&mut source), limit, budget).await,
-        b"br" => collect(BrotliDecoder::new(&mut source), limit, budget).await,
+        b"deflate" => copy_body(ZlibDecoder::new(&mut source), limit, budget, output).await,
+        b"br" => copy_body(BrotliDecoder::new(&mut source), limit, budget, output).await,
         _ => return Err(io::Error::other("Unsupported content encoding")),
     }?;
     // Some decoders finish before the HTTP body does. Apply the wire limit to the rest too.
     tokio::io::copy(&mut source, &mut tokio::io::sink()).await?;
-    Ok(result)
+    Ok(())
 }
 
-async fn collect(
+async fn copy_body(
     mut reader: impl AsyncRead + Unpin,
     limit: usize,
     budget: &TransferBudget,
-) -> io::Result<Vec<u8>> {
-    let mut body = Vec::new();
+    output: &mut (impl AsyncWrite + Unpin),
+) -> io::Result<()> {
+    let mut remaining = limit;
     let mut chunk = [0u8; 16 * 1024];
     loop {
         let bytes = reader.read(&mut chunk).await?;
         if bytes == 0 {
-            return Ok(body);
+            return Ok(());
         }
         budget.consume(bytes)?;
-        if bytes > limit - body.len() {
-            return Err(io::Error::other("Response too large"));
+        if bytes > remaining {
+            return Err(io::Error::other(BodyError::Limit("Response too large")));
         }
-        body.extend_from_slice(&chunk[..bytes]);
+        remaining -= bytes;
+        output
+            .write_all(&chunk[..bytes])
+            .await
+            .map_err(|error| io::Error::other(BodyError::Write(error)))?;
     }
 }

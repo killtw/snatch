@@ -864,13 +864,14 @@ function uploadEpub({ chapter = 'chapter%20one.xhtml', corrupt = false, extra }:
   return Buffer.concat([...local, ...central, end]);
 }
 
-test('Rust and Node accept and validate book uploads with the shared extraction queue', { skip: !rustBinary, timeout: 25_000 }, async (t) => {
+test('Rust and Node accept book uploads and imports with the shared extraction queue', { skip: !rustBinary, timeout: 55_000 }, async (t) => {
   const root = await readerRoot(t);
   const storage = await mkdtemp(join(tmpdir(), 'snatch-http-book-uploads-'));
   const path = join(storage, 'test.db');
   const db = new Database(path);
   const previousStorage = process.env.STORAGE_DIR;
   const previousLimit = process.env.MAX_UPLOAD_MB;
+  const previousPrivate = process.env.ALLOW_PRIVATE_FETCH;
   process.env.STORAGE_DIR = storage;
   process.env.MAX_UPLOAD_MB = '2';
   t.after(async () => {
@@ -878,6 +879,8 @@ test('Rust and Node accept and validate book uploads with the shared extraction 
     else process.env.STORAGE_DIR = previousStorage;
     if (previousLimit === undefined) delete process.env.MAX_UPLOAD_MB;
     else process.env.MAX_UPLOAD_MB = previousLimit;
+    if (previousPrivate === undefined) delete process.env.ALLOW_PRIVATE_FETCH;
+    else process.env.ALLOW_PRIVATE_FETCH = previousPrivate;
     await db.end();
     await rm(storage, { recursive: true, force: true });
   });
@@ -893,11 +896,70 @@ test('Rust and Node accept and validate book uploads with the shared extraction 
   const writable = { ...baseline, SNATCH_RUST_API_DATABASE_WRITE: 'true' };
   const configured = { SNATCH_RUST_API_STORAGE_DIR: storage };
   const node = await startNodeListener(t, root, db, { singleUser: false, allowSignup: false, autoLogin: false });
-  const { port: rust } = await startRustListener(t, root, { ...writable, ...configured, MAX_UPLOAD_MB: '2', PATH: process.env.PATH ?? '' });
+  const { port: rust } = await startRustListener(t, root, {
+    ...writable, ...configured, ALLOW_PRIVATE_FETCH: 'true', MAX_UPLOAD_MB: '2', PATH: process.env.PATH ?? '',
+  });
+  const { port: publicOnly } = await startRustListener(t, root, { ...writable, ...configured });
   const { port: ro } = await startRustListener(t, root, { ...baseline, ...configured });
   const { port: unconfigured } = await startRustListener(t, root, writable);
   const pdf = uploadPdf();
   const epub = uploadEpub({ extra: [['padding', randomBytes(1_300_000)]] });
+  const compressedBook = gzipSync(epub);
+  const json = { 'Content-Type': 'Application/JSON; charset=utf-8' };
+  const downloadError = { error: 'Unable to download book from URL' };
+  const importBook = async (port: number, status: number, headers: RequestOptions['headers'], body: unknown, expected?: unknown) => {
+    const response = await getResponse(port, '/api/books/import', {
+      method: 'POST', headers, body: typeof body === 'string' ? body : JSON.stringify(body),
+    });
+    assert.equal(response.status, status, response.body);
+    assert.equal(response.headers.get('Cache-Control'), 'no-store');
+    const result = JSON.parse(response.body);
+    if (expected !== undefined) assert.deepEqual(result, expected);
+    return result;
+  };
+  const hits: string[] = [];
+  const finalPath = '/download/dir%5C%E2%80%AE%E6%9B%B8.pdf?edition=2';
+  const imports = createServer((req, res) => {
+    hits.push(req.url!);
+    assert.equal(req.headers.authorization, undefined);
+    assert.equal(req.headers.cookie, undefined);
+    switch (req.url) {
+      case '/redirect': return res.writeHead(302, { Location: finalPath + '#chapter' }).end('Ignored redirect body');
+      case finalPath:
+        res.writeHead(206, { 'Content-Encoding': 'gzip', 'Content-Disposition': 'attachment; filename=ignored.epub' });
+        res.write(compressedBook.subarray(0, 64));
+        return res.end(compressedBook.subarray(64));
+      case '/blocked': return res.writeHead(302, { Location: 'ftp://127.0.0.1/book' }).end();
+      case '/own-api': return res.writeHead(302, { Location: 'http://127.0.0.1:' + rust + '/api/health' }).end();
+      case '/loop': return res.writeHead(302, { Location: '/loop' }).end();
+      case '/declared-large': return res.writeHead(200, { 'Content-Length': 2 * 1024 * 1024 + 1 }).end();
+      case '/wire-large': return res.writeHead(200, { 'Transfer-Encoding': 'chunked' }).end(Buffer.alloc(2 * 1024 * 1024 + 1));
+      case '/decoded-large': return res.writeHead(200, { 'Content-Encoding': 'gzip' }).end(gzipSync(Buffer.alloc(2 * 1024 * 1024 + 1)));
+      case '/invalid': return res.end('Not a book');
+      case '/stalled':
+        res.write('Incomplete book');
+        return;
+      default: return res.writeHead(404).end();
+    }
+  });
+  imports.listen(0, '127.0.0.1');
+  await once(imports, 'listening');
+  t.after(() => {
+    imports.closeAllConnections();
+    return new Promise<void>((resolve, reject) => imports.close(error => error ? reject(error) : resolve()));
+  });
+  const address = imports.address();
+  assert.ok(address && typeof address === 'object');
+  const origin = 'http://127.0.0.1:' + address.port;
+  const input = { url: ' ' + origin + '/redirect#initial ' };
+  await importBook(ro, 404, { ...write, ...json }, input);
+  await importBook(unconfigured, 404, { ...write, ...json }, input);
+  process.env.ALLOW_PRIVATE_FETCH = 'false';
+  for (const port of [node, publicOnly]) {
+    await importBook(port, 422, { ...write, ...json }, input, downloadError);
+  }
+  assert.equal(hits.length, 0);
+  process.env.ALLOW_PRIVATE_FETCH = 'true';
   const upload = (port: number, status: number, headers: RequestOptions['headers'], body?: Buffer) =>
     getResponse(port, '/api/books/upload', { method: 'POST', headers, body }).then((response) => {
       assert.equal(response.status, status, response.body);
@@ -961,13 +1023,71 @@ test('Rust and Node accept and validate book uploads with the shared extraction 
     }
   }
 
+  await importBook(rust, 422, { ...write, ...json }, { url: origin + '/own-api' }, downloadError);
+  for (const [port, actor] of [[node, member], [rust, write]] as const) {
+    const peer = port === rust ? node : rust;
+    const headers = { ...actor, ...json };
+    const before: number = hits.length;
+    await importBook(port, 401, json, input, { error: 'Authentication required' });
+    await importBook(port, 403, { ...read, ...json }, input, { error: 'Insufficient permission' });
+    await importBook(port, 403, { ...headers, Origin: 'https://reader.invalid' }, input, { error: 'Cross-origin request' });
+    const invalidUrl = { error: 'Enter an HTTP or HTTPS URL without credentials' };
+    await importBook(port, 400, actor, input, invalidUrl);
+    for (const body of ['{', { ...input, title: 'Extra field' }, { url: 'https://user@127.0.0.1' }, { url: 'file:///tmp/book' }]) {
+      await importBook(port, 400, headers, body, invalidUrl);
+    }
+    assert.equal(hits.length, before);
+    for (const path of ['/missing', '/blocked', '/loop']) {
+      await importBook(port, 422, headers, { url: origin + path }, downloadError);
+    }
+    await importBook(port, 415, headers, { url: origin + '/invalid' }, { error: 'Expected a valid PDF or EPUB' });
+    for (const path of ['/declared-large', '/wire-large', '/decoded-large']) {
+      await importBook(port, 413, headers, { url: origin + path }, { error: 'Book is too large' });
+    }
+    const result = await importBook(port, 201, headers, input);
+    const { id } = result;
+    assert.match(id, /^[a-f0-9-]{36}$/);
+    assert.deepEqual(result, { id });
+    ids.push(id);
+    const details = await getResponse(peer, '/api/books/' + id, { headers: read });
+    assert.equal(details.status, 200);
+    assert.deepEqual(JSON.parse(details.body), {
+      id, kind: 'epub', title: '書.epub', filename: '書.epub', author: null, page: null, cfi: null, pageCount: null, hasCover: false,
+    });
+    const file = await getResponse(peer, '/api/books/' + id + '/file', { headers: read });
+    assert.equal(file.status, 200);
+    assert.deepEqual(file.bytes, epub);
+    assert.equal((await getResponse(peer, '/api/books/' + id + '/file', { headers: foreign })).status, 404);
+    const item = await getResponse(peer, '/api/items/' + id, { headers: read });
+    assert.equal(item.status, 200);
+    assert.equal(JSON.parse(item.body).url, origin + finalPath);
+  }
+
+  const stalled: Promise<unknown>[] = [];
+  for (const port of [node, rust]) {
+    for (let slot = 0; slot < 2; slot++) {
+      const ready = once(imports, 'request');
+      stalled.push(importBook(port, 422, { ...write, ...json }, { url: origin + '/stalled' }, downloadError));
+      const [req] = await ready;
+      assert.equal(req.url, '/stalled');
+    }
+    await upload(port, 503, write, pdf);
+  }
+  await Promise.all(stalled);
+  for (const port of [node, rust]) {
+    await importBook(port, 422, { ...write, ...json }, { url: origin + '/missing' }, downloadError);
+  }
+
   const books = join(storage, 'books', reader.tenantId);
   const listOriginals = async () => (await Promise.all((await readdir(books)).map(async id =>
     (await readdir(join(books, id))).map(name => id + '/' + name)))).flat().sort();
   const originals = ids.map(id => id + '/original').sort();
   assert.deepEqual(await listOriginals(), originals);
   await db.query("CREATE TRIGGER reject_upload BEFORE INSERT ON ebook_jobs BEGIN SELECT RAISE(ABORT, 'fixture failure'); END");
-  for (const port of [node, rust]) await upload(port, 500, write, epub);
+  for (const port of [node, rust]) {
+    await upload(port, 500, write, epub);
+    await importBook(port, 500, { ...write, ...json }, input);
+  }
   assert.deepEqual(await listOriginals(), originals);
   assert.equal((await db.query('SELECT id FROM items')).rowCount, ids.length);
   assert.equal((await db.query('SELECT item_id FROM ebooks')).rowCount, ids.length);

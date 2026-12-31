@@ -367,11 +367,14 @@ async fn api(
     {
         source_request(auth.clone(), route, request, api_port).await
     } else if request.method() == Method::POST
-        && request.uri().path() == "/api/books/upload"
+        && matches!(
+            request.uri().path(),
+            "/api/books/upload" | "/api/books/import"
+        )
         && let Some(auth) = auth.as_ref().filter(|auth| auth.can_write())
         && let Some(storage) = book_storage.as_ref()
     {
-        upload_book(auth.clone(), storage.clone(), request).await
+        receive_book(auth.clone(), storage.clone(), request, api_port).await
     } else if let Some(auth) = auth.as_ref()
         && let Some(route) = BookRoute::from_request(&request, auth.can_write())
     {
@@ -785,7 +788,12 @@ async fn subscribe_feed(
     }
 }
 
-async fn upload_book(auth: Auth, storage: Arc<BookStorage>, request: Request) -> Response {
+async fn receive_book(
+    auth: Auth,
+    storage: Arc<BookStorage>,
+    request: Request,
+    api_port: u16,
+) -> Response {
     let (parts, body) = request.into_parts();
     let headers = parts.headers;
     let (auth, actor, headers) = match tokio::task::spawn_blocking(move || {
@@ -818,32 +826,61 @@ async fn upload_book(auth: Auth, storage: Arc<BookStorage>, request: Request) ->
     let Some(limit) = book_upload::limit() else {
         return internal_error();
     };
-    if headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
-        .is_some_and(|length| length > limit)
-    {
-        return upload_error(UploadError::TooLarge);
-    }
-    let staged = match StagedBook::receive(body, limit).await {
-        Ok(staged) => staged,
-        Err(error) => return upload_error(error),
-    };
-    let result = tokio::spawn(async move {
-        let _slot = slot;
-        let raw_name = headers.get("x-filename").map(|value| {
+    let (staged, raw_name, source_url) = if parts.uri.path() == "/api/books/import" {
+        const INVALID: &str = "Enter an HTTP or HTTPS URL without credentials";
+        if !is_json(&headers) {
+            return api_error(StatusCode::BAD_REQUEST, INVALID);
+        }
+        let body = match to_bytes(body, API_BODY_LIMIT).await {
+            Ok(body) => body,
+            Err(error) => return body_error(&error, INVALID),
+        };
+        let Some(url) = parse_json(&body).and_then(|value| {
+            let object = value.as_object()?;
+            let url = crate::items::trim_text(object.get("url")?.as_str()?);
+            if object.len() != 1 || url.encode_utf16().count() > 8192 {
+                return None;
+            }
+            crate::feed_fetch::http_url(url, None)
+        }) else {
+            return api_error(StatusCode::BAD_REQUEST, INVALID);
+        };
+        let (staged, url) = match StagedBook::download(url, limit, api_port).await {
+            Ok(book) => book,
+            Err(error) => return upload_error(error),
+        };
+        let name = url.path().rsplit('/').next().map(str::to_owned);
+        (staged, name, String::from(url))
+    } else {
+        if headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+            .is_some_and(|length| length > limit)
+        {
+            return upload_error(UploadError::TooLarge);
+        }
+        let staged = match StagedBook::receive(body, limit).await {
+            Ok(staged) => staged,
+            Err(error) => return upload_error(error),
+        };
+        let name = headers.get("x-filename").map(|value| {
             value
                 .as_bytes()
                 .iter()
                 .map(|&byte| char::from(byte))
                 .collect::<String>()
         });
+        (staged, name, String::new())
+    };
+    let result = tokio::spawn(async move {
+        let _slot = slot;
         staged
             .save(
                 auth,
                 &storage,
                 actor.tenant_id().to_owned(),
                 raw_name.as_deref(),
+                &source_url,
             )
             .await
     })
@@ -863,6 +900,10 @@ fn upload_error(error: UploadError) -> Response {
             "Expected a valid PDF or EPUB",
         ),
         UploadError::TimedOut => api_error(StatusCode::REQUEST_TIMEOUT, "Upload timed out"),
+        UploadError::Download => api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Unable to download book from URL",
+        ),
         UploadError::Internal => internal_error(),
     }
 }

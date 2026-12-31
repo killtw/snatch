@@ -4,11 +4,13 @@ use axum::body::Body;
 use http_body_util::BodyExt;
 use rusqlite::{TransactionBehavior, params};
 use snatch_api::auth::Auth;
+use snatch_article::transport::BodyError;
 use tempfile::TempDir;
 use tokio::{fs::File, io::AsyncWriteExt, time::timeout};
+use url::Url;
 use uuid::Uuid;
 
-use crate::{book_format, books::BookStorage};
+use crate::{book_format, books::BookStorage, feed_fetch::ResourceTransport};
 
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -16,6 +18,7 @@ pub enum UploadError {
     TooLarge,
     InvalidBook,
     TimedOut,
+    Download,
     Internal,
 }
 
@@ -47,7 +50,7 @@ pub struct StagedBook {
 }
 
 impl StagedBook {
-    pub async fn receive(mut body: Body, limit: u64) -> Result<Self, UploadError> {
+    async fn stage() -> Result<(TempDir, File), UploadError> {
         let (directory, file) = tokio::task::spawn_blocking(|| -> io::Result<_> {
             use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
@@ -64,7 +67,11 @@ impl StagedBook {
         })
         .await
         .map_err(|_| UploadError::Internal)??;
-        let mut file = File::from_std(file);
+        Ok((directory, File::from_std(file)))
+    }
+
+    pub async fn receive(mut body: Body, limit: u64) -> Result<Self, UploadError> {
+        let (directory, mut file) = Self::stage().await?;
         let size = timeout(TRANSFER_TIMEOUT, async {
             let mut size = 0;
             while let Some(frame) = body.frame().await {
@@ -85,12 +92,37 @@ impl StagedBook {
         Ok(Self { directory, size })
     }
 
+    pub async fn download(url: Url, limit: u64, api_port: u16) -> Result<(Self, Url), UploadError> {
+        let transport = ResourceTransport::new(api_port).ok_or(UploadError::Download)?;
+        let (directory, mut file) = Self::stage().await?;
+        let (url, status) = transport
+            .download_to(url, limit as usize, &mut file)
+            .await
+            .map_err(|error| {
+                match error
+                    .get_ref()
+                    .and_then(|cause| cause.downcast_ref::<BodyError>())
+                {
+                    Some(BodyError::Limit(_)) => UploadError::TooLarge,
+                    Some(BodyError::Write(_)) => UploadError::Internal,
+                    None => UploadError::Download,
+                }
+            })?;
+        if !status.is_success() {
+            return Err(UploadError::Download);
+        }
+        file.flush().await?;
+        let size = file.metadata().await?.len();
+        Ok((Self { directory, size }, url))
+    }
+
     pub async fn save(
         self,
         auth: Auth,
         storage: &BookStorage,
         tenant: String,
         raw_name: Option<&str>,
+        source_url: &str,
     ) -> Result<String, UploadError> {
         let path = self.directory.path().join("original");
         let format = book_format::validate(&path)
@@ -113,13 +145,14 @@ impl StagedBook {
         })
         .await
         .map_err(|_| UploadError::TimedOut)??;
+        let source_url = source_url.to_owned();
         tokio::task::spawn_blocking(move || {
             pending.publish()?;
             let mut conn = auth.write_connection().map_err(|_| UploadError::Internal)?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute(
-                "INSERT INTO items (tenant_id, id, kind, url, title) VALUES (?1, ?2, ?3, '', ?4)",
-                params![tenant, id, kind, name],
+                "INSERT INTO items (tenant_id, id, kind, url, title) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![tenant, id, kind, source_url, name],
             )?;
             tx.execute(
                 "INSERT INTO ebooks (tenant_id, item_id, filename, byte_length, page_count) VALUES (?1, ?2, ?3, ?4, ?5)",
