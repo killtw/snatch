@@ -20,7 +20,7 @@ pub const SESSION_COOKIE: &str = "snatch_session";
 pub const SESSION_LIFETIME: u32 = 30 * 24 * 60 * 60;
 const TOKEN_PREFIX: &str = "snatch_";
 static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:[a-z0-9_'+-]+.)*[a-z0-9_'+-]*[a-z0-9_+-]@(?:[a-z0-9][a-z0-9-]*.)+[a-z]{2,}$")
+    Regex::new(r"^(?:[a-z0-9_'+-]+\.)*[a-z0-9_'+-]*[a-z0-9_+-]@(?:[a-z0-9][a-z0-9-]*\.)+[a-z]{2,}$")
         .unwrap()
 });
 

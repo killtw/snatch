@@ -876,6 +876,8 @@ test('Rust provisions development accounts through create-user and opt-in admin 
   rejectCli([email], { SINGLE_USER_MODE: 'false', SNATCH_RUST_API_DATABASE_WRITE: 'true', DATABASE_PATH: path }, /SNATCH_RUST_API_DATABASE_PATH/);
   rejectCli([email, 'extra'], multi, /one email argument/);
   rejectCli(['invalid'], multi, /valid email/);
+  rejectCli(['a b@example.test'], multi, /valid email/);
+  rejectCli(['user@exampletest'], multi, /valid email/);
   rejectCli([email], multi, /valid email/, '');
   rejectCli([email], multi, /valid email/, 'x'.repeat(1025));
   await rejectStartup({ ...env, SNATCH_RUST_API_SEED_ADMIN: 'true' }, /requires single-user mode and/);
