@@ -76,6 +76,17 @@ CPU 時間（ms）
 
 各場景沿用上一場景之後的行程與資料庫。全文擷取的總時間包含 worker 起跑前的等待。這些數字用於重跑同一組工作負載，目前尚未做瓶頸剖析。
 
+## 遷移期間的資源預算
+
+比較版本時，在同一台基準主機交錯執行兩版各五輪，沿用相同的 Chromium、場景順序與工作量。每輪都要通過全部驗證。以下初始預算取五輪觀測上限向上取整，供人工檢查各版的五輪中位數。
+
+- 閒置時 App 峰值 RSS 上限為 260 MiB。
+- 120 篇全文的 App CPU 時間上限為 1,400 ms，App 峰值 RSS 上限為 460 MiB，佇列完成時間 P95 上限為 7,400 ms。
+- 動態頁面的同步合計峰值 RSS 上限為 820 MiB。
+- 240 次並行讀取的 API P95 上限為 7 ms。
+
+超出預算時先核對負載和各輪範圍，再重測並記錄原因。更換平台時先重跑 Node.js 基準。Linux 的秒級 CPU 取樣只適合觀察較長的工作。
+
 ## Docker 映像大小
 
 Docker 可用時，在相同平台建置兩個 targets，再讀取 Docker 的映像大小。`.Size` 以 bytes 計，兩個映像的總和包含各自計入的共用 layers。
@@ -87,4 +98,4 @@ docker image inspect snatch-benchmark-app snatch-benchmark-browser \
   --format '{{join .RepoTags ","}} {{.Os}}/{{.Architecture}} {{.Size}}'
 ```
 
-基準主機沒有 Docker，映像大小待量。
+基準主機沒有 Docker，映像大小待量。GitHub Actions 的 Phase 1 工作流程會在建置後將兩個映像的大小寫入工作摘要。
