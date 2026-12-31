@@ -17,6 +17,8 @@ const concurrency = 8;
 const readRounds = 15;
 const itemPage = '/items?location=feed&fields=summary&limit=100';
 const feedsOnly = process.argv.includes('--feeds-only');
+const multiHost = process.argv.includes('--rss-multi-host');
+const feedDelayMs = multiHost ? 80 : 0;
 
 async function parallel(tasks, run) {
   const results = await Promise.allSettled(tasks.map(run));
@@ -163,6 +165,7 @@ async function runScenes({ api, db, fixture, run, pids, report }) {
       result.completed = verified.size;
       result.failed = expected - verified.size;
       result.successRate = verified.size / expected;
+      if (name.startsWith('feeds-')) result.peakFeedRequests = fixture.feedPeaks();
       Object.assign(result, await stopSampling());
     }
   }
@@ -178,10 +181,11 @@ async function runScenes({ api, db, fixture, run, pids, report }) {
 
   for (const status of [200, 304]) {
     await scene(status === 200 ? 'feeds-first' : 'feeds-304', feedCount, async check => {
+      fixture.resetFeedPeaks();
       const horizon = new Date(Date.now() + 10 * 60_000).toISOString();
       if (status === 200) {
         const opml = '<?xml version="1.0"?><opml version="2.0"><body>' + feedPaths.map((path, i) =>
-          '<outline type="rss" text="' + rssTitle(i) + '" xmlUrl="' + fixture.origin + path + '"/>',
+          '<outline type="rss" text="' + rssTitle(i) + '" xmlUrl="' + fixture.feedUrl(i, path) + '"/>',
         ).join('') + '</body></opml>';
         assert.deepEqual(await check.call('/feeds/opml', { method: 'POST', body: opml, type: 'text/xml' }), { imported: feedCount });
       } else {
@@ -204,6 +208,12 @@ async function runScenes({ api, db, fixture, run, pids, report }) {
         }
         return finished === feedCount;
       }, check.signal);
+      const peaks = fixture.feedPeaks();
+      assert.ok(peaks.global >= 1 && peaks.global <= report.rssConcurrency, 'RSS global request limit violated');
+      for (const peak of Object.values(peaks.byHost)) {
+        assert.ok(peak <= Math.min(report.rssConcurrency, report.rssHostConcurrency), 'RSS host request limit violated');
+      }
+      if (multiHost) assert.equal(Object.keys(peaks.byHost).length, 3);
       const items = await readFeedItems(check.call);
       if (status === 304) {
         const sortedIds = rows => rows.map(row => row.id).sort();
@@ -285,12 +295,13 @@ async function main() {
     schemaVersion: 1,
     node: process.version, platform: process.platform, release: release(), arch: process.arch,
     parallelism: availableParallelism(), initialLoadAverage: loadavg(),
-    workload: { feedCount, dynamicCount, idleMs, concurrency, readRounds, sampleIntervalMs, pollIntervalMs, timeoutMs },
+    workload: { feedCount, dynamicCount, idleMs, concurrency, readRounds, sampleIntervalMs, pollIntervalMs, timeoutMs, multiHost, feedDelayMs },
     scenes: [],
   };
   const rustPath = process.env.SNATCH_RUST_EXTRACTOR;
   const feedParserPath = process.env.SNATCH_RUST_FEED_PARSER;
   const transportPath = process.env.SNATCH_RUST_TRANSPORT;
+  const rssLimit = process.env.SNATCH_RSS_CONCURRENCY;
   report.extractor = rustPath === undefined ? 'typescript' : 'rust';
   const children = [];
   let fixture;
@@ -299,7 +310,7 @@ async function main() {
   try {
     const profile = join(directory, 'profile');
     await Promise.all([mkdir(profile), mkdir(join(directory, 'web'))]);
-    fixture = await startFixture();
+    fixture = await startFixture({ multiHost, feedDelayMs });
     const env = {
       NODE_ENV: 'production', PATH: process.env.PATH, HOME: profile, TMPDIR: directory,
       XDG_CONFIG_HOME: profile, XDG_CACHE_HOME: profile, XDG_DATA_HOME: profile,
@@ -313,13 +324,16 @@ async function main() {
       ...(rustPath !== undefined && { SNATCH_RUST_EXTRACTOR: rustPath }),
       ...(feedParserPath !== undefined && { SNATCH_RUST_FEED_PARSER: feedParserPath }),
       ...(transportPath !== undefined && { SNATCH_RUST_TRANSPORT: transportPath }),
+      ...(rssLimit !== undefined && { SNATCH_RSS_CONCURRENCY: rssLimit }),
       BROWSER_URL: browserInfo.endpoint, ALLOW_PRIVATE_FETCH: 'true',
     }, children, run);
-    const [{ port, feedParser, transportBackend }] = await once(app, 'message', { signal: AbortSignal.any([run.signal, AbortSignal.timeout(30_000)]) });
+    const [{ port, feedParser, transportBackend, rss, rssHostConcurrency }] = await once(app, 'message', { signal: AbortSignal.any([run.signal, AbortSignal.timeout(30_000)]) });
     assert.equal(feedParser, feedParserPath === undefined ? 'typescript' : 'rust');
     assert.equal(transportBackend, transportPath === undefined ? 'typescript' : 'rust');
     report.feedParser = feedParser;
     report.transport = transportBackend;
+    report.rssConcurrency = rss;
+    report.rssHostConcurrency = rssHostConcurrency;
     const api = client('http://127.0.0.1:' + port);
     await api('/auth/signup', {
       method: 'POST', body: { email: 'benchmark@example.invalid', password: randomUUID() },

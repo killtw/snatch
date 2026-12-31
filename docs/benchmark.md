@@ -201,3 +201,37 @@ SNATCH_RUST_TRANSPORT="$addon" node scripts/benchmark.mjs > benchmark-transport-
 ```
 
 JSON 的 `transport` 由 API 子行程回報。確認兩份報告的 `ok` 為 `true`。`feeds-304` 驗證條件標頭及既有項目，`dynamic-pages` 驗證 Chromium 取得腳本後存入的正文。每版各跑一輪可驗證行為。若要比較效能，請交錯重跑至少五輪並剖析瓶頸。
+
+## Phase 2c RSS 並行抓取
+
+API 啟動時讀取 `SNATCH_RSS_CONCURRENCY`，預設為 4，可設為 1 至 8 的整數。設為 1 並重啟 API 即可恢復序列抓取。RSS worker 在單一 API 行程內共用這個上限。所有租戶的同一訂閱主機最多同時處理 2 筆輪詢。重新導向和標題補抓也按每次 HTTP 請求的目的主機限為 2 筆。主機以 URL hostname 為準，忽略連接埠與結尾的點。多個 DNS 名稱仍各自計數。
+
+worker 會跳過已達上限的訂閱主機，並保留既有交易領取與租約。網路請求在交易結束後執行。若多筆工作在重新導向後等待同一目的主機，等待期間仍會占用全域輪詢名額，且計入原有的 HTTP 逾時。關機時 worker 停止領取，等在途工作寫回後才關閉 SQLite。
+
+依「重跑」一節安裝 Chromium，在 Devbox shell 內建置並交錯執行兩種並行設定。兩種設定使用相同的 release Rust 傳輸模組與 TypeScript feed parser。
+
+```sh
+pnpm build:rust-extractor
+pnpm --filter @snatch/ingest build
+pnpm --filter @snatch/api build
+export SNATCH_RUST_TRANSPORT="$PWD/packages/article-extractor/target/release/snatch_article.node"
+unset SNATCH_RUST_EXTRACTOR SNATCH_RUST_FEED_PARSER
+for round in 1 2 3 4 5; do
+  SNATCH_RSS_CONCURRENCY=1 node scripts/benchmark.mjs --feeds-only --rss-multi-host > "benchmark-rss-serial-$round.json" || break
+  SNATCH_RSS_CONCURRENCY=4 node scripts/benchmark.mjs --feeds-only --rss-multi-host > "benchmark-rss-parallel-$round.json" || break
+done
+```
+
+`--rss-multi-host` 將 120 筆訂閱平均分配到三個名稱，依序使用 `127.0.0.1`、`localhost` 和 `[::1]`。fixture 只監聽 loopback，每個回應延後 80 ms。`peakFeedRequests` 由 HTTP fixture 記錄全域與每主機的在途請求峰值。runner 核對每路徑只請求一次、HTTP 狀態、重排時間與讀回的項目。兩個 RSS 場景各驗證 120 筆完成。量測包括 worker 退避、HTTP、解析、SQLite 與完成觀測。
+
+在 Mac16,10（arm64，10 個邏輯核心，Darwin 27.2.0）使用 Node.js 24.24.0、Playwright 1.66.0 與 Rust 1.101.0 release，交錯執行各五輪。每輪起始的 1 分鐘 load average 為 2.63 至 3.75。十輪共驗證 1,200 次 200 與 1,200 次 304，失敗數為 0。兩個場景每輪皆達到表列的 HTTP 峰值。
+
+| 指標 | 序列 1 的中位數（範圍） | 並行 4 的中位數（範圍） |
+| --- | ---: | ---: |
+| HTTP 峰值（全域／每主機） | 1／1 | 4／2 |
+| 首次抓取總時間（秒） | 12.56（12.51 至 12.59） | 4.62（4.57 至 4.63） |
+| 304 總時間（秒） | 11.42（11.39 至 11.48） | 3.58（3.54 至 3.63） |
+| 首次抓取 App 峰值 RSS（MiB） | 299.23（293.17 至 301.25） | 295.17（238.86 至 301.67） |
+| 304 App 峰值 RSS（MiB） | 295.45（205.83 至 311.25） | 298.81（292.91 至 335.88） |
+
+首次抓取總時間少 63%，304 少 69%。瓶頸是 fixture 的 HTTP 等待。單是 120 次、每次 80 ms 的延遲，序列耗時至少 9.6 秒，四個全域名額的理想下限為 2.4 秒。首次抓取的 App CPU 中位數為序列 630 ms、並行 420 ms。尖峰 RSS 範圍重疊，304 的最高取樣值由 311.25 MiB 增至 335.88 MiB。fixture 使用小型 XML，每輪的 App RSS 無法代表大 feed 或長時間執行的記憶體開銷。真實網路、正式 feed 大小分布與多 API 行程均未納入。
