@@ -10,8 +10,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createApp } from '../src/app.js';
 import { createToken, seedAdmin } from '../src/auth.js';
 import { Database, migrate } from '../src/db.js';
+import { createRustIngestionClaim } from '../src/ingestion-rust.js';
 import type { Item } from '../src/items.js';
-import { workOne } from '../src/worker.js';
+import { workOne, type Ingest } from '../src/worker.js';
 
 const config = { singleUser: false, autoLogin: false, allowSignup: true };
 const password = 'fixture-password';
@@ -65,11 +66,18 @@ async function ids(response: Response | Promise<Response>) {
 }
 
 test('SQLite API and ingestion worker', { timeout: 15_000 }, async (t) => {
-  const db = new Database(':memory:');
-  t.after(() => db.end());
+  const runner = process.env.SNATCH_RUST_INGESTION_WORKER;
+  const directory = runner && await mkdtemp(join(tmpdir(), 'snatch-api-worker-'));
+  const db = new Database(directory ? join(directory, 'test.db') : ':memory:');
+  t.after(async () => {
+    await db.end();
+    if (directory) await rm(directory, { recursive: true, force: true });
+  });
   await migrate(db);
   await migrate(db);
   const app = createApp(db, config);
+  const claim = runner ? createRustIngestionClaim(db, runner) : undefined;
+  const work = (ingest: Ingest, leaseMs?: number) => workOne(db, ingest, leaseMs, claim);
 
   await t.test('migrations replace the creation-time index with the unread inbox index', async () => {
     const { rows } = await db.query(
@@ -402,7 +410,7 @@ test('SQLite API and ingestion worker', { timeout: 15_000 }, async (t) => {
       assert.equal((await post()).status, 202);
       const content = browserOnly ? 'Rendered' : 'Extracted';
       const calls: unknown[] = [];
-      assert.ok(await workOne(db, async (...args) => {
+      assert.ok(await work(async (...args) => {
         calls.push(args);
         return { ...ready, html: '<p>' + content + '</p>', markdown: content };
       }));
@@ -415,7 +423,7 @@ test('SQLite API and ingestion worker', { timeout: 15_000 }, async (t) => {
     assert.ok(summary);
     assert.ok(!('fullHtml' in summary) && !('fullMarkdown' in summary));
     await post({ browserOnly: true });
-    await workOne(db, async () => ({ ...ready, status: 'blocked' }));
+    await work(async () => ({ ...ready, status: 'blocked' }));
     assert.deepEqual(await readItem(app, cookie, id), {
       ...feed, fullContentStatus: 'blocked', fullHtml: '<p>Rendered</p>', fullMarkdown: 'Rendered',
     });
@@ -426,14 +434,14 @@ test('SQLite API and ingestion worker', { timeout: 15_000 }, async (t) => {
     const id = await save(app, cookie);
     const signals = Promise.withResolvers<void>();
     const completed = Promise.withResolvers<typeof ready>();
-    const initial = workOne(db, async (jobUrl, browserOnly) => {
+    const initial = work(async (jobUrl, browserOnly) => {
       signals.resolve();
       assert.deepEqual([jobUrl, browserOnly], [url, false]);
       return completed.promise;
     });
     await signals.promise;
     try {
-      assert.equal(await workOne(db, async () => ready), false);
+      assert.equal(await work(async () => ready), false);
     } finally {
       completed.resolve(ready);
     }
@@ -442,7 +450,7 @@ test('SQLite API and ingestion worker', { timeout: 15_000 }, async (t) => {
     assert.equal((await readItem(app, cookie, id)).markdown, ready.markdown);
     assert.equal((await request(app, path + '/refetch', { method: 'POST', cookie })).status, 202);
     assert.equal((await readItem(app, cookie, id)).status, 'pending');
-    await workOne(db, async (jobUrl, browserOnly) => {
+    await work(async (jobUrl, browserOnly) => {
       assert.deepEqual([jobUrl, browserOnly], [url, true]);
       return { status: 'blocked', title: '', html: '', markdown: '' };
     });
@@ -455,14 +463,14 @@ test('SQLite API and ingestion worker', { timeout: 15_000 }, async (t) => {
     const id = await save(app, cookie);
     const signals = Promise.withResolvers<void>();
     const completed = Promise.withResolvers<typeof ready>();
-    const stale = workOne(db, async () => {
+    const stale = work(async () => {
       signals.resolve();
       return completed.promise;
     }, 10);
     await signals.promise;
     try {
       await delay(30);
-      assert.equal(await workOne(db, async () => ({ ...ready, markdown: 'Reclaimed content' })), true);
+      assert.equal(await work(async () => ({ ...ready, markdown: 'Reclaimed content' })), true);
     } finally {
       completed.resolve(ready);
     }
@@ -473,7 +481,7 @@ test('SQLite API and ingestion worker', { timeout: 15_000 }, async (t) => {
     await request(app, path + '/refetch', { method: 'POST', cookie });
     const started = Promise.withResolvers<void>();
     const refetched = Promise.withResolvers<typeof ready>();
-    const inFlight = workOne(db, async () => {
+    const inFlight = work(async () => {
       started.resolve();
       return refetched.promise;
     });
@@ -486,6 +494,6 @@ test('SQLite API and ingestion worker', { timeout: 15_000 }, async (t) => {
     await inFlight;
     const item = await readItem(app, cookie, id);
     assert.deepEqual([item.status, item.markdown, item.html], ['ready', 'Manual article', '<p>Manual article</p>']);
-    assert.equal(await workOne(db, async () => ready), false);
+    assert.equal(await work(async () => ready), false);
   });
 });
