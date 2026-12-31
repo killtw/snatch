@@ -82,7 +82,7 @@ The same switch enables `POST /api/items`, `PATCH /api/items/:id`, and `POST /ap
 
 Signed-in members can list their tenant's personal access tokens with `GET /api/tokens` in either database mode. With writes enabled, members can create tokens with `POST /api/tokens` and revoke them with `DELETE /api/tokens/:id`. Node and Rust accept tokens created by either server against the same SQLite file. The plaintext token appears only in the creation response.
 
-Authenticated readers can list RSS and email sources with `GET /api/sources` or `GET /api/feeds` in either database mode. With writes enabled, members and read-write API tokens can update source settings with `PATCH /api/sources/:id` or `PATCH /api/feeds/:id`. Use Node for feed subscription, removal, and OPML.
+Authenticated readers can list RSS and email sources with `GET /api/sources` or `GET /api/feeds` in either database mode. Export RSS subscriptions with `GET /api/feeds/opml`. With writes enabled, members and read-write API tokens can update source settings with `PATCH /api/sources/:id` or `PATCH /api/feeds/:id` and unsubscribe with `DELETE /api/feeds/:id`. Use Node for feed subscription and OPML import.
 
 Match Node's auth settings. `SINGLE_USER_MODE` defaults to `true` and uses an admin account already seeded by Node. For multi-tenant mode, set `SINGLE_USER_MODE=false`. Set `ALLOW_SIGNUP=true` to allow signup in multi-tenant write mode. Set `AUTO_LOGIN_SINGLE_USER=true` to use the existing admin automatically in single-user mode.
 

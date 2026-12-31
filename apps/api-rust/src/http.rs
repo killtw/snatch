@@ -76,22 +76,34 @@ enum ItemRead {
 
 enum SourceRoute {
     List,
+    ExportOpml,
     Patch(String),
+    Unsubscribe(String),
 }
 
 impl SourceRoute {
     fn from_request(request: &Request, can_write: bool) -> Option<Self> {
         let (namespace, rest) = request.uri().path().strip_prefix('/')?.split_once('/')?;
         let (resource, id) = rest.split_once('/').unwrap_or((rest, ""));
-        if decode_component(namespace) != "api"
-            || !matches!(decode_component(resource).as_ref(), "sources" | "feeds")
+        let resource = decode_component(resource);
+        if decode_component(namespace) != "api" || !matches!(resource.as_ref(), "sources" | "feeds")
         {
             return None;
         }
         match (request.method(), id) {
             (&Method::GET | &Method::HEAD, "") if !rest.ends_with('/') => Some(Self::List),
+            (&Method::GET | &Method::HEAD, id)
+                if resource == "feeds" && decode_component(id) == "opml" =>
+            {
+                Some(Self::ExportOpml)
+            }
             (&Method::PATCH, id) if can_write && !id.is_empty() && !id.contains('/') => {
                 Some(Self::Patch(decode_component(id).into_owned()))
+            }
+            (&Method::DELETE, id)
+                if resource == "feeds" && can_write && !id.is_empty() && !id.contains('/') =>
+            {
+                Some(Self::Unsubscribe(decode_component(id).into_owned()))
             }
             _ => None,
         }
@@ -282,6 +294,18 @@ async fn source_request(auth: Auth, route: SourceRoute, request: Request) -> Res
             Err(_) => return internal_error(),
         };
         let tenant_id = actor.tenant_id();
+        if matches!(route, SourceRoute::Patch(_) | SourceRoute::Unsubscribe(_))
+            && matches!(
+                actor,
+                Actor::Token {
+                    scope: Scope::ReadOnly,
+                    ..
+                }
+            )
+        {
+            return api_error(StatusCode::FORBIDDEN, "Insufficient permission");
+        }
+        let not_found = || api_error(StatusCode::NOT_FOUND, "Source not found");
         match route {
             SourceRoute::List => match auth
                 .read_connection()
@@ -290,17 +314,24 @@ async fn source_request(auth: Auth, route: SourceRoute, request: Request) -> Res
                 Ok(rows) => Json(rows).into_response(),
                 Err(_) => internal_error(),
             },
+            SourceRoute::ExportOpml => match auth
+                .read_connection()
+                .and_then(|conn| sources::export_opml(&conn, tenant_id))
+            {
+                Ok(opml) => (
+                    [
+                        (header::CONTENT_TYPE, "text/xml; charset=utf-8"),
+                        (
+                            header::CONTENT_DISPOSITION,
+                            r#"attachment; filename="snatch.opml""#,
+                        ),
+                    ],
+                    opml,
+                )
+                    .into_response(),
+                Err(_) => internal_error(),
+            },
             SourceRoute::Patch(id) => {
-                if matches!(
-                    actor,
-                    Actor::Token {
-                        scope: Scope::ReadOnly,
-                        ..
-                    }
-                ) {
-                    return api_error(StatusCode::FORBIDDEN, "Insufficient permission");
-                }
-                let not_found = || api_error(StatusCode::NOT_FOUND, "Source not found");
                 let Some(id) = parse_id(&id) else {
                     return not_found();
                 };
@@ -314,6 +345,19 @@ async fn source_request(auth: Auth, route: SourceRoute, request: Request) -> Res
                 {
                     Ok(Some(source)) => Json(source).into_response(),
                     Ok(None) => not_found(),
+                    Err(_) => internal_error(),
+                }
+            }
+            SourceRoute::Unsubscribe(id) => {
+                let Some(id) = parse_id(&id) else {
+                    return not_found();
+                };
+                match auth
+                    .write_connection()
+                    .and_then(|conn| Ok(sources::unsubscribe(&conn, tenant_id, &id)?))
+                {
+                    Ok(true) => StatusCode::NO_CONTENT.into_response(),
+                    Ok(false) => not_found(),
                     Err(_) => internal_error(),
                 }
             }

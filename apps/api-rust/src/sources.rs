@@ -38,6 +38,51 @@ pub fn list(conn: &Connection, tenant_id: &str) -> rusqlite::Result<Vec<Value>> 
     .collect()
 }
 
+pub fn export_opml(conn: &Connection, tenant_id: &str) -> rusqlite::Result<String> {
+    let mut statement = conn.prepare(
+        "SELECT address, title FROM sources WHERE tenant_id = ?1 AND kind = 'rss'
+         ORDER BY lower(title), id",
+    )?;
+    let mut rows = statement.query([tenant_id])?;
+    let mut opml = String::from(concat!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+        "<opml version=\"2.0\">\n  <head><title>Snatch subscriptions</title></head>\n  <body>\n"
+    ));
+    while let Some(row) = rows.next()? {
+        let address: String = row.get(0)?;
+        let title: String = row.get(1)?;
+        let label = escape_xml(&title);
+        opml.push_str(&format!(
+            "    <outline type=\"rss\" text=\"{label}\" title=\"{label}\" xmlUrl=\"{}\"/>\n",
+            escape_xml(&address)
+        ));
+    }
+    opml.push_str("  </body>\n</opml>");
+    Ok(opml)
+}
+
+fn escape_xml(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+pub fn unsubscribe(conn: &Connection, tenant_id: &str, id: &str) -> rusqlite::Result<bool> {
+    Ok(conn.execute(
+        "DELETE FROM sources WHERE tenant_id = ?1 AND id = ?2 AND kind = 'rss'",
+        [tenant_id, id],
+    )? == 1)
+}
+
 pub fn patch(
     conn: &Connection,
     tenant_id: &str,

@@ -933,7 +933,7 @@ test('Rust and Node share tenant-scoped token management', { skip: !rustBinary, 
   }
 });
 
-test('Rust and Node share tenant-scoped RSS and email source settings', { skip: !rustBinary, timeout: 15_000 }, async (t) => {
+test('Rust and Node share tenant-scoped source settings, OPML export, and RSS removal', { skip: !rustBinary, timeout: 15_000 }, async (t) => {
   const root = await readerRoot(t);
   const data = await mkdtemp(join(tmpdir(), 'snatch-http-sources-'));
   const path = join(data, 'test.db');
@@ -1024,6 +1024,82 @@ test('Rust and Node share tenant-scoped RSS and email source settings', { skip: 
   }
   const { rows } = await db.query('SELECT title_is_custom FROM sources WHERE tenant_id = $1 ORDER BY id', [reader.tenantId]);
   assert.deepEqual(rows, [{ title_is_custom: false }, { title_is_custom: true }, { title_is_custom: true }]);
+
+  await seed(reader.tenantId, 5, 'rss', 'https://example.test/feed?a=1&b=2', 'zulu &<>"\' \u{1FAB4}');
+  const tied = await seed(reader.tenantId, 6, 'rss', 'https://example.test/tied', 'zulu');
+  const opml = '/api/feeds/opml';
+  const document = (...outlines: string[]) => [
+    '<?xml version="1.0" encoding="UTF-8"?>', '<opml version="2.0">',
+    '  <head><title>Snatch subscriptions</title></head>', '  <body>', ...outlines, '  </body>', '</opml>',
+  ].join('\n');
+  const outline = (label: string, address: string) =>
+    '    <outline type="rss" text="' + label + '" title="' + label + '" xmlUrl="' + address + '"/>';
+  const escapedOutline = outline('zulu &amp;&lt;&gt;&quot;&apos; \u{1FAB4}', 'https://example.test/feed?a=1&amp;b=2');
+  const tiedOutline = outline('zulu', tied.address);
+  function checkOpml(response: HttpResponse, expected: string) {
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('Cache-Control'), 'no-store');
+    assert.equal(response.headers.get('Content-Type'), 'text/xml; charset=utf-8');
+    assert.equal(response.headers.get('Content-Disposition'), 'attachment; filename="snatch.opml"');
+    assert.equal(response.body, expected);
+  }
+  for (const port of [node, rust, readOnly]) {
+    checkOpml(await get(port, opml, read), document(outline(rss.address, rss.address),
+      outline('Zulu', last.address), tiedOutline, escapedOutline));
+    checkOpml(await get(port, opml, read, 'HEAD'), '');
+    checkOpml(await get(port, opml, outsider), document(outline('Private feed', sharedId.address)));
+    check(await get(port, opml, {}), 401, { error: 'Authentication required' });
+    check(await get(port, '/api/sources/opml', member), 404, { error: 'API endpoint not found' });
+  }
+
+  const entries = [
+    { tenant: reader.tenantId, source: rss.id, id: rss.id, location: 'feed', headers: member },
+    { tenant: reader.tenantId, source: last.id, id: last.id, location: 'archive', headers: member },
+    { tenant: other.tenantId, source: sharedId.id, id: sharedId.id, location: 'feed', headers: outsider },
+  ];
+  for (const { tenant, source, id, location } of entries) {
+    await db.query("INSERT INTO items (tenant_id, id, kind, source_id, url, title, location, status, full_content_status) " +
+      "VALUES ($1, $2, 'rss', $3, 'https://example.test/article', 'Saved article', $4, 'ready', 'pending')",
+    [tenant, id, source, location]);
+    await db.query('INSERT INTO ingestion_jobs (tenant_id, item_id, browser_only) VALUES ($1, $2, false)', [tenant, id]);
+    await db.query('INSERT INTO rss_polls (tenant_id, source_id) VALUES ($1, $2)', [tenant, source]);
+  }
+
+  const remove = (port: number, id: string, headers: RequestOptions['headers']) => get(port, '/api/feeds/' + id, headers, 'DELETE');
+  const missing = { error: 'Source not found' };
+  check(await remove(readOnly, rss.id, member), 404, { error: 'API endpoint not found' });
+  for (const port of [node, rust]) {
+    check(await remove(port, rss.id, {}), 401, { error: 'Authentication required' });
+    check(await remove(port, rss.id, read), 403, { error: 'Insufficient permission' });
+    check(await remove(port, rss.id, { ...write, 'Sec-Fetch-Site': 'cross-site' }), 403, { error: 'Cross-origin request' });
+    check(await remove(port, 'invalid-id', member), 404, missing);
+    check(await remove(port, email.id, write), 404, missing);
+    check(await remove(port, last.id, outsider), 404, missing);
+    check(await get(port, '/api/sources/' + rss.id, member, 'DELETE'), 404, { error: 'API endpoint not found' });
+  }
+  for (const [port, source, headers] of [[rust, rss, write], [node, last, member]] as const) {
+    const removed = await remove(port, source.id.toUpperCase(), headers);
+    assert.equal(removed.status, 204);
+    assert.equal(removed.headers.get('Cache-Control'), 'no-store');
+    assert.equal(removed.body, '');
+    check(await remove(port, source.id, headers), 404, missing);
+  }
+  for (const port of [node, rust, readOnly]) {
+    checkOpml(await get(port, opml, read), document(tiedOutline, escapedOutline));
+    checkOpml(await get(port, opml, outsider), document(outline('Private feed', sharedId.address)));
+    for (const { tenant, source, id, location, headers } of entries) {
+      const response = await get(port, '/api/items/' + id, headers);
+      assert.equal(response.status, 200);
+      const article = JSON.parse(response.body);
+      assert.equal(article.sourceId, tenant === reader.tenantId ? null : source);
+      assert.equal(article.kind, 'rss');
+      assert.equal(article.location, location);
+      assert.equal(article.title, 'Saved article');
+    }
+  }
+  assert.deepEqual((await db.query('SELECT tenant_id, source_id FROM rss_polls')).rows,
+    [{ tenant_id: other.tenantId, source_id: sharedId.id }]);
+  assert.equal((await db.query('SELECT item_id FROM ingestion_jobs')).rowCount, entries.length);
 });
 
 test('Rust requires an explicit existing development SQLite file', { skip: !rustBinary, timeout: 10_000 }, async (t) => {
