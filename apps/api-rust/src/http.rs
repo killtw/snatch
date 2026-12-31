@@ -395,7 +395,7 @@ async fn dispatch(State(state): State<AppState>, request: Request) -> Response {
             )
             .await
         }
-        Some("mcp") => mcp_unavailable(),
+        Some("mcp") => no_store(crate::mcp::handle(state.auth, request).await),
         _ if request.method() == Method::GET || head => reader(&state.root, request).await,
         _ => not_found(),
     };
@@ -1164,7 +1164,7 @@ async fn item_read(auth: Auth, route: ItemRead, request: Request) -> Response {
             }
             ItemRead::Tags => auth
                 .read_connection()
-                .and_then(|conn| items::tags(&conn, tenant_id))
+                .and_then(|conn| items::tags(&conn, tenant_id, -1, 0))
                 .map(serde_json::Value::Array),
         };
         match result {
@@ -1732,7 +1732,7 @@ async fn auth_write(auth: Auth, route: AuthWrite, request: Request) -> Response 
     }
 }
 
-fn is_json(headers: &HeaderMap) -> bool {
+pub(crate) fn is_json(headers: &HeaderMap) -> bool {
     media_type(headers) == "application/json"
 }
 
@@ -1806,12 +1806,17 @@ fn same_origin(request: &Request) -> bool {
     if let Some(site) = site.filter(|value| !value.is_empty()) {
         return site == "same-origin" || site == "none";
     }
+    origin_matches(request, true)
+}
+
+pub(crate) fn origin_matches(request: &Request, allow_empty: bool) -> bool {
+    let headers = request.headers();
     let mut origins = headers.get_all(header::ORIGIN).iter();
     let origin = origins.next();
     if origins.next().is_some() {
         return false;
     }
-    let Some(origin) = origin.filter(|value| !value.is_empty()) else {
+    let Some(origin) = origin.filter(|value| !allow_empty || !value.is_empty()) else {
         return true;
     };
     let uri = request.uri();
@@ -1841,15 +1846,6 @@ fn no_store(mut response: Response) -> Response {
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
-}
-
-fn mcp_unavailable() -> Response {
-    let body = json!({
-        "jsonrpc": "2.0",
-        "id": null,
-        "error": { "code": -32000, "message": "MCP is not implemented in the Rust API" }
-    });
-    no_store((StatusCode::NOT_IMPLEMENTED, Json(body)).into_response())
 }
 
 fn not_found() -> Response {

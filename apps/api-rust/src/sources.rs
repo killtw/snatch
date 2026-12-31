@@ -85,13 +85,24 @@ impl<'a> SourcePatch<'a> {
 }
 
 pub fn list(conn: &Connection, tenant_id: &str) -> rusqlite::Result<Vec<Value>> {
+    list_page(conn, tenant_id, None, -1, 0)
+}
+
+pub fn list_page(
+    conn: &Connection,
+    tenant_id: &str,
+    kind: Option<&str>,
+    limit: i64,
+    offset: u32,
+) -> rusqlite::Result<Vec<Value>> {
     prepare_source_query(
         conn,
         &format!(
-            "SELECT {FIELDS} FROM sources WHERE tenant_id = ?1 ORDER BY source_title_key(title), id"
+            "SELECT {FIELDS} FROM sources WHERE tenant_id = ?1 AND (?2 IS NULL OR kind = ?2)
+             ORDER BY source_title_key(title), id LIMIT ?3 OFFSET ?4"
         ),
     )?
-    .query_map([tenant_id], source_row)?
+    .query_map(params![tenant_id, kind, limit, offset], source_row)?
     .collect()
 }
 

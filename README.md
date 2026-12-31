@@ -102,7 +102,9 @@ Signed-in members can read their AI settings with `GET /api/ai/config` and save 
 
 For multi-tenant mode, set `SINGLE_USER_MODE=false`. Set `ALLOW_SIGNUP=true` to allow HTTP signup in write mode. To create an account with signup disabled, set `SNATCH_RUST_API_DATABASE_WRITE=true` and run `apps/api-rust/target/release/snatch-api create-user reader@example.org` with the password piped to standard input. Both provisioning paths require `SNATCH_RUST_API_DATABASE_PATH` to point to an existing, migrated development database outside the Reader root.
 
-With `SNATCH_RUST_API_DATABASE_PATH` unset, the entry point runs without a database. Unavailable `/api` routes return JSON 404 errors, and `/mcp` returns a JSON-RPC 501 error. Use the Node API for the remaining library endpoints, MCP, and background jobs. Compose starts the Node API.
+The Rust `/mcp` endpoint accepts personal access tokens in either database mode. It provides the five read tools described under [MCP](#mcp). Use the Node API for MCP write tools and background jobs. Compose starts the Node API.
+
+With `SNATCH_RUST_API_DATABASE_PATH` unset, the entry point runs without a database. Unavailable `/api` routes return JSON 404 errors, and `/mcp` returns a JSON-RPC 501 error.
 
 Outside Devbox, install OpenSSL development files and `pkg-config` before building. The Rust executable links to OpenSSL's `libcrypto`.
 

@@ -69,7 +69,32 @@ pub struct ItemQuery {
     sort: Sort,
     limit: u32,
     offset: u32,
-    summary: bool,
+    projection: Projection,
+}
+
+#[derive(Clone, Copy)]
+enum Projection {
+    Content,
+    ReaderSummary,
+    McpSummary,
+}
+
+impl Projection {
+    fn reader(summary: bool) -> Self {
+        if summary {
+            Self::ReaderSummary
+        } else {
+            Self::Content
+        }
+    }
+
+    fn sql(self) -> &'static str {
+        match self {
+            Self::Content => CONTENT,
+            Self::ReaderSummary => SUMMARY.as_str(),
+            Self::McpSummary => "substr(markdown, 1, 400) AS excerpt",
+        }
+    }
 }
 
 fn query_parts(query: &str) -> HashMap<String, String> {
@@ -108,12 +133,7 @@ impl ItemQuery {
             Some(value) => Some(parse_id(value)?),
             None => None,
         };
-        let sort = match get("sort") {
-            None | Some("newest") => Sort::Newest,
-            Some("oldest") => Sort::Oldest,
-            Some("title") => Sort::Title,
-            _ => return None,
-        };
+        let sort = parse_sort(get("sort"))?;
         let limit = match get("limit") {
             Some(value) => page_number(value, 1, 100)?,
             None if get("offset").is_some() => 25,
@@ -131,8 +151,51 @@ impl ItemQuery {
             sort,
             limit,
             offset,
-            summary: get("fields") == Some("summary"),
+            projection: Projection::reader(get("fields") == Some("summary")),
         })
+    }
+
+    pub fn mcp(args: &Value, search: Option<String>, limit: u32, offset: u32) -> Option<Self> {
+        let location = match args.get("location") {
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .filter(|value| valid_location(value))?
+                    .to_owned(),
+            ),
+            None => None,
+        };
+        let tag = match args.get("tag") {
+            Some(value) => Some(mcp_filter_text(value.as_str()?, 100)?.to_owned()),
+            None => None,
+        };
+        let source_id = match args.get("sourceId") {
+            Some(value) => Some(parse_id(value.as_str()?)?),
+            None => None,
+        };
+        let sort = match args.get("sort") {
+            Some(value) => parse_sort(Some(value.as_str()?))?,
+            None => Sort::Newest,
+        };
+        Some(Self {
+            location,
+            tag,
+            search,
+            source_id,
+            sort,
+            limit,
+            offset,
+            projection: Projection::McpSummary,
+        })
+    }
+}
+
+fn parse_sort(value: Option<&str>) -> Option<Sort> {
+    match value {
+        None | Some("newest") => Some(Sort::Newest),
+        Some("oldest") => Some(Sort::Oldest),
+        Some("title") => Some(Sort::Title),
+        _ => None,
     }
 }
 
@@ -234,16 +297,17 @@ pub fn filter_text(value: &str, min: usize, max: usize) -> Option<&str> {
     (!value.contains('\0') && (min..=max).contains(&value.chars().count())).then_some(value)
 }
 
+pub fn mcp_filter_text(value: &str, max: usize) -> Option<&str> {
+    let value = trim_text(value);
+    (!value.contains('\0') && (1..=max).contains(&value.encode_utf16().count())).then_some(value)
+}
+
 pub(crate) fn trim_text(value: &str) -> &str {
     value.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
 }
 
 pub fn list(conn: &Connection, tenant_id: &str, query: ItemQuery) -> rusqlite::Result<Vec<Value>> {
-    let projection = if query.summary {
-        SUMMARY.as_str()
-    } else {
-        CONTENT
-    };
+    let projection = query.projection.sql();
     let mut stmt = conn.prepare(&format!(
         "SELECT {METADATA}, {projection} FROM items
          WHERE tenant_id = ?1 AND (?2 IS NULL OR CASE WHEN ?2 = 'inbox'
@@ -266,9 +330,36 @@ pub fn list(conn: &Connection, tenant_id: &str, query: ItemQuery) -> rusqlite::R
             query.limit,
             query.offset
         ],
-        |row| projected_item(row, query.summary),
+        |row| projected_item(row, query.projection),
     )?
     .collect()
+}
+
+pub fn read_chunk(
+    conn: &Connection,
+    tenant_id: &str,
+    id: &str,
+    offset: u32,
+    limit: u32,
+) -> rusqlite::Result<Option<Value>> {
+    conn.query_row(
+        &format!(
+            "SELECT {METADATA}, substr(markdown, ?3, ?4) AS markdown,
+                  length(markdown) AS total FROM items WHERE tenant_id = ?1 AND id = ?2"
+        ),
+        params![tenant_id, id, offset + 1, limit],
+        |row| {
+            let mut item = metadata(row)?;
+            let total = row.get::<_, i64>("total")?;
+            let end = offset + limit;
+            item["markdown"] = json!(row.get::<_, String>("markdown")?);
+            item["totalCharacters"] = json!(total);
+            item["offset"] = json!(offset);
+            item["nextOffset"] = json!((i64::from(end) < total).then_some(end));
+            Ok(item)
+        },
+    )
+    .optional()
 }
 
 pub fn create(conn: &mut Connection, tenant_id: &str, url: &Url) -> rusqlite::Result<String> {
@@ -293,7 +384,8 @@ pub fn patch(
     patch: ItemPatch<'_>,
     summary: bool,
 ) -> rusqlite::Result<Option<Value>> {
-    let projection = if summary { SUMMARY.as_str() } else { CONTENT };
+    let fields = Projection::reader(summary);
+    let projection = fields.sql();
     let tags = patch.tags.map(|tags| json!(tags).to_string());
     conn.query_row(
         &format!(
@@ -309,7 +401,7 @@ pub fn patch(
             tags,
             patch.progress
         ],
-        |row| projected_item(row, summary),
+        |row| projected_item(row, fields),
     )
     .optional()
 }
@@ -391,7 +483,7 @@ pub fn refetch(
               WHERE tenant_id = ?1 AND id = ?2 AND kind = 'web' RETURNING {METADATA}, {CONTENT}"
             ),
             params![tenant_id, id],
-            |row| projected_item(row, false),
+            |row| projected_item(row, Projection::Content),
         )
         .optional()?;
     if item.is_some() {
@@ -441,7 +533,7 @@ pub fn paste(
               WHERE tenant_id = ?1 AND id = ?2 AND kind = 'web' RETURNING {METADATA}, {CONTENT}"
             ),
             params![tenant_id, id, html, markdown],
-            |row| projected_item(row, false),
+            |row| projected_item(row, Projection::Content),
         )
         .optional()?;
     if item.is_some() {
@@ -455,7 +547,7 @@ pub fn paste(
 }
 
 fn detail_item(row: &Row<'_>) -> rusqlite::Result<Value> {
-    let mut item = projected_item(row, false)?;
+    let mut item = projected_item(row, Projection::Content)?;
     if item["kind"] == "rss" {
         item["fullHtml"] = json!(row.get::<_, String>("full_html")?);
         item["fullMarkdown"] = json!(row.get::<_, String>("full_markdown")?);
@@ -464,12 +556,17 @@ fn detail_item(row: &Row<'_>) -> rusqlite::Result<Value> {
     Ok(item)
 }
 
-pub fn tags(conn: &Connection, tenant_id: &str) -> rusqlite::Result<Vec<Value>> {
+pub fn tags(
+    conn: &Connection,
+    tenant_id: &str,
+    limit: i64,
+    offset: u32,
+) -> rusqlite::Result<Vec<Value>> {
     let mut stmt = conn.prepare(
         "SELECT DISTINCT tag.value FROM items CROSS JOIN json_each(items.tags) AS tag
-         WHERE tenant_id = ?1 ORDER BY tag.value",
+         WHERE tenant_id = ?1 ORDER BY tag.value LIMIT ?2 OFFSET ?3",
     )?;
-    stmt.query_map([tenant_id], |row| {
+    stmt.query_map(params![tenant_id, limit, offset], |row| {
         use rusqlite::types::ValueRef;
         Ok(match row.get_ref(0)? {
             ValueRef::Null => Value::Null,
@@ -508,14 +605,16 @@ fn add_content(item: &mut Value, row: &Row<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn projected_item(row: &Row<'_>, summary: bool) -> rusqlite::Result<Value> {
+fn projected_item(row: &Row<'_>, projection: Projection) -> rusqlite::Result<Value> {
     let mut item = metadata(row)?;
-    if summary {
-        item["createdAt"] = json!(timestamp(row.get("created_at")?));
-        let preview: String = row.get("preview")?;
-        item["preview"] = json!(trim_preview(&preview));
-    } else {
-        add_content(&mut item, row)?;
+    match projection {
+        Projection::Content => add_content(&mut item, row)?,
+        Projection::ReaderSummary => {
+            item["createdAt"] = json!(timestamp(row.get("created_at")?));
+            let preview: String = row.get("preview")?;
+            item["preview"] = json!(trim_preview(&preview));
+        }
+        Projection::McpSummary => item["excerpt"] = json!(row.get::<_, String>("excerpt")?),
     }
     Ok(item)
 }

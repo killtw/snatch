@@ -6,6 +6,7 @@ mod email;
 mod feed_fetch;
 mod http;
 mod items;
+mod mcp;
 mod outbound;
 mod secrets;
 mod sources;

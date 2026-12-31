@@ -11,6 +11,8 @@ import { text } from 'node:stream/consumers';
 import test, { type TestContext } from 'node:test';
 import { crc32, deflateRawSync, gzipSync, gunzipSync, inflateSync } from 'node:zlib';
 import { serve } from '@hono/node-server';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { Hono } from 'hono';
 import { workAi } from '../src/ai-jobs.js';
 import { createApp } from '../src/app.js';
@@ -2924,6 +2926,181 @@ test('Rust requires an explicit existing development SQLite file', { skip: !rust
   await rejectStartup(insideReaderPath);
 });
 
+test('Rust and Node serve stateless MCP reads with tenant-scoped PATs', { skip: !rustBinary, timeout: 20_000 }, async (t) => {
+  const root = await readerRoot(t);
+  const data = await mkdtemp(join(tmpdir(), 'snatch-http-mcp-'));
+  const path = join(data, 'test.db');
+  const db = new Database(path);
+  t.after(async () => {
+    await db.end();
+    await rm(data, { recursive: true, force: true });
+  });
+  await migrate(db);
+  const config = { singleUser: false, autoLogin: false, allowSignup: false };
+  const password = 'synthetic test password';
+  const reader = await signup(db, { email: 'reader@example.test', password });
+  const outsider = await signup(db, { email: 'outsider@example.test', password });
+  assert.ok(reader && outsider);
+  const { tenantId } = reader;
+  const read = await createToken(db, tenantId, 'reader', 'read_only');
+  const write = await createToken(db, tenantId, 'writer', 'read_write');
+  const session = await createSession(db, reader);
+  const rss = randomUUID();
+  const secondRss = randomUUID();
+  const item = randomUUID();
+  const newer = randomUUID();
+  const foreignItem = randomUUID();
+  const markdown = 'A🌲B' + 'z'.repeat(410);
+  for (const [tenant, id, kind, address, title] of [
+    [tenantId, rss, 'rss', 'https://example.test/feed', 'Birch'],
+    [tenantId, secondRss, 'rss', 'https://example.test/second', 'Cedar'],
+    [tenantId, randomUUID(), 'email', 'letter@example.test', 'A newsletter'],
+    [outsider.tenantId, rss, 'rss', 'https://example.test/foreign', 'A foreign feed'],
+  ]) {
+    await db.query('INSERT INTO sources (tenant_id, id, kind, address, title) VALUES ($1, $2, $3, $4, $5)', [tenant, id, kind, address, title]);
+  }
+  for (const [tenant, id, kind, sourceId, location, createdAt, tags, content] of [
+    [tenantId, item, 'rss', rss, 'feed', '2025-02-01T00:00:00.000Z', ['beta', 'alpha'], markdown],
+    [tenantId, newer, 'web', null, 'inbox', '2025-02-02T00:00:00.000Z', ['beta'], 'second'],
+    [outsider.tenantId, foreignItem, 'web', null, 'inbox', '2025-02-03T00:00:00.000Z', ['private'], 'foreign'],
+  ]) {
+    await db.query("INSERT INTO items (tenant_id, id, kind, source_id, url, title, location, created_at, tags, html, markdown) VALUES ($1, $2, $3, $4, 'https://example.test/birch', 'Birch', $5, $6, $7, '<p>hidden HTML</p>', $8)",
+      [tenant, id, kind, sourceId, location, createdAt, tags, content]);
+  }
+  const node = await startNodeListener(t, root, db, config);
+  const env = { SNATCH_RUST_API_DATABASE_PATH: path, SINGLE_USER_MODE: 'false' };
+  const { port: rust } = await startRustListener(t, root, env);
+  const { port: rustWrite } = await startRustListener(t, root, { ...env, SNATCH_RUST_API_DATABASE_WRITE: 'true' });
+  const headers = { Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json' };
+  const bearer = (token: string) => ({ Authorization: 'Bearer ' + token });
+  const rpc = (method: string, id?: number | string, params?: object) => ({ jsonrpc: '2.0', method, id, params });
+  function post(port: number, body: unknown, overrides: Record<string, string> = {}) {
+    return getResponse(port, '/mcp', { method: 'POST', headers: { ...headers, ...bearer(read.token), ...overrides }, body: JSON.stringify(body) });
+  }
+  function check(response: HttpResponse, status: number) {
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get('Cache-Control'), 'no-store');
+    assert.equal(response.headers.get('Mcp-Session-Id'), null);
+    if (status === 202) assert.equal(response.body, '');
+    else assert.equal(response.headers.get('Content-Type')?.split(';')[0], 'application/json');
+  }
+  const init = { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'integration-test', version: '1' } };
+  for (const port of [node, rust]) {
+    const origin = 'http://127.0.0.1:' + port;
+    const initialized = await post(port, rpc('initialize', 'init', init), { Origin: origin, 'Content-Type': 'application/json; charset=utf-8' });
+    check(initialized, 200);
+    assert.deepEqual(JSON.parse(initialized.body), { jsonrpc: '2.0', id: 'init', result: {
+      protocolVersion: init.protocolVersion, capabilities: { tools: { listChanged: true } }, serverInfo: { name: 'snatch', version: '0.1.0' },
+    } });
+    const fallback = await post(port, rpc('initialize', 1, { ...init, protocolVersion: '1900-01-01' }));
+    check(fallback, 200);
+    assert.equal(JSON.parse(fallback.body).result.protocolVersion, '2025-11-25');
+    check(await post(port, rpc('notifications/initialized'), { 'Mcp-Protocol-Version': init.protocolVersion }), 202);
+    const ping = await post(port, rpc('ping', 2), { Origin: origin.replace('http:', 'https:'), 'X-Forwarded-Proto': 'https' });
+    check(ping, 200);
+    assert.deepEqual(JSON.parse(ping.body), { jsonrpc: '2.0', id: 2, result: {} });
+    const batch = await post(port, [rpc('ping', 3), rpc('notifications/initialized'), rpc('missing', 4)]);
+    check(batch, 200);
+    assert.deepEqual(JSON.parse(batch.body).map((reply: { id: number; error?: { code: number } }) => [reply.id, reply.error?.code]), [[3, undefined], [4, -32601]]);
+    for (const method of ['GET', 'DELETE']) {
+      const unsupported = await getResponse(port, '/mcp', { method, headers: bearer(read.token) });
+      check(unsupported, 405);
+      assert.equal(unsupported.headers.get('Allow'), 'POST');
+    }
+    const rejectedAuth: Record<string, string>[] = [{ Cookie: 'snatch_session=' + session }, bearer(session), {}];
+    for (const auth of rejectedAuth) {
+      const unauthorized = await getResponse(port, '/mcp', { method: 'POST', headers: { ...headers, ...auth }, body: JSON.stringify(rpc('tools/list', 1)) });
+      check(unauthorized, 401);
+      assert.equal(unauthorized.headers.get('WWW-Authenticate'), 'Bearer');
+    }
+    check(await post(port, rpc('ping', 1), { Origin: 'https://foreign.example.test', 'Sec-Fetch-Site': 'same-origin' }), 403);
+    check(await post(port, rpc('ping', 1), { Accept: 'application/json' }), 406);
+    check(await post(port, rpc('ping', 1), { 'Content-Type': 'text/plain; value=application/json' }), 415);
+    check(await post(port, rpc('ping', 1), { 'Mcp-Protocol-Version': '1900-01-01' }), 400);
+    const bad = await getResponse(port, '/mcp', { method: 'POST', headers: { ...headers, ...bearer(read.token) }, body: '{' });
+    check(bad, 400);
+    assert.equal(JSON.parse(bad.body).error.code, -32700);
+    for (const body of [[rpc('initialize', 1, init), rpc('ping', 2)], Array.from({ length: 101 }, () => rpc('notifications/initialized'))]) {
+      const invalid = await post(port, body);
+      check(invalid, 400);
+      assert.equal(JSON.parse(invalid.body).error.code, -32600);
+    }
+    const payload = JSON.stringify(rpc('ping', 1)).padEnd(65_537, ' ');
+    for (const length of [65_536, 65_537]) {
+      const framings: Record<string, string>[] = [{ 'Content-Length': String(length) }, { 'Transfer-Encoding': 'chunked' }];
+      for (const framing of framings) {
+        const response = await getResponse(port, '/mcp', { method: 'POST', headers: { ...headers, ...bearer(read.token), ...framing }, body: payload.slice(0, length) });
+        check(response, length === 65_536 ? 200 : 413);
+      }
+    }
+  }
+
+  const readTools = ['get_item', 'list_feeds', 'list_items', 'list_tags', 'search_items'];
+  async function connect(port: number, token: string) {
+    const client = new Client({ name: 'cross-backend-mcp', version: '1' });
+    const transport = new StreamableHTTPClientTransport(new URL('http://127.0.0.1:' + port + '/mcp'), { requestInit: { headers: bearer(token) } });
+    t.after(() => client.close());
+    await client.connect(transport);
+    assert.equal(transport.sessionId, undefined);
+    return client;
+  }
+  const nodeClient = await connect(node, read.token);
+  const rustClient = await connect(rust, read.token);
+  const rustWriter = await connect(rustWrite, write.token);
+  for (const client of [nodeClient, rustClient, rustWriter]) {
+    const { tools } = await client.listTools();
+    const visible = client === nodeClient ? tools.filter(tool => tool.annotations?.readOnlyHint) : tools;
+    assert.deepEqual(visible.map(tool => tool.name).sort(), readTools);
+    assert.ok(visible.every(tool => tool.annotations?.readOnlyHint && tool.inputSchema.additionalProperties === false));
+  }
+  async function compare(name: string, args: Record<string, unknown> = {}) {
+    const results = await Promise.all([nodeClient, rustClient, rustWriter].map(client => client.callTool({ name, arguments: args })));
+    const expected = results[0]!.structuredContent;
+    assert.ok(expected && typeof expected === 'object' && !Array.isArray(expected));
+    for (const result of results) {
+      assert.ok(!result.isError);
+      assert.deepEqual(result.structuredContent, expected);
+      assert.ok(Array.isArray(result.content) && result.content[0]?.type === 'text');
+      assert.deepEqual(JSON.parse(result.content[0].text), expected);
+    }
+    return expected as Record<string, unknown>;
+  }
+  const search = await compare('search_items', { q: '  BIRCH ', location: 'inbox', tag: 'alpha', sourceId: rss.toUpperCase() });
+  const summaries = search.items as Array<Record<string, unknown>>;
+  assert.deepEqual(summaries.map(entry => entry.id), [item]);
+  assert.equal(summaries[0]?.excerpt, Array.from(markdown).slice(0, 400).join(''));
+  for (const field of ['html', 'markdown', 'preview', 'createdAt']) assert.equal(field in summaries[0]!, false);
+  assert.deepEqual(await compare('search_items', { q: '%_' }), { items: [], nextOffset: null });
+  const first = await compare('list_items', { limit: 1 });
+  assert.equal(first.nextOffset, 1);
+  assert.deepEqual((first.items as Array<{ id: string }>).map(entry => entry.id), [newer]);
+  const last = await compare('list_items', { limit: 1, offset: first.nextOffset });
+  assert.equal(last.nextOffset, null);
+  assert.deepEqual((last.items as Array<{ id: string }>).map(entry => entry.id), [item]);
+  const chunk = await compare('get_item', { id: item.toUpperCase(), limit: 2 });
+  assert.equal(chunk.markdown, 'A🌲');
+  assert.equal(chunk.totalCharacters, 413);
+  assert.equal(chunk.nextOffset, 2);
+  assert.equal('html' in chunk, false);
+  assert.equal((await compare('get_item', { id: item, offset: chunk.nextOffset })).markdown, markdown.slice(3));
+  assert.deepEqual(await compare('list_tags', { limit: 1 }), { tags: ['alpha'], nextOffset: 1 });
+  assert.deepEqual(await compare('list_tags', { offset: 1 }), { tags: ['beta'], nextOffset: null });
+  const feeds = await compare('list_feeds', { limit: 1 });
+  assert.deepEqual((feeds.feeds as Array<{ id: string }>).map(entry => entry.id), [rss]);
+  const remaining = await compare('list_feeds', { offset: feeds.nextOffset });
+  assert.deepEqual((remaining.feeds as Array<{ id: string }>).map(entry => entry.id), [secondRss]);
+  for (const [name, args] of [
+    ['get_item', { id: foreignItem }], ['get_item', { id: item, limit: 16_001 }], ['list_items', { limit: 101 }],
+    ['search_items', { q: 'Birch', sort: 'oldest' }],
+  ] as const) {
+    for (const client of [nodeClient, rustClient]) assert.equal((await client.callTool({ name, arguments: args })).isError, true);
+  }
+  assert.equal((await rustWriter.callTool({ name: 'delete_item', arguments: { id: item } })).isError, true);
+  assert.equal((await compare('get_item', { id: item })).id, item);
+  await revokeToken(db, tenantId, read.id);
+  for (const port of [node, rust]) check(await post(port, rpc('tools/list', 1)), 401);
+});
+
 test('Rust reserves API and MCP paths and confines Reader files to its root', { skip: !rustBinary, timeout: 10_000 }, async (t) => {
   const root = await readerRoot(t);
   const outside = await mkdtemp(join(tmpdir(), 'snatch-http-outside-'));
@@ -2943,10 +3120,12 @@ test('Rust reserves API and MCP paths and confines Reader files to its root', { 
   }
   for (const path of ['/mcp', '/mcp/', '/mcp/missing']) {
     const res = await getResponse(port, path, { method: 'POST', headers: html });
-    assert.equal(res.status, 501);
+    assert.equal(res.status, path === '/mcp' ? 501 : 404);
     assert.equal(res.headers.get('cache-control'), 'no-store');
     assert.deepEqual(JSON.parse(res.body), {
-      jsonrpc: '2.0', id: null, error: { code: -32000, message: 'MCP is not implemented in the Rust API' },
+      jsonrpc: '2.0', id: null, error: {
+        code: -32000, message: path === '/mcp' ? 'MCP requires a configured database' : 'MCP endpoint not found',
+      },
     });
   }
   for (const path of ['/outside.txt', '/../index.html', '/%2e%2e/index.html']) {
