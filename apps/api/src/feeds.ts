@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 import type { IncomingHttpHeaders } from 'node:http';
+import { setImmediate } from 'node:timers/promises';
 import { fetchResource, sanitizeContent } from '@snatch/ingest';
 import type { ReadHop } from '@snatch/ingest';
 import { Hono } from 'hono';
@@ -144,9 +145,12 @@ export function feedRoutes(db: Database) {
 }
 
 type Validators = { validatorUrl: string | null; etag: string | null; lastModified: string | null };
-type Poll = Validators & { tenantId: string; sourceId: string; address: string; needsTitle: 0 | 1 };
+export type PollKey = { tenantId: string; sourceId: string };
+export type Poll = Validators & PollKey & { address: string; needsTitle: 0 | 1 };
 type FetchedEntry = { external_id: string; url: string; title: string; html: string; markdown: string; published_at: string | null };
-type PollResult = Validators & { entries: FetchedEntry[]; title: string | null };
+export type PollResult = Validators & { entries: FetchedEntry[]; title: string | null };
+type ClaimedPoll = Poll & { finish: (result: PollResult | undefined) => Promise<void> };
+export type ClaimRssPoll = (key: PollKey) => Promise<ClaimedPoll | undefined>;
 
 function validator(value: IncomingHttpHeaders[string]): string | null {
   return typeof value === 'string' && value.length <= 1024 && value.trim() ? value : null;
@@ -180,32 +184,50 @@ async function fetchPoll(poll: Poll, readHop?: ReadHop): Promise<PollResult> {
   };
 }
 
-const duePolls = 'SELECT p.tenant_id AS "tenantId", p.source_id AS "sourceId", s.address, ' +
-  '(s.title = s.address AND NOT s.title_is_custom) AS "needsTitle", ' +
-  'p.validator_url AS "validatorUrl", p.etag, p.last_modified AS "lastModified" ' +
-  "FROM rss_polls p JOIN sources s ON s.tenant_id = p.tenant_id AND s.id = p.source_id AND s.kind = 'rss' " +
-  'WHERE p.available_at <= now() AND (p.lease_until IS NULL OR p.lease_until <= now()) ' +
-  'ORDER BY p.available_at, p.tenant_id, p.source_id';
+const rssSourceJoin = "FROM rss_polls p JOIN sources s ON s.tenant_id = p.tenant_id AND s.id = p.source_id AND s.kind = 'rss' ";
+const duePoll = 'p.available_at <= now() AND (p.lease_until IS NULL OR p.lease_until <= now())';
 
 function pollHost(address: string | URL) {
   const url = typeof address === 'string' ? URL.parse(address) : address;
   return url?.hostname.replace(/\.$/, '') ?? '';
 }
 
-async function claimPoll(db: Database, token: string, available?: (poll: Poll) => boolean, signal?: AbortSignal) {
-  return transaction(db, async (client) => {
-    if (signal?.aborted) return;
-    let candidate: Poll | undefined;
-    if (available) {
-      for (const poll of client.sqlite.prepare(duePolls).iterate() as IterableIterator<Poll>) {
-        if (available(poll)) {
-          candidate = poll;
-          break;
-        }
-      }
-    } else {
-      [candidate] = (await client.query<Poll>(duePolls + ' LIMIT 1')).rows;
+async function findAndClaimPoll(db: Database, claim: ClaimRssPoll, available?: (address: string) => boolean, signal?: AbortSignal) {
+  type Candidate = PollKey & { address: string; scheduled: string };
+  const pageSize = available ? 64 : 1;
+  let cursor: readonly string[] = [];
+  while (!signal?.aborted) {
+    const { rows } = await db.query<Candidate>(
+      "SELECT p.tenant_id AS \"tenantId\", p.source_id AS \"sourceId\", s.address, p.available_at || '' AS scheduled " +
+      rssSourceJoin + 'WHERE ' + duePoll +
+      (cursor.length ? ' AND (p.available_at, p.tenant_id, p.source_id) > ($1, $2, $3)' : '') +
+      ' ORDER BY p.available_at, p.tenant_id, p.source_id LIMIT ' + pageSize,
+      cursor,
+    );
+    for (const { tenantId, sourceId, address } of rows) {
+      if (signal?.aborted) return;
+      if (available && !available(address)) continue;
+      const poll = await claim({ tenantId, sourceId });
+      if (poll) return poll;
     }
+    if (rows.length < pageSize) return;
+    const last = rows.at(-1)!;
+    cursor = [last.scheduled, last.tenantId, last.sourceId];
+    await setImmediate();
+  }
+}
+
+async function claimPollInNode(db: Database, key: PollKey): Promise<ClaimedPoll | undefined> {
+  const { tenantId, sourceId } = key;
+  const token = randomUUID();
+  const poll = await transaction(db, async (client) => {
+    const { rows: [candidate] } = await client.query<Poll>(
+      'SELECT p.tenant_id AS "tenantId", p.source_id AS "sourceId", s.address, ' +
+      '(s.title = s.address AND NOT s.title_is_custom) AS "needsTitle", ' +
+      'p.validator_url AS "validatorUrl", p.etag, p.last_modified AS "lastModified" ' + rssSourceJoin +
+      'WHERE p.tenant_id = $1 AND p.source_id = $2 AND ' + duePoll,
+      [tenantId, sourceId],
+    );
     if (!candidate) return;
     await client.query(
       "UPDATE rss_polls SET lease_token = $3, lease_until = strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', '+90 seconds') " +
@@ -214,11 +236,15 @@ async function claimPoll(db: Database, token: string, available?: (poll: Poll) =
     );
     return candidate;
   });
+  if (poll) return { ...poll, finish: result => finishPollInNode(db, key, token, result) };
 }
 
-async function finishPoll(db: Database, poll: Poll, token: string, readHop?: ReadHop) {
+async function finishPoll(poll: ClaimedPoll, readHop?: ReadHop) {
+  await poll.finish(await fetchPoll(poll, readHop).catch(() => undefined));
+}
+
+async function finishPollInNode(db: Database, poll: PollKey, token: string, result: PollResult | undefined) {
   const claim = [poll.tenantId, poll.sourceId, token];
-  const result = await fetchPoll(poll, readHop).catch(() => undefined);
   if (!result) {
     await db.query(
       'UPDATE rss_polls SET lease_token = NULL, lease_until = NULL, failures = min(failures + 1, 12), ' +
@@ -270,11 +296,10 @@ async function finishPoll(db: Database, poll: Poll, token: string, readHop?: Rea
   });
 }
 
-export async function pollOne(db: Database): Promise<boolean> {
-  const token = randomUUID();
-  const poll = await claimPoll(db, token);
+export async function pollOne(db: Database, claim: ClaimRssPoll = key => claimPollInNode(db, key), signal?: AbortSignal): Promise<boolean> {
+  const poll = await findAndClaimPoll(db, claim, undefined, signal);
   if (!poll) return false;
-  await finishPoll(db, poll, token);
+  await finishPoll(poll);
   return true;
 }
 
@@ -286,8 +311,8 @@ export function rssConcurrency(value = process.env.SNATCH_RSS_CONCURRENCY) {
   return Number(value);
 }
 
-export function createRssQueue(db: Database, concurrency: number, signal: AbortSignal) {
-  if (concurrency === 1) return { next: () => pollOne(db), drain: async () => {} };
+export function createRssQueue(db: Database, concurrency: number, signal: AbortSignal, claim: ClaimRssPoll = key => claimPollInNode(db, key)) {
+  if (concurrency === 1) return { next: () => pollOne(db, claim, signal), drain: async () => {} };
 
   const sources = new Map<string, number>();
   const jobs = new Set<Promise<void>>();
@@ -318,13 +343,12 @@ export function createRssQueue(db: Database, concurrency: number, signal: AbortS
     async next() {
       while (!signal.aborted) {
         if (jobs.size < concurrency) {
-          const token = randomUUID();
-          const poll = await claimPoll(db, token, ({ address }) =>
+          const poll = await findAndClaimPoll(db, claim, address =>
             (sources.get(pollHost(address)) ?? 0) < rssHostConcurrency, signal);
           if (poll) {
             const host = pollHost(poll.address);
             sources.set(host, (sources.get(host) ?? 0) + 1);
-            const job = finishPoll(db, poll, token, readHop).catch(() => {
+            const job = finishPoll(poll, readHop).catch(() => {
               console.error('Worker could not process an RSS poll');
             }).finally(() => {
               const remaining = sources.get(host)! - 1;

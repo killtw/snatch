@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { RequestListener } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { setImmediate, setTimeout as delay } from 'node:timers/promises';
@@ -13,8 +16,23 @@ import { startWorker, workOne } from '../src/worker.js';
 import { pollOne, rssConcurrency, subscribeFeed } from '../src/feeds.js';
 import type { Source } from '../src/feeds.js';
 import type { Item } from '../src/items.js';
+import { createRustRssClaim } from '../src/rss-rust.js';
 
 const lastModified = 'Wed, 21 Oct 2015 07:28:00 GMT';
+const runner = process.env.SNATCH_RUST_RSS_WORKER;
+
+async function pollDatabase(t: TestContext, fileBacked = Boolean(runner)) {
+  const directory = fileBacked ? await mkdtemp(join(tmpdir(), 'snatch-rss-')) : undefined;
+  const path = directory ? join(directory, 'rss.db') : ':memory:';
+  const db = new Database(path);
+  t.after(async () => {
+    await db.end();
+    if (directory) await rm(directory, { recursive: true, force: true });
+  });
+  await migrate(db);
+  const claimRss = runner ? createRustRssClaim(db, runner) : undefined;
+  return { db, path, claimRss, poll: () => pollOne(db, claimRss) };
+}
 
 async function fixture(t: TestContext, listener: RequestListener, bind = '127.0.0.1') {
   const previous = process.env.ALLOW_PRIVATE_FETCH;
@@ -35,16 +53,16 @@ async function fixture(t: TestContext, listener: RequestListener, bind = '127.0.
 }
 
 test('RSS worker skips saturated hosts, keeps leases exclusive and drains on shutdown', { timeout: 10_000 }, async t => {
-  const db = new Database(':memory:');
-  t.after(() => db.end());
-  await migrate(db);
+  const { db, path, claimRss, poll } = await pollDatabase(t, true);
   const tenantId = randomUUID();
   await db.query('INSERT INTO tenants (tenant_id) VALUES ($1)', [tenantId]);
   const reached = Promise.withResolvers<void>();
+  const saturated = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const requests: string[] = [];
   const respond: RequestListener = (req, res) => {
     requests.push(req.url!);
+    if (requests.includes('/0') && requests.includes('/1')) saturated.resolve();
     if (requests.length === 4) reached.resolve();
     void release.promise.then(() => {
       res.end('<rss><channel><item><title>' + req.url + '</title></item></channel></rss>');
@@ -57,11 +75,32 @@ test('RSS worker skips saturated hosts, keeps leases exclusive and drains on shu
     const source = await subscribeFeed(db, tenantId, new URL(address + '/' + index), 'Local fixture');
     await db.query('UPDATE rss_polls SET available_at = $2 WHERE source_id = $1', [source!.id, new Date(index)]);
   }
+  const backlog = Array.from({ length: 150 }, (_, i) => origin + '/backlog-' + i);
+  await db.query(
+    "INSERT INTO sources (tenant_id, kind, address, title) SELECT $1, 'rss', value, 'Backlog' FROM json_each($2)",
+    [tenantId, backlog],
+  );
+  await db.query(
+    "INSERT INTO rss_polls (tenant_id, source_id, available_at) SELECT tenant_id, id, $2 FROM sources WHERE tenant_id = $1 AND title = 'Backlog'",
+    [tenantId, new Date(2)],
+  );
 
-  const stop = startWorker(db, async () => assert.fail(), { interactive: [], maintenance: [], rss: 4 });
+  const writer = new Database(path);
+  const written = Promise.withResolvers<void>();
+  const stop = startWorker(db, async () => assert.fail(), {
+    interactive: [async () => {
+      await saturated.promise;
+      await writer.query("INSERT INTO items (tenant_id, id, url, title) VALUES ($1, 'interactive', '', 'Interactive write') ON CONFLICT DO NOTHING", [tenantId]);
+      written.resolve();
+      return false;
+    }],
+    maintenance: [], rss: 4, claimRss,
+  });
+
   try {
-    await Promise.race([reached.promise, once(t.signal, 'abort')]);
+    await Promise.race([Promise.all([reached.promise, written.promise]), once(t.signal, 'abort')]);
     assert.deepEqual(requests.toSorted(), ['/0', '/1', '/3', '/4']);
+    assert.equal((await db.query("SELECT title FROM items WHERE id = 'interactive'")).rows[0]?.title, 'Interactive write');
     let stopped = false;
     const done = stop().then(() => { stopped = true; });
     await setImmediate();
@@ -70,15 +109,20 @@ test('RSS worker skips saturated hosts, keeps leases exclusive and drains on shu
     await done;
     assert.deepEqual(requests.toSorted(), ['/0', '/1', '/3', '/4']);
     assert.equal((await db.query('SELECT 1 FROM rss_polls WHERE lease_until IS NOT NULL')).rowCount, 0);
-    assert.deepEqual((await db.query('SELECT title FROM items ORDER BY title')).rows.map(row => row.title), requests.toSorted());
+    assert.deepEqual((await db.query("SELECT title FROM items WHERE kind = 'rss' ORDER BY title")).rows.map(row => row.title), requests.toSorted());
+    assert.equal((await db.query(
+      "DELETE FROM sources WHERE tenant_id = $1 AND title = 'Backlog'", [tenantId],
+    )).rowCount, backlog.length);
 
-    assert.equal(await pollOne(db), true);
-    assert.equal(await pollOne(db), true);
-    assert.equal(await pollOne(db), false);
+    assert.equal(await poll(), true);
+    assert.equal(await poll(), true);
+    assert.equal(await poll(), false);
     assert.deepEqual(requests.toSorted(), ['/0', '/1', '/2', '/3', '/4', '/5']);
   } finally {
+    saturated.resolve();
     release.resolve();
     await stop();
+    await writer.end();
   }
 });
 
@@ -88,10 +132,32 @@ test('RSS concurrency accepts the serial fallback and rejects invalid limits', (
   for (const invalid of ['', '0', '9', '2.5', '4x']) assert.throws(() => rssConcurrency(invalid));
 });
 
+test('Node can recover a Rust RSS lease without touching another tenant', { skip: !runner, timeout: 10_000 }, async t => {
+  const { db, claimRss } = await pollDatabase(t);
+  const origin = await fixture(t, (_req, res) => res.end('<rss><channel><item><title>Recovered</title></item></channel></rss>'));
+  const tenantId = randomUUID();
+  const otherTenant = randomUUID();
+  const sourceId = randomUUID();
+  await db.query('INSERT INTO tenants VALUES ($1), ($2)', [tenantId, otherTenant]);
+  await db.query(
+    "INSERT INTO sources (tenant_id, id, kind, address, title) VALUES ($1, $3, 'rss', $4, 'First'), ($2, $3, 'rss', $4, 'Other')",
+    [tenantId, otherTenant, sourceId, origin],
+  );
+  await db.query('INSERT INTO rss_polls (tenant_id, source_id, available_at) VALUES ($1, $3, $4), ($2, $3, $5)',
+    [tenantId, otherTenant, sourceId, new Date(0), new Date('2100-01-01')]);
+  assert.equal(await claimRss!({ tenantId: otherTenant, sourceId }), undefined);
+  const claimed = await claimRss!({ tenantId, sourceId });
+  assert.ok(claimed);
+  assert.equal(await pollOne(db), false);
+  await db.query('UPDATE rss_polls SET lease_until = $3 WHERE tenant_id = $1 AND source_id = $2', [tenantId, sourceId, new Date(0)]);
+  await claimed.finish(undefined);
+  assert.equal(await pollOne(db), true);
+  assert.deepEqual((await db.query('SELECT tenant_id, title FROM items')).rows, [{ tenant_id: tenantId, title: 'Recovered' }]);
+  assert.equal(await pollOne(db), false);
+});
+
 test('RSS redirects share the destination host limit across ports', { timeout: 10_000 }, async t => {
-  const db = new Database(':memory:');
-  t.after(() => db.end());
-  await migrate(db);
+  const { db, claimRss } = await pollDatabase(t);
   const tenantId = randomUUID();
   await db.query('INSERT INTO tenants (tenant_id) VALUES ($1)', [tenantId]);
 
@@ -120,7 +186,7 @@ test('RSS redirects share the destination host limit across ports', { timeout: 1
     await subscribeFeed(db, tenantId, new URL(origin.replace('[::1]', host) + '/' + index), 'Local fixture');
   }
 
-  const stop = startWorker(db, async () => assert.fail(), { interactive: [], maintenance: [], rss: 4 });
+  const stop = startWorker(db, async () => assert.fail(), { interactive: [], maintenance: [], rss: 4, claimRss });
   try {
     await Promise.race([Promise.all([redirects.promise, targetReached.promise]), once(t.signal, 'abort')]);
     await delay(100, undefined, { signal: t.signal });
@@ -138,9 +204,7 @@ test('RSS redirects share the destination host limit across ports', { timeout: 1
 });
 
 test('RSS sources, OPML and polling use SQLite', { timeout: 20_000 }, async (t) => {
-  const db = new Database(':memory:');
-  t.after(() => db.end());
-  await migrate(db);
+  const { db, poll } = await pollDatabase(t);
   const app = createApp(db, { singleUser: false, autoLogin: false, allowSignup: false });
   const tenantId = randomUUID();
   const otherTenant = randomUUID();
@@ -341,7 +405,7 @@ test('RSS sources, OPML and polling use SQLite', { timeout: 20_000 }, async (t) 
     assert.deepEqual(requests.splice(0), [['/redirect', undefined, undefined], ['/rss', undefined, undefined]]);
     await db.query('UPDATE sources SET title = address WHERE id = $1', [source.id]);
     await db.query("UPDATE rss_polls SET validator_url = $2, etag = '\"rss-v1\"' WHERE source_id = $1", [source.id, origin + '/rss']);
-    const success = await Promise.all([pollOne(db), pollOne(db)]);
+    const success = await Promise.all([poll(), poll()]);
     assert.deepEqual(success.sort(), [false, true]);
     assert.deepEqual(requests.splice(0), [['/redirect', undefined, undefined], ['/rss', undefined, undefined]]);
     const original = await items(source.id);
@@ -365,7 +429,7 @@ test('RSS sources, OPML and polling use SQLite', { timeout: 20_000 }, async (t) 
     assert.deepEqual(await publicationDates(), {
       'First post': '2015-10-21T07:28:00.000Z', 'Dublin Core': '2021-08-31T00:00:00.000Z', Undated: null,
     });
-    assert.equal(await pollOne(db), false);
+    assert.equal(await poll(), false);
     const secondsUntilPoll = async () => {
       const { rows: [row] } = await db.query<{ available_at: Date }>(
         'SELECT available_at FROM rss_polls WHERE tenant_id = $1 AND source_id = $2',
@@ -378,7 +442,7 @@ test('RSS sources, OPML and polling use SQLite', { timeout: 20_000 }, async (t) 
 
     mode = 'not-modified';
     await schedule(source.id);
-    assert.equal(await pollOne(db), true);
+    assert.equal(await poll(), true);
     assert.deepEqual(requests.splice(0), [['/redirect', undefined, undefined], ['/rss', '"rss-v1"', lastModified]]);
     assert.deepEqual(await items(source.id), original);
     assert.ok(await secondsUntilPoll() > 1_795);
@@ -386,12 +450,12 @@ test('RSS sources, OPML and polling use SQLite', { timeout: 20_000 }, async (t) 
     target = '/atom';
     mode = 'unbound-304';
     await schedule(source.id);
-    assert.equal(await pollOne(db), true);
+    assert.equal(await poll(), true);
     assert.deepEqual(requests.splice(0), [['/redirect', undefined, undefined], ['/atom', undefined, undefined]]);
     assert.ok(await secondsUntilPoll() > 55 && await secondsUntilPoll() <= 60);
     mode = 'invalid';
     await schedule(source.id);
-    assert.equal(await pollOne(db), true);
+    assert.equal(await poll(), true);
     assert.ok(await secondsUntilPoll() > 115 && await secondsUntilPoll() <= 120);
     requests.length = 0;
 
@@ -407,7 +471,7 @@ test('RSS sources, OPML and polling use SQLite', { timeout: 20_000 }, async (t) 
       'UPDATE rss_polls SET lease_token = $2, lease_until = $3 WHERE source_id = $1',
       [source.id, randomUUID(), new Date(0)],
     );
-    assert.equal(await pollOne(db), true);
+    assert.equal(await poll(), true);
     assert.deepEqual(requests.splice(0), [['/redirect', undefined, undefined], ['/atom', undefined, undefined]]);
     const documents = await items(source.id);
     assert.deepEqual(documents.map(({ title, location }) => [title, location]).sort(), [
@@ -439,7 +503,7 @@ test('RSS sources, OPML and polling use SQLite', { timeout: 20_000 }, async (t) 
 
     mode = 'invalid';
     await schedule(source.id);
-    assert.equal(await pollOne(db), true);
+    assert.equal(await poll(), true);
     assert.deepEqual(requests.splice(0), [['/redirect', undefined, undefined], ['/atom', '"atom-v1"', undefined]]);
     assert.ok(await secondsUntilPoll() > 55 && await secondsUntilPoll() <= 60);
 
@@ -451,21 +515,21 @@ test('RSS sources, OPML and polling use SQLite', { timeout: 20_000 }, async (t) 
       started.resolve();
     };
     await schedule(source.id);
-    const stale = pollOne(db);
+    const stale = poll();
     await started.promise;
     try {
-      assert.equal(await pollOne(db), false);
+      assert.equal(await poll(), false);
       await db.query('UPDATE rss_polls SET lease_until = $2 WHERE source_id = $1', [source.id, new Date(0)]);
       handleRss = undefined;
       mode = 'atom';
-      assert.equal(await pollOne(db), true);
+      assert.equal(await poll(), true);
     } finally {
       release?.();
       await stale;
     }
     assert.deepEqual(await items(source.id), documents);
     assert.equal((await request('/feeds/' + source.id, 'DELETE')).status, 204);
-    assert.equal(await pollOne(db), false);
+    assert.equal(await poll(), false);
     assert.equal((await request('/items/' + first.id)).status, 200);
   });
 });
