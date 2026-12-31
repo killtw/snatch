@@ -12,6 +12,7 @@ import test, { type TestContext } from 'node:test';
 import { crc32, deflateRawSync, gzipSync, gunzipSync, inflateSync } from 'node:zlib';
 import { serve } from '@hono/node-server';
 import { Hono } from 'hono';
+import { workAi } from '../src/ai-jobs.js';
 import { createApp } from '../src/app.js';
 import { createSession, createToken, revokeSession, revokeToken, seedAdmin, signup, type AuthConfig } from '../src/auth.js';
 import { extractOne } from '../src/books.js';
@@ -2402,6 +2403,174 @@ test('Rust and Node share Mailgun webhook validation, deduplication, and rollbac
   check(await post(rust, fileHtml, multipartType), 200);
   check(await post(node, fileHtml, multipartType), 200);
   assert.deepEqual((await db.query('SELECT html FROM items WHERE title = $1', ['Retry after rollback'])).rows, [{ html: '<p>Fixture</p>' }]);
+});
+
+test('Rust and Node share AI settings, article results, and scheduling', { skip: !rustBinary, timeout: 30_000 }, async (t) => {
+  const root = await readerRoot(t);
+  const data = await mkdtemp(join(tmpdir(), 'snatch-http-ai-'));
+  const path = join(data, 'test.db');
+  const db = new Database(path);
+  t.after(async () => {
+    await db.end();
+    await rm(data, { recursive: true, force: true });
+  });
+  await migrate(db);
+  const password = 'synthetic test password';
+  const reader = await signup(db, { email: 'reader@example.test', password });
+  const other = await signup(db, { email: 'other@example.test', password });
+  assert.ok(reader && other);
+  const node = await startNodeListener(t, root, db, { singleUser: false, autoLogin: false, allowSignup: false });
+  const env = { APP_ENCRYPTION_KEY: randomBytes(32).toString('base64'), ALLOW_PRIVATE_FETCH: 'true', BROWSER_URL: 'ws://127.0.0.1:3001/' };
+  for (const [name, value] of Object.entries(env)) {
+    process.env[name] = value;
+    t.after(() => { delete process.env[name]; });
+  }
+  const readable = { ...env, SNATCH_RUST_API_DATABASE_PATH: path, SINGLE_USER_MODE: 'false', PORT: String(node) };
+  const writable = { ...readable, SNATCH_RUST_API_DATABASE_WRITE: 'true' };
+  const { port: rust } = await startRustListener(t, root, writable);
+  const { port: readOnly } = await startRustListener(t, root, readable);
+  const { port: invalidKey } = await startRustListener(t, root, { ...writable, APP_ENCRYPTION_KEY: 'invalid fixture' });
+  const { port: withoutDb } = await startRustListener(t, root);
+
+  const providerKey = 'fixture-provider-key';
+  const calls: { path: string | undefined; authenticated: boolean }[] = [];
+  const provider = createServer(async (req, res) => {
+    const { messages } = JSON.parse(await text(req)) as { messages: { content: string }[] };
+    calls.push({ path: req.url, authenticated: req.headers.authorization === 'Bearer ' + providerKey });
+    const content = messages[0]?.content.startsWith('Suggest') ? '["topic", "reading"]' : 'Fixture summary';
+    res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+  }).listen(0, '127.0.0.1');
+  await once(provider, 'listening');
+  t.after(() => new Promise<void>((resolve, reject) => provider.close(error => error ? reject(error) : resolve())));
+  const address = provider.address();
+  assert.ok(address && typeof address === 'object');
+  const origin = 'http://127.0.0.1:' + address.port;
+  const baseUrl = origin + '/v1';
+  const input = { baseUrl: ' ' + baseUrl + '/// ', chatModel: ' fixture-model ', autoSummarize: true, autoTag: false };
+  const defaults = { baseUrl: '', chatModel: '', keyConfigured: false, autoSummarize: false, autoTag: false };
+  const publicConfig = { baseUrl, chatModel: 'fixture-model', keyConfigured: true, autoSummarize: true, autoTag: false };
+  const config = '/api/ai/config';
+  const send = (port: number, method: string, endpoint: string, headers: RequestOptions['headers'] = {}, body?: unknown) =>
+    getResponse(port, endpoint, {
+      method, headers: { ...(body === undefined ? {} : { 'Content-Type': 'Application/JSON; charset=utf-8' }), ...headers },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  function check(response: HttpResponse, status: number, expected: unknown) {
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get('Cache-Control'), 'no-store');
+    assert.deepEqual(response.body === '' ? undefined : JSON.parse(response.body), expected);
+  }
+  async function session(email: string) {
+    const response = await send(node, 'POST', '/api/auth/login', {}, { email, password });
+    check(response, 200, { user: { email } });
+    const cookie = response.headers.getSetCookie()[0]?.split(';')[0];
+    assert.ok(cookie);
+    return { Cookie: cookie };
+  }
+  const member = await session(reader.email);
+  const outsider = await session(other.email);
+  const tokens = await Promise.all((['read_only', 'read_write'] as const).map(async scope => {
+    const { token } = await createToken(db, reader.tenantId, 'fixture ' + scope, scope);
+    return { Authorization: 'Bearer ' + token };
+  }));
+  const authRequired = { error: 'Authentication required' };
+  const forbidden = { error: 'Insufficient permission' };
+  const invalid = { error: 'Invalid AI settings' };
+  const blocked = { error: 'Provider URL is unavailable or disallowed' };
+  const missing = { error: 'Item not found' };
+  const unavailable = { error: 'API endpoint not found' };
+  const itemId = randomUUID();
+  const item = '/api/ai/items/' + itemId.toUpperCase();
+
+  for (const port of [node, rust]) {
+    check(await send(port, 'GET', config), 401, authRequired);
+    check(await send(port, 'GET', item), 401, authRequired);
+    check(await send(port, 'PUT', config, {}, input), 401, authRequired);
+    for (const token of tokens) {
+      check(await send(port, 'GET', config, token), 403, forbidden);
+      check(await send(port, 'PUT', config, token, input), 403, forbidden);
+    }
+    check(await send(port, 'GET', config, member), 200, defaults);
+    check(await send(port, 'PUT', config, { ...member, Origin: 'https://other.example.test' }, input), 403, { error: 'Cross-origin request' });
+    check(await send(port, 'PUT', config, { ...member, 'Content-Type': 'text/plain' }, input), 400, invalid);
+    check(await getResponse(port, config, { method: 'PUT', headers: { ...member, 'Content-Type': 'application/json' }, body: '{' }), 400, invalid);
+    check(await getResponse(port, config, { method: 'PUT', headers: { ...member, 'Content-Length': '1250001' } }), 413, { error: 'Request too large' });
+    for (const [index, bad] of [
+      { baseUrl: undefined }, { chatModel: null }, { chatModel: '\u{1fab4}'.repeat(201) }, { chatModel: 'model\0' },
+      { apiKey: 'with space' }, { apiKey: 'x'.repeat(4097) }, { apiKey: 1 },
+      { baseUrl: baseUrl + '#' }, { baseUrl: baseUrl + '?' }, { baseUrl: 'http://user@127.0.0.1/v1' },
+      { baseUrl: 'ftp://127.0.0.1/v1' }, { baseUrl: null }, { autoTag: 'true' }, { extra: true },
+    ].entries()) {
+      const response = await send(port, 'PUT', config, member, { ...input, ...bad });
+      assert.equal(response.status, 400, (port === node ? 'Node' : 'Rust') + ' invalid settings fixture ' + index);
+      check(response, 400, invalid);
+    }
+    check(await send(port, 'PUT', config, member, { ...input, baseUrl: 'http://127.0.0.1:3000/v1' }), 400, blocked);
+    check(await send(port, 'PUT', config, member, { ...input, baseUrl: 'http://localhost:' + address.port, apiKey: providerKey }), 400, { error: 'Use HTTPS for provider API keys' });
+    check(await send(port, 'GET', '/api/ai/items/invalid', member), 404, missing);
+    check(await send(port, 'GET', item, member), 404, missing);
+  }
+  check(await send(readOnly, 'PUT', config, member, input), 404, unavailable);
+  check(await send(withoutDb, 'GET', config, member), 404, unavailable);
+  check(await send(withoutDb, 'GET', item, member), 404, unavailable);
+  check(await send(invalidKey, 'PUT', config, member, { ...input, apiKey: providerKey }), 503, { error: 'AI encryption key is unavailable or invalid' });
+  check(await send(rust, 'PUT', config, member, { ...input, apiKey: ' ' + providerKey + ' ' }), 200, publicConfig);
+  for (const port of [node, rust, readOnly]) {
+    check(await send(port, 'GET', config, member), 200, publicConfig);
+    check(await send(port, 'HEAD', config, member), 200, undefined);
+    check(await send(port, 'GET', config, outsider), 200, defaults);
+  }
+
+  const currentRevision = async () => (await db.query<{ revision: string }>('SELECT revision FROM ai_configs WHERE tenant_id = $1', [reader.tenantId])).rows[0]?.revision;
+  const revision = await currentRevision();
+  assert.ok(revision);
+  check(await send(invalidKey, 'PUT', config, member, input), 200, publicConfig);
+  assert.equal(await currentRevision(), revision);
+  const updated = { ...input, baseUrl: origin + '/v2', chatModel: '\u{1fab4}'.repeat(200), autoTag: true };
+  const updatedConfig = { ...publicConfig, baseUrl: updated.baseUrl, chatModel: updated.chatModel, autoTag: true };
+  check(await send(node, 'PUT', config, member, updated), 200, updatedConfig);
+  assert.notEqual(await currentRevision(), revision);
+  for (const port of [node, rust]) {
+    check(await send(port, 'PUT', config, member, { ...updated, baseUrl: 'http://localhost:' + address.port + '/v2' }), 409,
+      { error: 'Provide a new API key or clear the existing key when changing provider origin' });
+    check(await send(port, 'GET', config, member), 200, updatedConfig);
+  }
+  check(await send(rust, 'PUT', config, member, updated), 200, updatedConfig);
+
+  const itemInput = 'INSERT INTO items (tenant_id, id, title, url) VALUES ($1, $2, $3, $4)';
+  await db.query(itemInput, [reader.tenantId, itemId, 'Fixture article', 'https://example.test/fixture']);
+  const sharedId = randomUUID();
+  for (const tenantId of [reader.tenantId, other.tenantId]) {
+    await db.query(itemInput, [tenantId, sharedId, 'Shared ID fixture', 'https://example.test/other']);
+  }
+  await db.query("INSERT INTO ai_item_results (tenant_id, item_id, summary, suggested_tags) VALUES ($1, $2, 'Other result', '[\"other\"]')", [other.tenantId, sharedId]);
+  await db.query("INSERT INTO ai_jobs (tenant_id, item_id, kind, automatic) VALUES ($1, $2, 'summary', 0)", [reader.tenantId, sharedId]);
+  const empty = { summary: null, tags: [] };
+  const pasted = await send(rust, 'POST', '/api/items/' + itemId + '/paste', tokens[1], { text: 'Article fixture content.' });
+  assert.equal(pasted.status, 200);
+  for (const port of [node, rust, readOnly]) {
+    for (const headers of [member, ...tokens]) {
+      check(await send(port, 'GET', item, headers), 200, { ...empty, pending: true });
+      check(await send(port, 'GET', '/api/ai/items/' + sharedId, headers), 200, empty);
+    }
+    check(await send(port, 'HEAD', item, tokens[0]), 200, undefined);
+    check(await send(port, 'GET', item, outsider), 404, missing);
+    check(await send(port, 'GET', '/api/ai/items/' + sharedId, outsider), 200, { summary: 'Other result', tags: ['other'] });
+  }
+  assert.deepEqual(calls, []);
+  assert.equal(await workAi(db), true);
+  assert.equal(await workAi(db), true);
+  assert.equal(await workAi(db), false);
+  assert.deepEqual(calls, Array.from({ length: 2 }, () => ({ path: '/v2/chat/completions', authenticated: true })));
+  for (const port of [node, rust, readOnly]) {
+    check(await send(port, 'GET', item, tokens[0]), 200, { summary: 'Fixture summary', tags: ['topic', 'reading'] });
+  }
+  const clear = { ...updated, baseUrl: 'http://localhost:' + address.port, apiKey: null };
+  const cleared = { ...updatedConfig, baseUrl: clear.baseUrl, keyConfigured: false };
+  check(await send(invalidKey, 'PUT', config, member, clear), 200, cleared);
+  check(await send(node, 'GET', config, member), 200, cleared);
+  check(await send(rust, 'PUT', config, member, { baseUrl: null, chatModel: null, autoSummarize: false, autoTag: false }), 200, defaults);
+  check(await send(readOnly, 'GET', config, member), 200, defaults);
 });
 
 test('Rust and Node share outbound targets, signing, and delivery history', { skip: !rustBinary, timeout: 30_000 }, async (t) => {

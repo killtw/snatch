@@ -1,3 +1,4 @@
+mod ai;
 mod book_format;
 mod book_upload;
 mod books;
@@ -6,6 +7,7 @@ mod feed_fetch;
 mod http;
 mod items;
 mod outbound;
+mod secrets;
 mod sources;
 
 use snatch_api::auth::{Auth, AuthConfig, DatabaseAccess, validate_credentials};

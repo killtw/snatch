@@ -27,10 +27,12 @@ use crate::book_upload::{self, StagedBook, UploadError};
 use crate::books::{self, AssetVariant, BookStorage, Progress, ProgressUpdate};
 use crate::email::{Email, EmailConfig, MailgunDelivery, MailgunForm, StoreEmail};
 
+use crate::ai::{self, SaveError, Settings};
 use crate::items::{
     self, ItemPatch, ItemQuery, MarkReadScope, decode_component, filter_text, parse_id,
 };
-use crate::outbound::{self, SecretError, TargetChanges};
+use crate::outbound::{self, TargetChanges};
+use crate::secrets::SecretError;
 use crate::sources::{self, SourcePatch, SubscribeInput};
 
 static VITE_ASSET: LazyLock<Regex> =
@@ -145,6 +147,37 @@ enum ItemRead {
     List,
     Detail(String),
     Tags,
+}
+
+enum AiRoute {
+    Config,
+    SaveConfig,
+    Item(String),
+}
+
+impl AiRoute {
+    fn from_request(request: &Request, can_write: bool) -> Option<Self> {
+        let mut segments = request.uri().path().strip_prefix('/')?.split('/');
+        for name in ["api", "ai"] {
+            if decode_component(segments.next()?) != name {
+                return None;
+            }
+        }
+        match (
+            request.method(),
+            decode_component(segments.next()?).as_ref(),
+            segments.next(),
+        ) {
+            (&Method::GET | &Method::HEAD, "config", None) => Some(Self::Config),
+            (&Method::PUT, "config", None) if can_write => Some(Self::SaveConfig),
+            (&Method::GET | &Method::HEAD, "items", Some(id))
+                if !id.is_empty() && segments.next().is_none() =>
+            {
+                Some(Self::Item(decode_component(id).into_owned()))
+            }
+            _ => None,
+        }
+    }
 }
 
 enum SourceRoute {
@@ -407,6 +440,10 @@ async fn api(
         && let Some(route) = OutboundRoute::from_request(&request, auth.can_write())
     {
         outbound_request(auth.clone(), route, request, api_port).await
+    } else if let Some(auth) = auth.as_ref()
+        && let Some(route) = AiRoute::from_request(&request, auth.can_write())
+    {
+        ai_request(auth.clone(), route, request, api_port).await
     } else if let Some(auth) = auth.as_ref()
         && let Some(route) = SourceRoute::from_request(&request, auth.can_write())
     {
@@ -1460,6 +1497,108 @@ async fn outbound_request(
     })
     .await
     .unwrap_or_else(|_| internal_error())
+}
+
+async fn ai_request(auth: Auth, route: AiRoute, request: Request, api_port: u16) -> Response {
+    const INVALID: &str = "Invalid AI settings";
+    let failed = || {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not process AI request",
+        )
+    };
+    let (parts, body) = request.into_parts();
+    if declared_body_too_large(&parts.headers) {
+        return api_error(StatusCode::PAYLOAD_TOO_LARGE, "Request too large");
+    }
+    let body = match to_bytes(body, API_BODY_LIMIT).await {
+        Ok(body) => body,
+        Err(error) => return body_error(&error, INVALID),
+    };
+    let json_content = is_json(&parts.headers);
+    let actor = match tokio::task::spawn_blocking({
+        let auth = auth.clone();
+        move || auth.authenticate(&parts.headers)
+    })
+    .await
+    {
+        Ok(Ok(Some(actor))) => actor,
+        Ok(Ok(None)) => return api_error(StatusCode::UNAUTHORIZED, "Authentication required"),
+        _ => return internal_error(),
+    };
+    if !matches!(route, AiRoute::Item(_)) && !matches!(actor, Actor::Member(_)) {
+        return api_error(StatusCode::FORBIDDEN, "Insufficient permission");
+    }
+
+    if matches!(route, AiRoute::SaveConfig) {
+        let input = json_content.then(|| parse_json(&body)).flatten();
+        let Some(settings) = input.as_ref().and_then(Settings::parse) else {
+            return api_error(StatusCode::BAD_REQUEST, INVALID);
+        };
+        if let Some(url) = &settings.provider
+            && (url.as_str().trim_end_matches('/').encode_utf16().count() > 8192
+                || crate::feed_fetch::fetch_destination(url, api_port)
+                    .await
+                    .is_none())
+        {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "Provider URL is unavailable or disallowed",
+            );
+        }
+        return tokio::task::spawn_blocking(move || {
+            let Ok(mut conn) = auth.write_connection() else {
+                return failed();
+            };
+            match ai::save_config(&mut conn, actor.tenant_id(), settings) {
+                Ok(config) => Json(config.public()).into_response(),
+                Err(SaveError::Encryption) => api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "AI encryption key is unavailable or invalid",
+                ),
+                Err(SaveError::OriginChanged) => api_error(
+                    StatusCode::CONFLICT,
+                    "Provide a new API key or clear the existing key when changing provider origin",
+                ),
+                Err(SaveError::InsecureTransport) => {
+                    api_error(StatusCode::BAD_REQUEST, "Use HTTPS for provider API keys")
+                }
+                Err(SaveError::Database) => failed(),
+            }
+        })
+        .await
+        .unwrap_or_else(|_| failed());
+    }
+
+    tokio::task::spawn_blocking(move || {
+        let tenant_id = actor.tenant_id();
+        match route {
+            AiRoute::Config => auth
+                .read_connection()
+                .and_then(|conn| ai::read_config(&conn, tenant_id))
+                .map_or_else(
+                    |_| failed(),
+                    |config| Json(config.unwrap_or_default().public()).into_response(),
+                ),
+            AiRoute::Item(id) => {
+                let not_found = || api_error(StatusCode::NOT_FOUND, "Item not found");
+                let Some(id) = parse_id(&id) else {
+                    return not_found();
+                };
+                match auth
+                    .read_connection()
+                    .and_then(|conn| ai::read_item(&conn, tenant_id, &id))
+                {
+                    Ok(Some(item)) => Json(item).into_response(),
+                    Ok(None) => not_found(),
+                    Err(_) => failed(),
+                }
+            }
+            AiRoute::SaveConfig => unreachable!(),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| failed())
 }
 
 fn token_input(input: &Value) -> Option<(&str, Scope)> {

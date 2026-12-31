@@ -1,14 +1,10 @@
-use std::env;
-
-use data_encoding::{BASE64, BASE64URL_NOPAD};
-use ring::{
-    aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
-    rand::{SecureRandom, SystemRandom},
-};
+use data_encoding::BASE64URL_NOPAD;
+use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde_json::{Value, json};
 
 use crate::items::{timestamp, trim_text};
+use crate::secrets::{self, SecretError};
 
 const TARGET_FIELDS: &str = "id, url, enabled, events, location, source_type, tag";
 
@@ -98,39 +94,15 @@ fn events(value: &Value) -> Option<String> {
     Some(json!(unique).to_string())
 }
 
-pub enum SecretError {
-    InvalidKey,
-    GenerationFailed,
-}
-
 pub fn signing_secret(tenant_id: &str, id: &str) -> Result<(String, String), SecretError> {
-    let encoded = env::var("APP_ENCRYPTION_KEY").map_err(|_| SecretError::InvalidKey)?;
-    let key = BASE64
-        .decode(encoded.as_bytes())
-        .map_err(|_| SecretError::InvalidKey)?;
-    if BASE64.encode(&key) != encoded {
-        return Err(SecretError::InvalidKey);
-    }
-    let key =
-        LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key).map_err(|_| SecretError::InvalidKey)?);
-    let rng = SystemRandom::new();
+    let sealer = secrets::Sealer::from_env()?;
     let mut secret = [0; 32];
-    let mut iv = [0; 12];
-    rng.fill(&mut secret)
-        .map_err(|_| SecretError::GenerationFailed)?;
-    rng.fill(&mut iv)
+    SystemRandom::new()
+        .fill(&mut secret)
         .map_err(|_| SecretError::GenerationFailed)?;
     let secret = BASE64URL_NOPAD.encode(&secret);
-    let mut ciphertext = secret.as_bytes().to_vec();
-    let tag = key
-        .seal_in_place_separate_tag(
-            Nonce::assume_unique_for_key(iv),
-            Aad::from(format!("outbound:{tenant_id}:{id}")),
-            &mut ciphertext,
-        )
-        .map_err(|_| SecretError::GenerationFailed)?;
-    let envelope = [iv.as_slice(), tag.as_ref(), ciphertext.as_slice()].concat();
-    Ok((secret, BASE64.encode(&envelope)))
+    let sealed = sealer.seal(&secret, &format!("outbound:{tenant_id}:{id}"))?;
+    Ok((secret, sealed))
 }
 
 fn target(row: &Row<'_>) -> rusqlite::Result<Value> {

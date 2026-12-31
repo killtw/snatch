@@ -175,7 +175,15 @@ impl ResourceTransport {
 }
 
 pub async fn webhook_destination(url: &Url, api_port: u16) -> Option<()> {
-    let guard = DestinationGuard::new(api_port, "ALLOW_PRIVATE_WEBHOOKS")?;
+    validate_destination(url, api_port, "ALLOW_PRIVATE_WEBHOOKS").await
+}
+
+pub async fn fetch_destination(url: &Url, api_port: u16) -> Option<()> {
+    validate_destination(url, api_port, "ALLOW_PRIVATE_FETCH").await
+}
+
+async fn validate_destination(url: &Url, api_port: u16, private_flag: &str) -> Option<()> {
+    let guard = DestinationGuard::new(api_port, private_flag)?;
     timeout(FETCH_TIMEOUT, guard.targets(url, &mut None))
         .await
         .ok()?
