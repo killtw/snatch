@@ -3129,6 +3129,173 @@ test('Rust and Node share outbound targets, signing, and delivery history', { sk
   }
 });
 
+test('Rust ingests static articles by opt-in and hands browser jobs to Node', { skip: !rustBinary, timeout: 15_000 }, async (t) => {
+  const root = await readerRoot(t);
+  const directory = await mkdtemp(join(tmpdir(), 'snatch-http-ingestion-'));
+  const path = join(directory, 'test.db');
+  const db = new Database(path);
+  t.after(async () => {
+    await db.end();
+    await rm(directory, { recursive: true, force: true });
+  });
+  await migrate(db);
+  const env = { SNATCH_RUST_API_DATABASE_PATH: path, ALLOW_PRIVATE_FETCH: 'true', BROWSER_URL: 'ws://127.0.0.1:3001/' };
+  const write = { ...env, SNATCH_RUST_API_DATABASE_WRITE: 'true' };
+  const flag = { SNATCH_RUST_API_INGESTION_WORKER: 'true' };
+  for (const [options, expected] of [
+    [{ ...env, ...flag }, /requires SNATCH_RUST_API_DATABASE_WRITE=true/],
+    [{ ...flag, SNATCH_RUST_API_DATABASE_WRITE: 'true' }, /require SNATCH_RUST_API_DATABASE_PATH/],
+  ] as const) {
+    const rejected = startRust(t, root, 0, options);
+    const error = text(rejected.child.stderr);
+    assert.deepEqual(await rejected.closed, [1, null]);
+    assert.match(await error, expected);
+  }
+
+  const requested: string[] = [];
+  const expiredReceived = Promise.withResolvers<void>();
+  const releaseExpired = Promise.withResolvers<void>();
+  const staleReceived = Promise.withResolvers<void>();
+  const releaseStale = Promise.withResolvers<void>();
+  const finalReceived = Promise.withResolvers<void>();
+  const releaseFinal = Promise.withResolvers<void>();
+  const article = '<!doctype html><title>Fixture article</title><article><p>' +
+    'Café and reader content from the article fixture. '.repeat(12) +
+    '<a href="reference">Reference</a></p><script>bad()</script></article>';
+  const apiAddress = Promise.withResolvers<number>();
+  const fixture = createServer(async (req, res) => {
+    requested.push(req.url ?? '');
+    switch (req.url) {
+      case '/redirect': return res.writeHead(302, { Location: '/nested/article' }).end();
+      case '/blocked': return res.writeHead(302, { Location: 'http://127.0.0.1:' + await apiAddress.promise + '/api/health' }).end();
+      case '/failed': return res.writeHead(503).end();
+      case '/oversize': return res.writeHead(200, { 'Content-Length': 5 * 1024 * 1024 + 1 }).end();
+      case '/short': return res.writeHead(200, { 'Content-Type': 'text/html' }).end('<p>Too short</p>');
+      case '/expired':
+        expiredReceived.resolve();
+        await releaseExpired.promise;
+        return res.writeHead(503).end();
+      case '/stale':
+        staleReceived.resolve();
+        await releaseStale.promise;
+        return res.writeHead(503).end();
+      case '/last':
+        finalReceived.resolve();
+        await releaseFinal.promise;
+        break;
+    }
+    res.writeHead(200, { 'Content-Type': 'Text/HTML; charset=windows-1252', 'Content-Encoding': 'gzip' })
+      .end(gzipSync(Buffer.from(article, 'latin1')));
+  }).listen(0, '127.0.0.1');
+  t.after(() => {
+    releaseExpired.resolve();
+    releaseStale.resolve();
+    releaseFinal.resolve();
+    fixture.closeAllConnections();
+    return new Promise<void>((resolve, reject) => fixture.close(error => error ? reject(error) : resolve()));
+  });
+  await once(fixture, 'listening');
+  const address = fixture.address();
+  assert.ok(address && typeof address === 'object');
+  const origin = 'http://127.0.0.1:' + address.port;
+  const fixtures: Array<[string, string, number, boolean]> = [
+    ['same', '/browser', 1, true], ['static', '/redirect', 0, false],
+    ['rss', '/rss', 0, false], ['blocked', '/blocked', 0, false],
+    ['short', '/short', 2, false], ['failed', '/failed', 0, false],
+    ['oversize', '/oversize', 0, false], ['expired', '/expired', 0, false],
+    ['same', '/stale', 0, false], ['last', '/last', 0, false],
+  ];
+  for (const [order, [id, route, attempts, browserOnly]] of fixtures.entries()) {
+    const tenant = route === '/browser' ? 'other' : 'reader';
+    await db.query('INSERT INTO tenants VALUES ($1) ON CONFLICT DO NOTHING', [tenant]);
+    await db.query("INSERT INTO items (tenant_id, id, url, title, kind, status, full_content_status) VALUES ($1, $2, $3, 'Saved title', $4, $5, $6)",
+      [tenant, id, origin + route, id === 'rss' ? 'rss' : 'web', id === 'rss' ? 'ready' : 'pending', id === 'rss' ? 'pending' : null]);
+    await db.query('INSERT INTO ingestion_jobs (tenant_id, item_id, browser_only, attempts, available_at) VALUES ($1, $2, $3, $4, $5)',
+      [tenant, id, browserOnly, attempts, new Date(order)]);
+  }
+  const state = async (id: string, tenant = 'reader') => (await db.query<{
+    title: string; status: string; html: string; markdown: string; full_content_status: string; full_markdown: string;
+  }>('SELECT title, status, html, markdown, full_content_status, full_markdown FROM items WHERE tenant_id = $1 AND id = $2', [tenant, id])).rows[0];
+  const queued = async () => (await db.query<{ tenant_id: string; item_id: string; browser_only: boolean; attempts: number; lease_token: string | null }>(
+    'SELECT tenant_id, item_id, browser_only, attempts, lease_token FROM ingestion_jobs ORDER BY available_at')).rows;
+
+  const disabled = await startRustListener(t, root, write);
+  await delay(600, undefined, { signal: t.signal });
+  assert.deepEqual(requested, []);
+  disabled.child.kill('SIGTERM');
+  assert.deepEqual(await disabled.closed, [0, null]);
+
+  const worker = await startRustListener(t, root, { ...write, ...flag });
+  apiAddress.resolve(worker.port);
+  await expiredReceived.promise;
+  const expired = (await queued()).find(job => job.item_id === 'expired');
+  assert.ok(expired?.lease_token);
+  await db.query("UPDATE ingestion_jobs SET lease_until = $1, available_at = $2 WHERE item_id = 'expired'",
+    [new Date(0), new Date('2099-01-01')]);
+  releaseExpired.resolve();
+  await staleReceived.promise;
+  assert.deepEqual((await queued()).find(job => job.item_id === 'expired'), expired);
+  const result = await state('static');
+  assert.equal(result?.status, 'ready');
+  assert.equal(result?.title, 'Fixture article');
+  assert.ok(result.html.includes(origin + '/nested/reference'));
+  assert.ok(!result.html.includes('<script'));
+  assert.match(result.markdown, /Café and reader content/);
+  const rss = await state('rss');
+  assert.equal(rss?.title, 'Saved title');
+  assert.equal(rss?.full_content_status, 'ready');
+  assert.match(rss.full_markdown, /reader content from the article fixture/);
+  assert.equal((await state('blocked'))?.status, 'blocked');
+  const pending = await queued();
+  assert.deepEqual(pending.slice(0, 4).map(job => [job.item_id, job.browser_only, job.attempts, job.lease_token]),
+    [['same', true, 1, null], ['short', true, 2, null], ['failed', true, 0, null], ['oversize', true, 0, null]]);
+  const nodeResult = { status: 'ready', title: 'Node fixture', html: '<p>Rendered</p>', markdown: 'Rendered' } as const;
+  for (const route of ['/browser', '/short', '/failed', '/oversize']) {
+    assert.equal(await workOne(db, async (url, browserOnly) => {
+      assert.equal(url, origin + route);
+      assert.equal(browserOnly, true);
+      return nodeResult;
+    }), true);
+  }
+  assert.equal((await state('short'))?.title, 'Node fixture');
+  assert.equal((await state('same', 'other'))?.title, 'Node fixture');
+  const [stale] = await queued();
+  assert.equal(stale?.item_id, 'same');
+  assert.equal(stale.tenant_id, 'reader');
+  assert.ok(stale.lease_token);
+  await db.query('UPDATE ingestion_jobs SET available_at = $1 WHERE item_id = $2', [new Date('2099-01-01'), 'last']);
+  assert.equal(await workOne(db, async () => assert.fail('Node must not fetch a leased job')), false);
+
+  await db.query('UPDATE ingestion_jobs SET lease_until = $1 WHERE tenant_id = $2 AND item_id = $3', [new Date(0), 'reader', 'same']);
+  await db.query('UPDATE ingestion_jobs SET available_at = $1 WHERE item_id = $2', [new Date(9), 'last']);
+  const reclaimed = Promise.withResolvers<void>();
+  const finishNode = Promise.withResolvers<void>();
+  t.after(() => finishNode.resolve());
+  const node = workOne(db, async () => {
+    reclaimed.resolve();
+    await finishNode.promise;
+    return nodeResult;
+  });
+  await reclaimed.promise;
+  const [replacement] = await queued();
+  assert.notEqual(replacement?.lease_token, stale.lease_token);
+  releaseStale.resolve();
+  await finalReceived.promise;
+  assert.deepEqual((await queued())[0], replacement);
+  finishNode.resolve();
+  assert.equal(await node, true);
+
+  worker.child.kill('SIGTERM');
+  await delay(100, undefined, { signal: t.signal });
+  assert.equal(worker.child.exitCode, null);
+  releaseFinal.resolve();
+  assert.deepEqual(await worker.closed, [0, null]);
+  assert.equal((await state('last'))?.status, 'ready');
+  assert.equal((await state('same'))?.title, 'Node fixture');
+  assert.deepEqual(await queued(), [expired]);
+  assert.deepEqual(requested, ['/redirect', '/nested/article', '/rss', '/blocked', '/short', '/failed', '/oversize', '/expired', '/stale', '/last']);
+});
+
 test('Rust polls RSS by opt-in and hands the SQLite queue back to Node', { skip: !rustBinary, timeout: 15_000 }, async (t) => {
   const root = await readerRoot(t);
   const data = await mkdtemp(join(tmpdir(), 'snatch-http-rss-'));

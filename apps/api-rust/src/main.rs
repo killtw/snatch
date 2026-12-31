@@ -8,6 +8,7 @@ mod ebook_worker;
 mod email;
 mod feed_fetch;
 mod http;
+mod ingestion_worker;
 mod items;
 mod mcp;
 mod outbound;
@@ -155,6 +156,13 @@ async fn run() -> MainResult<()> {
     let ai_enabled = env_enabled("SNATCH_RUST_API_AI_WORKER");
     let outbound_enabled = env_enabled("SNATCH_RUST_API_OUTBOUND_WORKER");
     let rss_enabled = env_enabled("SNATCH_RUST_API_RSS_WORKER");
+    let ingestion_enabled = env_enabled("SNATCH_RUST_API_INGESTION_WORKER");
+    if ingestion_enabled && !write {
+        return Err(invalid_input(
+            "Article ingestion requires SNATCH_RUST_API_DATABASE_WRITE=true",
+        )
+        .into());
+    }
     if rss_enabled && !write {
         return Err(invalid_input(
             "RSS background polling requires SNATCH_RUST_API_DATABASE_WRITE=true",
@@ -240,6 +248,13 @@ async fn run() -> MainResult<()> {
                 .write_connection()
         })
         .transpose()?;
+    let ingestion_conn = ingestion_enabled
+        .then(|| {
+            auth.as_ref()
+                .expect("writes require a database path")
+                .write_connection()
+        })
+        .transpose()?;
     let ebook = if ebook_enabled {
         let storage = Arc::clone(
             book_storage
@@ -283,6 +298,12 @@ async fn run() -> MainResult<()> {
     let rss_worker = rss_conn.map(|conn| {
         tokio::task::spawn_blocking(move || rss::run_background(conn, address.port(), rss_stop))
     });
+    let (stop_ingestion, ingestion_stop) = mpsc::channel();
+    let ingestion_worker = ingestion_conn.map(|conn| {
+        tokio::task::spawn_blocking(move || {
+            ingestion_worker::run(conn, address.port(), ingestion_stop)
+        })
+    });
     let (stop_ebook, ebook_stop) = mpsc::channel();
     let ebook_worker = ebook.map(|(conn, storage)| {
         let runtime = tokio::runtime::Handle::current();
@@ -300,6 +321,7 @@ async fn run() -> MainResult<()> {
             let _ = stop_ai.send(());
             let _ = stop_outbound.send(());
             let _ = stop_rss.send(());
+            let _ = stop_ingestion.send(());
             let _ = stop_ebook.send(());
         })
         .await;
@@ -317,6 +339,9 @@ async fn run() -> MainResult<()> {
     }
     if let Some(ebook_worker) = ebook_worker {
         ebook_worker.await?;
+    }
+    if let Some(ingestion_worker) = ingestion_worker {
+        ingestion_worker.await?;
     }
     server?;
     Ok(())

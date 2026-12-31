@@ -28,13 +28,13 @@ pub fn feed_url(value: &str, base: Option<&Url>) -> Option<Url> {
 
 pub fn http_url(value: &str, base: Option<&Url>) -> Option<Url> {
     let url = Url::options().base_url(base).parse(value).ok()?;
-    if !matches!(url.scheme(), "http" | "https")
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return None;
-    }
-    Some(url)
+    is_http_url(&url).then_some(url)
+}
+
+fn is_http_url(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
 }
 
 pub async fn discover(url: Url, api_port: u16) -> Option<Subscription> {
@@ -133,10 +133,18 @@ impl ResourceTransport {
         url: Url,
         conditional: Option<(&Url, &HeaderMap)>,
     ) -> io::Result<(Url, HopResponse)> {
+        self.download_document(url, FEED_LIMIT, conditional).await
+    }
+
+    pub async fn download_document(
+        &self,
+        url: Url,
+        limit: usize,
+        conditional: Option<(&Url, &HeaderMap)>,
+    ) -> io::Result<(Url, HopResponse)> {
         let mut body = Vec::new();
-        let (url, HopHead { status, headers }) = self
-            .fetch_to(url, FEED_LIMIT, &mut body, conditional)
-            .await?;
+        let (url, HopHead { status, headers }) =
+            self.fetch_to(url, limit, &mut body, conditional).await?;
         Ok((
             url,
             HopResponse {
@@ -219,9 +227,16 @@ impl ResourceTransport {
                 .copied()
                 .map(char::from)
                 .collect();
-            url = feed_url(&location, Some(&url)).ok_or_else(blocked)?;
+            if location.encode_utf16().count() > 8192 {
+                return Err(blocked());
+            }
+            url = url.join(&location).map_err(io::Error::other)?;
+            url.set_fragment(None);
+            if !is_http_url(&url) || url.as_str().encode_utf16().count() > 8192 {
+                return Err(blocked());
+            }
         }
-        Err(blocked())
+        Err(io::Error::other("Redirect limit exceeded"))
     }
 }
 
@@ -340,7 +355,7 @@ impl DestinationGuard {
         let mut addresses = match host {
             Host::Ipv4(ip) => vec![ip.into()],
             Host::Ipv6(ip) => vec![ip.into()],
-            Host::Domain(name) => resolve(name, port).await.ok_or_else(blocked)?,
+            Host::Domain(name) => resolve(name, port).await?,
         };
         if self.allow_private && service_addresses.is_none() {
             let mut services = HashSet::new();
@@ -378,24 +393,29 @@ impl DestinationGuard {
     }
 }
 
-fn blocked() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        "Disallowed download destination or redirect",
-    )
+#[derive(Debug)]
+pub struct BlockedDestination;
+
+impl std::fmt::Display for BlockedDestination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Disallowed download destination or redirect")
+    }
 }
 
-async fn resolve(host: &str, port: u16) -> Option<Vec<IpAddr>> {
+impl std::error::Error for BlockedDestination {}
+
+fn blocked() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, BlockedDestination)
+}
+
+async fn resolve(host: &str, port: u16) -> io::Result<Vec<IpAddr>> {
     if let Ok(ip) = host.parse() {
-        return Some(vec![ip]);
+        return Ok(vec![ip]);
     }
-    Some(
-        lookup_host((host, port))
-            .await
-            .ok()?
-            .map(|address| address.ip())
-            .collect(),
-    )
+    Ok(lookup_host((host, port))
+        .await?
+        .map(|address| address.ip())
+        .collect())
 }
 
 fn is_public(ip: IpAddr) -> bool {
