@@ -3,6 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { transaction } from './db.js';
 import type { Database } from './db.js';
 import { createRssQueue } from './feeds.js';
+import type { ClaimRssPoll } from './feeds.js';
 import type { ClaimIngestion, FetchResult } from './ingestion-rust.js';
 
 export type Ingest = (url: string, browserOnly: boolean) => Promise<FetchResult>;
@@ -98,11 +99,11 @@ async function runQueue(signal: AbortSignal, nextJob: Queue, initialMs: number, 
 }
 
 export function startWorker(db: Database, ingest: Ingest, queues: {
-  interactive: Queue[]; maintenance: Queue[]; rss?: number; claimIngestion?: ClaimIngestion;
+  interactive: Queue[]; maintenance: Queue[]; rss?: number; claimIngestion?: ClaimIngestion; claimRss?: ClaimRssPoll;
 }) {
   const stop = new AbortController();
   const interactive = [() => workOne(db, ingest, undefined, queues.claimIngestion), ...queues.interactive];
-  const rss = queues.rss === undefined ? undefined : createRssQueue(db, queues.rss, stop.signal);
+  const rss = queues.rss === undefined ? undefined : createRssQueue(db, queues.rss, stop.signal, queues.claimRss);
   const finished = Promise.all([
     ...interactive.map(job => runQueue(stop.signal, job, 500, 10_000)),
     ...queues.maintenance.map(job => runQueue(stop.signal, job, 1_000, 30_000)),

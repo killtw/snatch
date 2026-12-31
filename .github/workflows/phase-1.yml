@@ -31,6 +31,10 @@ jobs:
         run: |
           SNATCH_RUST_INGESTION_WORKER="$PWD/packages/sqlite-migrations/target/release/snatch-ingestion-worker" \
             pnpm --filter @snatch/api exec tsx --test test/api.test.ts test/worker.test.ts
+      - name: Verify the Rust RSS polling worker
+        run: |
+          SNATCH_RUST_RSS_WORKER="$PWD/packages/sqlite-migrations/target/release/snatch-rss-worker" \
+            pnpm --filter @snatch/api exec tsx --test test/feeds.test.ts
       - name: Test Rust article extraction, feed parsing and transport
         working-directory: packages/article-extractor
         run: cargo test --locked
