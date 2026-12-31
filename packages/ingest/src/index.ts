@@ -79,4 +79,4 @@ export function fetchResource(value: string, options: { limit: number; headers?:
     ...options, headersUrl: options.headersUrl ?? url,
   });
 }
-export { validateDestination, postResource } from './transport.js';
+export { validateDestination, postResource, transportBackend } from './transport.js';

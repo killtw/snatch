@@ -8,6 +8,7 @@ import { Readable } from 'node:stream';
 import { checkServerIdentity } from 'node:tls';
 import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 import ipaddr from 'ipaddr.js';
+import { loadRustTransport } from './transport-rust.js';
 
 export const timeoutMs = 20_000;
 export const documentLimit = 5 * 1024 * 1024;
@@ -15,6 +16,9 @@ export const userAgent = 'Mozilla/5.0 (compatible; Snatch Reader/1.0)';
 const responseLimit = 16 * 1024 * 1024;
 const redirectLimit = 8;
 const redirectStatuses = new Set([301, 302, 303, 307, 308]);
+const rustPath = process.env.SNATCH_RUST_TRANSPORT;
+const rustTransport = rustPath === undefined ? undefined : loadRustTransport(rustPath);
+export const transportBackend = rustTransport === undefined ? 'typescript' : 'rust';
 const serviceHosts = new Set(['app', 'browser', 'postgres']);
 const globalV6 = ipaddr.IPv6.parse('2000::');
 const specialV6 = [
@@ -62,10 +66,11 @@ interface ReadOptions {
   headersUrl?: URL;
   limit: number;
   sameOrigin?: boolean;
-  method?: 'GET' | 'HEAD' | 'POST';
-  body?: string;
+  method?: 'GET' | 'HEAD';
   headers?: Record<string, string>;
 }
+
+type RequestOptions = ReadOptions | (Omit<ReadOptions, 'method'> & { method: 'POST'; body: string });
 
 type Policy = 'fetch' | 'webhook';
 
@@ -133,6 +138,7 @@ export async function postResource(value: string, options: { policy: Policy; hea
 
 export function transport(signal: AbortSignal, browserEndpoint: string, budget = responseLimit) {
   const targets = destinationGuard(signal, browserEndpoint, 'fetch');
+  const rustRead = rustTransport?.(budget);
   let remaining = budget;
   function consume(size: number) {
     remaining -= size;
@@ -144,22 +150,16 @@ export function transport(signal: AbortSignal, browserEndpoint: string, budget =
     for (let redirects = 0; redirects <= redirectLimit; redirects++) {
       signal.throwIfAborted();
       const addresses = await targets(url);
-      const response = await connect(url, addresses, signal, options.headersUrl && options.headersUrl.href !== url.href
-        ? { ...options, headers: undefined } : options);
-      try {
-        const status = response.statusCode ?? 0;
-        const location = response.headers.location;
-        if (redirectStatuses.has(status) && location) {
-          url = httpUrl(location, url);
-          if (options.sameOrigin && url.origin !== origin) {
-            throw new BlockedDestination('Cross-origin subresource redirect');
-          }
-          continue;
-        }
-        const body = await readBody(response, options.limit, consume);
-        return { url, status, headers: response.headers, body };
-      } finally {
-        response.destroy();
+      const hopOptions = options.headersUrl && options.headersUrl.href !== url.href
+        ? { ...options, headers: undefined } : options;
+      const response = rustRead
+        ? await rustRead(url, addresses, signal, hopOptions)
+        : await readHop(url, addresses, signal, hopOptions, consume);
+      const location = response.headers.location;
+      if (!redirectStatuses.has(response.status) || !location) return response;
+      url = httpUrl(location, url);
+      if (options.sameOrigin && url.origin !== origin) {
+        throw new BlockedDestination('Cross-origin subresource redirect');
       }
     }
     throw new Error('Redirect limit exceeded');
@@ -168,7 +168,20 @@ export function transport(signal: AbortSignal, browserEndpoint: string, budget =
 
 export type Transport = ReturnType<typeof transport>;
 
-async function connect(url: URL, addresses: string[], signal: AbortSignal, options: ReadOptions): Promise<IncomingMessage> {
+async function readHop(url: URL, addresses: string[], signal: AbortSignal, options: ReadOptions, consume: (size: number) => void): Promise<HttpResponse> {
+  const response = await connect(url, addresses, signal, options);
+  try {
+    const status = response.statusCode ?? 0;
+    const body = redirectStatuses.has(status) && response.headers.location
+      ? Buffer.alloc(0) : await readBody(response, options.limit, consume,
+        options.method === 'HEAD' || status === 204 || status === 304);
+    return { url, status, headers: response.headers, body };
+  } finally {
+    response.destroy();
+  }
+}
+
+async function connect(url: URL, addresses: string[], signal: AbortSignal, options: RequestOptions): Promise<IncomingMessage> {
   for (let index = 0; index < addresses.length; index++) {
     try {
       return await connectTo(url, addresses[index], signal, options);
@@ -182,7 +195,7 @@ async function connect(url: URL, addresses: string[], signal: AbortSignal, optio
   throw new BlockedDestination('No usable address');
 }
 
-function connectTo(url: URL, address: string, signal: AbortSignal, options: ReadOptions): Promise<IncomingMessage> {
+function connectTo(url: URL, address: string, signal: AbortSignal, options: RequestOptions): Promise<IncomingMessage> {
   return new Promise((resolve, reject) => {
     const request = url.protocol === 'https:' ? httpsRequest : httpRequest;
     // Keep the original HTTP Host and TLS identity, but connect only to the checked address.
@@ -200,12 +213,13 @@ function connectTo(url: URL, address: string, signal: AbortSignal, options: Read
         'user-agent': userAgent,
         host: url.host,
       },
-    }, resolve).once('error', reject).end(options.body);
+    }, resolve).once('error', reject).end(options.method === 'POST' ? options.body : undefined);
   });
 }
 
-async function readBody(response: IncomingMessage, limit: number, consume?: (size: number) => void): Promise<Buffer> {
+async function readBody(response: IncomingMessage, limit: number, consume?: (size: number) => void, withoutBody = false): Promise<Buffer> {
   if (Number(response.headers['content-length']) > limit) throw new Error('Response too large');
+  if (withoutBody) return Buffer.alloc(0);
   const encoding = response.headers['content-encoding']?.trim().toLowerCase();
   let stream: Readable = response;
   if (encoding && encoding !== 'identity') {
