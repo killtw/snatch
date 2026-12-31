@@ -113,7 +113,11 @@ async fn renders_with_sandbox_without_host_network_and_cleans_up() {
         assert!(
             matches!(
                 response["errorText"].as_str(),
-                Some("net::ERR_ADDRESS_UNREACHABLE" | "net::ERR_CONNECTION_REFUSED")
+                Some(
+                    "net::ERR_ADDRESS_UNREACHABLE"
+                        | "net::ERR_CONNECTION_REFUSED"
+                        | "net::ERR_INTERNET_DISCONNECTED"
+                )
             ),
             "unexpected network result: {response}"
         );
