@@ -10,6 +10,7 @@
 !deploy/**
 **/node_modules
 **/dist
+packages/article-extractor/target
 **/.env*
 **/*.pfx
 **/*.key
