@@ -1467,6 +1467,109 @@ test('Rust and Node share feed subscription discovery and write rules', { skip: 
   assert.deepEqual(rows.rows.sort(byId), expected.map(source => ({ ...source, failures: 0, due: 1 })).sort(byId));
 });
 
+test('Rust and Node share tenant-scoped inbound email aliases', { skip: !rustBinary, timeout: 15_000 }, async (t) => {
+  const root = await readerRoot(t);
+  const data = await mkdtemp(join(tmpdir(), 'snatch-http-aliases-'));
+  const path = join(data, 'test.db');
+  const db = new Database(path);
+  t.after(async () => {
+    await db.end();
+    await rm(data, { recursive: true, force: true });
+  });
+  await migrate(db);
+  const reader = await signup(db, { email: 'reader@example.test', password: 'synthetic test password' });
+  const other = await signup(db, { email: 'other@example.test', password: 'synthetic test password' });
+  assert.ok(reader && other);
+  const member = { Cookie: ['snatch_session', await createSession(db, reader)].join('=') };
+  const read = { Authorization: 'Bearer ' + (await createToken(db, reader.tenantId, 'reader', 'read_only')).token };
+  const write = { Authorization: 'Bearer ' + (await createToken(db, other.tenantId, 'writer', 'read_write')).token };
+  const domain = ' B\u00dcCHER.Example ';
+  const config = { singleUser: false, autoLogin: false, allowSignup: false };
+  const invalidDomain = 'localhost';
+  function startNodeWithDomain(domain?: string) {
+    const previousDomain = process.env.INBOUND_EMAIL_DOMAIN;
+    if (domain === undefined) delete process.env.INBOUND_EMAIL_DOMAIN;
+    else process.env.INBOUND_EMAIL_DOMAIN = domain;
+    try {
+      return startNodeListener(t, root, db, config);
+    } finally {
+      if (previousDomain === undefined) delete process.env.INBOUND_EMAIL_DOMAIN;
+      else process.env.INBOUND_EMAIL_DOMAIN = previousDomain;
+    }
+  }
+  const node = await startNodeWithDomain(domain);
+  const nodeWithoutDomain = await startNodeWithDomain();
+  const nodeInvalidDomain = await startNodeWithDomain(invalidDomain);
+  const env = { SNATCH_RUST_API_DATABASE_PATH: path, SINGLE_USER_MODE: 'false' };
+  const writable = { ...env, SNATCH_RUST_API_DATABASE_WRITE: 'true' };
+  const { port: rust } = await startRustListener(t, root, { ...writable, INBOUND_EMAIL_DOMAIN: domain });
+  const { port: readOnly } = await startRustListener(t, root, { ...env, INBOUND_EMAIL_DOMAIN: domain });
+  const { port: rustWithoutDomain } = await startRustListener(t, root, writable);
+  const { port: rustInvalidDomain } = await startRustListener(t, root, { ...writable, INBOUND_EMAIL_DOMAIN: invalidDomain });
+
+  const endpoint = '/api/email/alias';
+  const get = (port: number, headers?: RequestOptions['headers']) => getResponse(port, endpoint, { headers });
+  const regenerate = (port: number, headers?: RequestOptions['headers']) =>
+    getResponse(port, endpoint + '/regenerate', { method: 'POST', headers });
+  function json(response: HttpResponse, status: number) {
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get('Cache-Control'), 'no-store');
+    assert.equal(response.headers.get('Content-Type')?.split(';')[0], 'application/json');
+    return JSON.parse(response.body);
+  }
+  function address(response: HttpResponse): string {
+    const body = json(response, 200);
+    assert.deepEqual(Object.keys(body), ['address']);
+    assert.match(body.address, /^snatch-[0-9a-f]{36}@xn--bcher-kva\.example$/);
+    return body.address;
+  }
+
+  for (const port of [node, rust]) {
+    assert.deepEqual(json(await get(port), 401), { error: 'Authentication required' });
+    assert.deepEqual(json(await regenerate(port), 401), { error: 'Authentication required' });
+    assert.deepEqual(json(await regenerate(port, read), 403), { error: 'Insufficient permission' });
+    assert.deepEqual(json(await regenerate(port, { ...member, 'Sec-Fetch-Site': 'cross-site' }), 403),
+      { error: 'Cross-origin request' });
+  }
+  for (const port of [nodeWithoutDomain, nodeInvalidDomain, rustWithoutDomain, rustInvalidDomain]) {
+    assert.deepEqual(json(await get(port, member), 200), { address: null });
+    assert.deepEqual(json(await regenerate(port, member), 200), { address: null });
+  }
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual(json(await get(readOnly, member), 200), { address: null });
+  }
+  assert.deepEqual(json(await regenerate(readOnly, member), 404), { error: 'API endpoint not found' });
+  assert.deepEqual(json(await get(readOnly, member), 200), { address: null });
+
+  const readerAlias = address(await get(rust, read));
+  for (const port of [node, rust, readOnly]) assert.equal(address(await get(port, member)), readerAlias);
+  const firstReads = await Promise.all([node, rust, rust].map(port => get(port, write)));
+  const otherAlias = address(firstReads[0]!);
+  assert.notEqual(otherAlias, readerAlias);
+  for (const response of firstReads) assert.equal(address(response), otherAlias);
+
+  const nodeUpdate = address(await regenerate(node, member));
+  assert.notEqual(nodeUpdate, readerAlias);
+  assert.equal(address(await get(rust, read)), nodeUpdate);
+  assert.equal(address(await get(readOnly, read)), nodeUpdate);
+  assert.equal(address(await get(rust, write)), otherAlias);
+
+  const readerUpdate = address(await regenerate(rust, { ...member, Origin: 'http://127.0.0.1:' + rust }));
+  assert.notEqual(readerUpdate, nodeUpdate);
+  assert.equal(address(await get(node, read)), readerUpdate);
+  const rustUpdate = address(await regenerate(rust, write));
+  assert.notEqual(rustUpdate, otherAlias);
+  assert.equal(address(await get(node, write)), rustUpdate);
+  const rotations = (await Promise.all([node, rust, rust].map(port => regenerate(port, write)))).map(address);
+  assert.equal(new Set([rustUpdate, ...rotations]).size, rotations.length + 1);
+  const finalAlias = address(await get(readOnly, write));
+  assert.ok(rotations.includes(finalAlias));
+  for (const port of [node, rust, readOnly]) {
+    assert.equal(address(await get(port, write)), finalAlias);
+    assert.equal(address(await get(port, member)), readerUpdate);
+  }
+});
+
 test('Rust requires an explicit existing development SQLite file', { skip: !rustBinary, timeout: 10_000 }, async (t) => {
   const root = await readerRoot(t);
   const data = await mkdtemp(join(tmpdir(), 'snatch-http-invalid-db-'));

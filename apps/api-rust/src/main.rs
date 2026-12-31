@@ -153,7 +153,9 @@ async fn run() -> MainResult<()> {
             )?;
     }
     println!("Snatch Rust API listening on http://{}", address);
-    axum::serve(listener, http::app(root, auth, address.port()))
+    let email_domain = env::var("INBOUND_EMAIL_DOMAIN").ok();
+    let app = http::app(root, auth, address.port(), email_domain.as_deref());
+    axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             tokio::select! {
                 _ = terminate.recv() => {},

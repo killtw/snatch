@@ -387,6 +387,35 @@ impl Auth {
         )? == 1)
     }
 
+    pub fn email_alias(&self, tenant_id: &str) -> AuthResult<Option<String>> {
+        let alias = find_email_alias(&self.read_connection()?, tenant_id)?;
+        if alias.is_some() || !self.can_write() {
+            return Ok(alias);
+        }
+
+        let local_part = generate_email_alias()?;
+        let mut conn = self.write_connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO inbound_email_aliases (tenant_id, local_part) VALUES (?1, ?2)
+             ON CONFLICT (tenant_id) DO NOTHING",
+            params![tenant_id, local_part],
+        )?;
+        let alias = find_email_alias(&tx, tenant_id)?;
+        tx.commit()?;
+        Ok(alias)
+    }
+
+    pub fn regenerate_email_alias(&self, tenant_id: &str) -> AuthResult<String> {
+        let local_part = generate_email_alias()?;
+        self.write_connection()?.execute(
+            "INSERT INTO inbound_email_aliases (tenant_id, local_part) VALUES (?1, ?2)
+             ON CONFLICT (tenant_id) DO UPDATE SET local_part = excluded.local_part",
+            params![tenant_id, local_part],
+        )?;
+        Ok(local_part)
+    }
+
     pub fn write_connection(&self) -> AuthResult<Connection> {
         if !self.can_write() {
             return Err(
@@ -399,6 +428,22 @@ impl Auth {
     pub fn read_connection(&self) -> rusqlite::Result<Connection> {
         open_read_only_database(&self.path)
     }
+}
+
+fn find_email_alias(conn: &Connection, tenant_id: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT local_part FROM inbound_email_aliases WHERE tenant_id = ?1",
+        [tenant_id],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+fn generate_email_alias() -> io::Result<String> {
+    Ok(format!(
+        "snatch-{}",
+        HEXLOWER.encode(&password::random_bytes::<18>()?)
+    ))
 }
 
 fn admin_exists(conn: &Connection) -> rusqlite::Result<bool> {

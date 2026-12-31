@@ -20,10 +20,10 @@ use snatch_api::auth::{
 use tokio::sync::Semaphore;
 use tower::ServiceExt;
 use tower_http::{compression::CompressionLayer, services::ServeFile};
-use url::Url;
+use url::{Host, Url};
 
 use crate::items::{
-    self, ItemPatch, ItemQuery, MarkReadScope, decode_component, filter_text, parse_id,
+    self, ItemPatch, ItemQuery, MarkReadScope, decode_component, filter_text, parse_id, trim_text,
 };
 use crate::sources::{self, SourcePatch, SubscribeInput};
 
@@ -61,6 +61,33 @@ impl TokenRoute {
             (&Method::POST, "") if can_write && !rest.ends_with('/') => Some(Self::Create),
             (&Method::DELETE, id) if can_write && !id.is_empty() && !id.contains('/') => {
                 Some(Self::Revoke(decode_component(id).into_owned()))
+            }
+            _ => None,
+        }
+    }
+}
+
+enum AliasRoute {
+    Get,
+    Regenerate,
+}
+
+impl AliasRoute {
+    fn from_request(request: &Request, can_write: bool) -> Option<Self> {
+        let mut segments = request.uri().path().strip_prefix('/')?.split('/');
+        for name in ["api", "email", "alias"] {
+            if decode_component(segments.next()?) != name {
+                return None;
+            }
+        }
+        match (request.method(), segments.next()) {
+            (&Method::GET | &Method::HEAD, None) => Some(Self::Get),
+            (&Method::POST, Some(action))
+                if can_write
+                    && decode_component(action) == "regenerate"
+                    && segments.next().is_none() =>
+            {
+                Some(Self::Regenerate)
             }
             _ => None,
         }
@@ -188,15 +215,17 @@ struct AppState {
     root: PathBuf,
     auth: Option<Auth>,
     api_port: u16,
+    email_domain: Option<String>,
 }
 
-pub fn app(root: PathBuf, auth: Option<Auth>, api_port: u16) -> Router {
+pub fn app(root: PathBuf, auth: Option<Auth>, api_port: u16, email_domain: Option<&str>) -> Router {
     Router::new()
         .fallback(dispatch)
         .with_state(AppState {
             root,
             auth,
             api_port,
+            email_domain: email_domain.and_then(configured_email_domain),
         })
         .layer(CompressionLayer::new().compress_when(compressible))
         .layer(middleware::from_fn(
@@ -218,7 +247,7 @@ async fn dispatch(State(state): State<AppState>, request: Request) -> Response {
         .split(['/', '\\'])
         .next();
     let mut response = match namespace {
-        Some("api") => api(state.auth, state.api_port, request).await,
+        Some("api") => api(state.auth, state.api_port, state.email_domain, request).await,
         Some("mcp") => mcp_unavailable(),
         _ if request.method() == Method::GET || head => reader(&state.root, request).await,
         _ => not_found(),
@@ -233,7 +262,12 @@ async fn dispatch(State(state): State<AppState>, request: Request) -> Response {
     response
 }
 
-async fn api(auth: Option<Auth>, api_port: u16, request: Request) -> Response {
+async fn api(
+    auth: Option<Auth>,
+    api_port: u16,
+    email_domain: Option<String>,
+    request: Request,
+) -> Response {
     let response = if !matches!(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS
@@ -257,6 +291,10 @@ async fn api(auth: Option<Auth>, api_port: u16, request: Request) -> Response {
         && let Some(route) = TokenRoute::from_request(&request, auth.can_write())
     {
         tokens(auth.clone(), route, request).await
+    } else if let Some(auth) = auth.as_ref()
+        && let Some(route) = AliasRoute::from_request(&request, auth.can_write())
+    {
+        email_alias(auth.clone(), route, email_domain, request).await
     } else if let Some(auth) = auth.as_ref()
         && let Some(route) = SourceRoute::from_request(&request, auth.can_write())
     {
@@ -284,6 +322,67 @@ async fn api(auth: Option<Auth>, api_port: u16, request: Request) -> Response {
         api_error(StatusCode::NOT_FOUND, "API endpoint not found")
     };
     no_store(response)
+}
+
+fn configured_email_domain(raw: &str) -> Option<String> {
+    static DOMAIN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$",
+        )
+        .unwrap()
+    });
+    let input = trim_text(raw).to_lowercase();
+    if input.contains([':', '/', '?', '#', '@', '\\', '%'])
+        || input.chars().any(|c| c.is_whitespace() || c == '\u{feff}')
+    {
+        return None;
+    }
+    let domain = Host::parse(&input).ok()?.to_string();
+    (domain.len() <= 253 && DOMAIN.is_match(&domain)).then_some(domain)
+}
+
+async fn email_alias(
+    auth: Auth,
+    route: AliasRoute,
+    domain: Option<String>,
+    request: Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    if let Err(error) = to_bytes(body, API_BODY_LIMIT).await {
+        return body_error(&error, "Invalid request body");
+    }
+    tokio::task::spawn_blocking(move || {
+        let actor = match auth.authenticate(&parts.headers) {
+            Ok(Some(actor)) => actor,
+            Ok(None) => return api_error(StatusCode::UNAUTHORIZED, "Authentication required"),
+            Err(_) => return internal_error(),
+        };
+        if matches!(route, AliasRoute::Regenerate)
+            && matches!(
+                actor,
+                Actor::Token {
+                    scope: Scope::ReadOnly,
+                    ..
+                }
+            )
+        {
+            return api_error(StatusCode::FORBIDDEN, "Insufficient permission");
+        }
+        let Some(domain) = domain else {
+            return Json(json!({ "address": null })).into_response();
+        };
+        let alias = match route {
+            AliasRoute::Get => auth.email_alias(actor.tenant_id()),
+            AliasRoute::Regenerate => auth.regenerate_email_alias(actor.tenant_id()).map(Some),
+        };
+        match alias {
+            Ok(alias) => Json(json!({ "address": alias.map(|part| format!("{part}@{domain}")) }))
+                .into_response(),
+            Err(_) => internal_error(),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| internal_error())
 }
 
 async fn source_request(
