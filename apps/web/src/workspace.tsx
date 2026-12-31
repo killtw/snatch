@@ -17,6 +17,7 @@ const sections = [
 type Filter = { location?: Location; tag?: string; sourceId?: string };
 type MarkAllReadScope = { location: 'feed' } | { sourceId: string };
 type Panel = 'list' | 'reader';
+type ReadFilter = 'all' | 'unread';
 type ItemDialog = 'save' | 'paste' | 'tags';
 type Dialog = ItemDialog | 'sources' | 'book' | 'settings';
 type Result<T> = { data: T } | { error: string };
@@ -35,6 +36,30 @@ function readSort(): ItemSort {
 const pageSize = 50;
 const singlePaneQuery = '(width < 840px)';
 const drawerQuery = '(width < 1200px)';
+const sourceGroups = [
+  { kind: 'rss', name: 'RSS', icon: 'feed' },
+  { kind: 'email', name: 'Newsletters', icon: 'mail' },
+] as const;
+const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
+const timeFormat = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+
+function datedRows(items: ItemMetadata[], group: boolean) {
+  const today = new Date();
+  const yesterday = new Date(today);
+  yesterday.setDate(today.getDate() - 1);
+  let lastDay: string | undefined;
+  return items.map((entry) => {
+    const timestamp = entry.publishedAt ?? entry.createdAt;
+    const value = timestamp ? new Date(timestamp) : undefined;
+    const date = value && Number.isFinite(value.getTime()) ? value : undefined;
+    const day = date?.toDateString();
+    const heading = group && date && day !== lastDay
+      ? day === today.toDateString() ? 'Today' : day === yesterday.toDateString() ? 'Yesterday' : dateFormat.format(date)
+      : undefined;
+    lastDay = day;
+    return { entry, heading, time: date && timeFormat.format(date) };
+  });
+}
 
 function mergeInboxRows(previous: ItemMetadata[], incoming: ItemMetadata[]) {
   const rows = [...incoming];
@@ -108,6 +133,7 @@ function data<T>(result: Result<T> | undefined) {
 export function Workspace({ email, ended }: { email: string; ended: () => void }) {
   const [filter, setFilter] = useState<Filter>({ location: 'inbox' });
   const [sort, setSort] = useState(readSort);
+  const [readFilter, setReadFilter] = useState<ReadFilter>('all');
   const [prefs, setPrefs] = useState(readPreferences);
   const themeClass = 'theme-' + prefs.theme.toLowerCase().replaceAll(' ', '-');
   useLayoutEffect(() => {
@@ -116,6 +142,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
     return () => root.classList.remove(themeClass);
   }, [themeClass]);
   const [search, setSearch] = useState('');
+  const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [composition, setComposition] = useState(false);
   const [panel, setPanel] = useState<Panel>('list');
@@ -139,6 +166,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   const readOnOpen = useRef({ id: undefined as string | undefined, handled: false });
   const dragDepth = useRef(0);
   const searchRef = useRef<HTMLInputElement>(null);
+  const searchToggle = useRef<HTMLButtonElement>(null);
   const listHeading = useRef<HTMLHeadingElement>(null);
   const navToggle = useRef<HTMLButtonElement>(null);
   const navClose = useRef<HTMLButtonElement>(null);
@@ -165,6 +193,12 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   const sources = data(sourceList) ?? [];
   const items = data(list)?.slice(0, pageSize);
   const unreadCount = items?.filter((entry) => !entry.isRead).length ?? 0;
+  const isVisible = (entry: ItemMetadata) => readFilter === 'all' || !entry.isRead;
+  const visibleItems = items?.filter(isVisible);
+  const selectedIndex = visibleItems?.findIndex((entry) => entry.id === id) ?? -1;
+  const itemIndex = items?.findIndex((entry) => entry.id === id) ?? -1;
+  const previous = itemIndex >= 0 ? items?.slice(0, itemIndex).reverse().find(isVisible) : undefined;
+  const next = itemIndex >= 0 ? items?.slice(itemIndex + 1).find(isVisible) : undefined;
   const item = data(detail);
   const [config, setConfig] = useState<AiConfig>();
   useEffect(() => {
@@ -251,17 +285,34 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
 
   function browse(next: Filter) {
     setFilter(next);
+    setReadFilter('all');
     setSearch('');
     setQuery('');
+    setSearchOpen(false);
     setId(undefined);
     showList();
   }
 
   function open(next: string) {
     setDrawerOpen(false);
+    setSearchOpen(false);
     setId(next);
     setPanel('reader');
     setError('');
+  }
+
+  function focusSearch() {
+    setDrawerOpen(false);
+    setPanel('list');
+    setSearchOpen(true);
+    requestAnimationFrame(() => searchRef.current?.focus());
+  }
+
+  function closeSearch() {
+    setSearchOpen(false);
+    setSearch('');
+    setQuery('');
+    requestAnimationFrame(() => searchToggle.current?.focus());
   }
 
   const run = useCallback(async (action: () => Promise<void>, refreshAll = true) => {
@@ -347,10 +398,9 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
         ? value.isRead === true || value.location === 'archive' || value.location === 'later'
         : value.location && value.location !== filter.location;
       if (!query && filter.location && leavesList) {
-        const index = items?.findIndex(({ id }) => id === item.id) ?? -1;
-        const next = index < 0 ? undefined : items?.[index + 1] ?? items?.[index - 1];
-        setId(next?.id);
-        if (!next) showList();
+        const neighbor = next ?? previous;
+        setId(neighbor?.id);
+        if (!neighbor) showList();
       }
     }, false);
   }
@@ -367,15 +417,12 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
         (target instanceof HTMLElement && (target.isContentEditable || !!target.closest('input, textarea, select')))) return;
       if (event.key === '/') {
         event.preventDefault();
-        setDrawerOpen(false);
-        setPanel('list');
-        requestAnimationFrame(() => searchRef.current?.focus());
+        focusSearch();
       }
       if (drawerOpen) return;
       if (event.key === 'j' || event.key === 'k') {
-        const index = items?.findIndex((entry) => entry.id === id) ?? -1;
-        const next = items?.[index < 0 ? 0 : index + (event.key === 'j' ? 1 : -1)];
-        if (next) { event.preventDefault(); open(next.id); }
+        const neighbor = itemIndex < 0 ? visibleItems?.[0] : event.key === 'j' ? next : previous;
+        if (neighbor) { event.preventDefault(); open(neighbor.id); }
       }
       if (item && panel === 'reader' && (event.key === 'e' || event.key === 'l')) {
         const location = event.key === 'e' ? 'archive' : 'later';
@@ -394,6 +441,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
         if (!webUrl(value)) throw new Error('Enter a link beginning with https:// or http://.');
         const saved = await write<{ id: string }>('/items', 'POST', { url: value });
         setFilter({ location: 'inbox' });
+        setReadFilter('all');
         setSearch('');
         setQuery('');
         open(saved.id);
@@ -421,6 +469,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
         method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Filename': encodeURIComponent(file.name) }, body: file,
       }) : await write<{ id: string }>('/books/import', 'POST', { url });
       setFilter({ location: 'inbox' });
+      setReadFilter('all');
       setSearch('');
       setQuery('');
       open(saved.id);
@@ -462,28 +511,65 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
     });
   }
   const shown = { save: 'Save a link', paste: 'Paste article text', tags: 'Edit tags' };
+  const searchBox = <label className="search">
+    <Icon name="search" size="small" />
+    <input ref={searchRef} type="search" value={search} maxLength={400}
+      aria-label={filter.sourceId ? 'Search this source' : 'Search your library'}
+      placeholder={filter.sourceId ? 'Search this source' : 'Search library'}
+      onChange={(event) => setSearch(event.target.value)}
+      onCompositionStart={() => setComposition(true)} onCompositionEnd={() => setComposition(false)}
+      onKeyDown={(event) => {
+        if (drawerLayout && event.key === 'Escape' && !event.nativeEvent.isComposing) {
+          event.preventDefault();
+          closeSearch();
+        }
+      }} />
+    {shortcuts && <kbd aria-hidden="true">/</kbd>}
+  </label>;
+  const sourceById = new Map(sources.map((source) => [source.id, source]));
+  const rows = datedRows(visibleItems ?? [], !query && sort !== 'title');
 
   return <div className={'workspace ' + themeClass + (drawerOpen ? ' nav-open' : '')} data-panel={panel} onDragEnter={fileDrag} onDragOver={fileDrag} onDragLeave={fileDrag} onDrop={fileDrag}>
     <aside id="library-navigation" className="sidebar" aria-label="Library navigation" inert={drawerLayout && !drawerOpen}>
-      <div className="sidebar-heading"><Brand /><button ref={navClose} className="icon-button drawer-only" aria-label="Back to list" onClick={closeDrawer}><Icon name="close" /></button></div>
-      <div className="save-actions"><button className="button primary save" onClick={() => showDialog('save')}><Icon name="plus" />Save a link</button><button className="button save" onClick={() => showDialog('book')}><Icon name="book" />Add a book</button></div>
+      <div className="sidebar-heading">
+        <Brand />
+        <div className="save-actions">
+          <button className="icon-button" aria-label="Add a book" title="Add a book" onClick={() => showDialog('book')}><Icon name="book" size="small" /></button>
+          <button className="button primary icon-button" aria-label="Save a link" title="Save a link" onClick={() => showDialog('save')}><Icon name="plus" size="small" /></button>
+          <button ref={navClose} className="icon-button drawer-only" aria-label="Back to list" onClick={closeDrawer}><Icon name="close" /></button>
+        </div>
+      </div>
+      {!drawerLayout && searchBox}
       <nav>
-        <h2 className="eyebrow">Library</h2>
-        {sections.slice(0, 3).map(({ id, name }) => <button key={id} className="nav-item" aria-current={!query && filter.location === id ? 'page' : undefined} onClick={() => browse({ location: id })}><Icon name={id} />{name}</button>)}
+        {sections.slice(0, 3).map(({ id, name }) => <button key={id} className="nav-item" aria-current={!query && filter.location === id ? 'page' : undefined} onClick={() => browse({ location: id })}><Icon name={id} size="small" />{name}
+          {inbox && id === 'inbox' && unreadCount > 0 && <span className="nav-count" aria-hidden="true">{unreadCount}</span>}
+        </button>)}
         <h2 className="eyebrow">Sources</h2>
-        <button className="nav-item" aria-current={!query && filter.location === 'feed' && !filter.sourceId ? 'page' : undefined} onClick={() => browse({ location: 'feed' })}><Icon name="feed" />Feed</button>
-        {sources.map((entry) => <button key={entry.id} className="nav-item source-nav" aria-current={filter.sourceId === entry.id ? 'page' : undefined} onClick={() => browse({ sourceId: entry.id })}><Icon name={entry.kind === 'email' ? 'mail' : 'feed'} size="small" /><span>{entry.title || entry.address}</span></button>)}
-        <button className="nav-item manage-sources" onClick={() => showDialog('sources')}>Manage sources</button>
+        <button className="nav-item" aria-current={!query && filter.location === 'feed' ? 'page' : undefined} onClick={() => browse({ location: 'feed' })}><Icon name="feed" size="small" />Feed</button>
+        {sourceGroups.map(({ kind, name, icon }) => <details className="source-group" key={kind} open>
+          <summary className="nav-item"><Icon name="down" size="small" />{name}</summary>
+          {sources.filter((entry) => entry.kind === kind).map((entry) => <button key={entry.id} className="nav-item source-nav" aria-current={!query && filter.sourceId === entry.id ? 'page' : undefined} onClick={() => browse({ sourceId: entry.id })}><Icon name={icon} size="small" /><span>{entry.title || entry.address}</span></button>)}
+        </details>)}
+        <button className="nav-item manage-sources" onClick={() => showDialog('sources')}><Icon name="settings" size="small" />Manage sources</button>
         {sourceList && 'error' in sourceList && <button className="nav-item" onClick={refresh}>Retry loading sources</button>}
         <h2 className="eyebrow">Tags</h2>
-        {data(tagList)?.map((tag) => <button key={tag} className="nav-item" aria-current={!query && filter.tag === tag ? 'page' : undefined} onClick={() => browse({ tag })}><Icon name="tag" /><span>{tag}</span></button>)}
+        {data(tagList)?.map((tag) => <button key={tag} className="nav-item" aria-current={!query && filter.tag === tag ? 'page' : undefined} onClick={() => browse({ tag })}><Icon name="tag" size="small" /><span>{tag}</span></button>)}
         {data(tagList)?.length === 0 && <p className="no-tags">No tags yet</p>}
         {tagList && 'error' in tagList && <button className="nav-item" onClick={refresh}>Retry loading tags</button>}
       </nav>
       <div className="sidebar-footer">
-        <button className="nav-item" onClick={() => showDialog('settings')}><Icon name="settings" /><span>Settings</span></button>
-        <details><summary>Keyboard shortcuts</summary><p><kbd>J</kbd> Next <kbd>K</kbd> Previous<br /><kbd>E</kbd> Archive <kbd>L</kbd> Later<br /><kbd>/</kbd> Search</p><label className="checkbox"><input type="checkbox" checked={shortcuts} onChange={(event) => setShortcuts(event.target.checked)} /> Enable shortcuts</label></details>
-        <div className="account"><span title={email}>{email}</span><button className="icon-button" title="Sign out" aria-label="Sign out" disabled={busy} onClick={() => void run(async () => { await write('/auth/logout', 'POST'); ended(); })}><Icon name="logout" /></button></div>
+        <div className="sidebar-footer-bar">
+          <button className="nav-item" onClick={() => showDialog('settings')}><Icon name="settings" size="small" />Settings</button>
+          <details className="account-menu">
+            <summary className="icon-button" aria-label="Account and keyboard shortcuts" title="Account and keyboard shortcuts"><Icon name="more" /></summary>
+            <div className="account-options">
+              <h2>Keyboard shortcuts</h2>
+              <p><kbd>J</kbd> Next <kbd>K</kbd> Previous<br /><kbd>E</kbd> Archive <kbd>L</kbd> Later<br /><kbd>/</kbd> Search</p>
+              <label className="checkbox"><input type="checkbox" checked={shortcuts} onChange={(event) => setShortcuts(event.target.checked)} /> Enable shortcuts</label>
+              <div className="account"><span title={email}>{email}</span><button className="icon-button" title="Sign out" aria-label="Sign out" disabled={busy} onClick={() => void run(async () => { await write('/auth/logout', 'POST'); ended(); })}><Icon name="logout" size="small" /></button></div>
+            </div>
+          </details>
+        </div>
       </div>
     </aside>
     {drawerOpen && <div className="nav-scrim" aria-hidden="true" onClick={closeDrawer} />}
@@ -491,25 +577,34 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
       <section className="item-list" aria-label="Reading list">
         <div className="list-heading">
           <div className="list-controls">
-            <button ref={navToggle} className="icon-button drawer-only" aria-label="Open navigation" aria-controls="library-navigation" aria-expanded={drawerOpen} onClick={() => setDrawerOpen(true)}><Icon name="menu" /></button>
-            <label className="search"><Icon name="search" /><input ref={searchRef} type="search" value={search} maxLength={400} aria-label={filter.sourceId ? 'Search this source' : 'Search your library'} placeholder={filter.sourceId ? 'Search this source' : 'Search your library'} onChange={(event) => setSearch(event.target.value)} onCompositionStart={() => setComposition(true)} onCompositionEnd={() => setComposition(false)} /><kbd aria-hidden="true">/</kbd></label>
-            <button className="icon-button mobile-only" aria-label="Save a link" onClick={() => showDialog('save')}><Icon name="plus" /></button>
+            <button ref={navToggle} className="icon-button drawer-only" aria-label="Open navigation" aria-controls="library-navigation" aria-expanded={drawerOpen} onClick={() => setDrawerOpen(true)}><Icon name="menu" size="small" /></button>
+            <h1 ref={listHeading} tabIndex={-1} title={title}>{title}</h1>
+            {visibleItems && <span className="list-count"><span aria-hidden="true">{inbox ? unreadCount : visibleItems.length}</span><span className="sr-only">{inbox ? unreadCount + ' unread' : visibleItems.length + ' items'}</span></span>}
+            <div className="read-filter" role="group" aria-label="Filter by read status">
+              <button aria-pressed={readFilter === 'all'} onClick={() => setReadFilter('all')}>All</button>
+              <button aria-pressed={readFilter === 'unread'} onClick={() => setReadFilter('unread')}>Unread</button>
+            </div>
+            {drawerLayout && <button ref={searchToggle} className="icon-button" aria-label={searchOpen ? 'Close search' : 'Search'} aria-expanded={searchOpen} onClick={searchOpen ? closeSearch : focusSearch}><Icon name={searchOpen ? 'close' : 'search'} size="small" /></button>}
+            {!query && <label className="list-sort icon-button" title="Sort items">
+              <Icon name="settings" size="small" />
+              <select aria-label="Sort items" value={sort} onChange={(event) => changeSort(event.target.value as ItemSort)}>
+                {Object.entries(sorts).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+              </select>
+            </label>}
           </div>
-          <div className="list-title"><h1 ref={listHeading} tabIndex={-1}>{title}</h1>{items && <span>{inbox ? unreadCount + ' unread' : items.length + (items.length === 1 ? ' item' : ' items')}</span>}
-            {!query && <label className="list-sort"><span className="sr-only">Sort items</span><select value={sort} onChange={(event) => changeSort(event.target.value as ItemSort)}>
-              {Object.entries(sorts).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-            </select></label>}
-          </div>
+          {drawerLayout && searchOpen && searchBox}
           {markAllScope && <button className="button mark-all-read" disabled={busy || !items?.some((entry) => !entry.isRead)} onClick={() => markAllRead(markAllScope)}>Mark all read</button>}
         </div>
         {!list && <p className="list-state" role="status">Loading items...</p>}
         {list && 'error' in list && <div className="list-state"><ErrorMessage message={list.error} /><button className="button" onClick={refresh}>Try again</button></div>}
-        {items?.length === 0 && <div className="list-state empty-list"><Icon name={query ? 'search' : selectedSource ? 'feed' : section?.id || 'tag'} size="large" /><h2>{query ? 'No matching items' : 'No items here'}</h2><p>{query ? 'Try part of a title, URL, or book author name.' : selectedSource ? 'Items from this source will appear here.' : section?.empty || 'Items with this tag will appear here.'}</p></div>}
-        {!!items?.length && <ul className="rows">
-          {items.map((entry) => <li key={entry.id}>
-            <button className="item-row" aria-current={id === entry.id ? 'true' : undefined} onClick={() => open(entry.id)}>
-              <span className="row-meta"><span>{itemLabel(entry)}</span>{!entry.isRead && <span className="unread-dot"><span className="sr-only">Unread</span></span>}</span>
+        {visibleItems?.length === 0 && <div className="list-state empty-list"><Icon name={query ? 'search' : selectedSource ? 'feed' : section?.id || 'tag'} size="large" /><h2>{items?.length && readFilter === 'unread' ? 'No unread items on this page' : query ? 'No matching items' : 'No items here'}</h2><p>{items?.length && readFilter === 'unread' ? 'Choose All to see read items.' : query ? 'Try part of a title, URL, or book author name.' : selectedSource ? 'Items from this source will appear here.' : section?.empty || 'Items with this tag will appear here.'}</p></div>}
+        {!!rows.length && <ul className="rows">
+          {rows.map(({ entry, heading, time }) => <li key={entry.id}>
+            {heading && <h2 className="date-group">{heading}</h2>}
+            <button className="item-row" aria-label={entry.title || itemLabel(entry)} aria-describedby={'row-meta-' + entry.id} aria-current={id === entry.id ? 'true' : undefined} onClick={() => open(entry.id)}>
+              <span className="row-meta" id={'row-meta-' + entry.id}><span className="read-dot" aria-hidden={entry.isRead}>{!entry.isRead && <span className="sr-only">Unread</span>}</span><span className="row-source">{sourceById.get(entry.sourceId ?? '')?.title || itemLabel(entry)}</span>{time && <time dateTime={entry.publishedAt ?? entry.createdAt}>{time}</time>}</span>
               <strong>{entry.title || itemLabel(entry)}</strong>
+              {!!entry.preview?.trim() && <span className="row-preview">{entry.preview}</span>}
               {(entry.tags.length > 0 || (!isBook(entry.kind) && entry.status !== 'ready')) && <span className="row-footer">{!isBook(entry.kind) && entry.status !== 'ready' && <span className="status-label">{entry.status === 'pending' ? 'Fetching' : 'Fetch blocked'}</span>}{entry.tags.map((tag) => <span className="chip" key={tag}>{tag}</span>)}</span>}
             </button>
           </li>)}
@@ -517,7 +612,11 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
         {pageOffsets.length > 1 && <button className="quiet-button" onClick={() => setPageOffsets((pages) => pages.slice(0, -1))}>Previous page</button>}
         {data(list)?.length === pageSize + 1 && <button className="quiet-button" onClick={() => setPageOffsets((pages) => [...pages, offset + (inbox ? unreadCount : pageSize)])}>Next page</button>}
       </section>
-      {item ? <Reader ai={ai} key={item.id} item={item} prefs={prefs} changePreferences={changePreferences} busy={busy} back={showList} patch={patch} fetchFullContent={fetchFullContent} tags={() => showDialog('tags')} paste={() => showDialog('paste')} movedFocus={panel === 'reader'} refetch={() => void run(async () => { await write(itemPath(item.id) + '/refetch', 'POST'); setNotice('Browser fetch requested.'); })} /> : <main className="reader placeholder" aria-label="Reader">
+      {item ? <Reader ai={ai} key={item.id} item={item} prefs={prefs} changePreferences={changePreferences} busy={busy} back={showList} patch={patch} fetchFullContent={fetchFullContent} tags={() => showDialog('tags')} paste={() => showDialog('paste')} movedFocus={panel === 'reader'}
+        sourceName={sourceById.get(item.sourceId ?? '')?.title}
+        createdAt={item.publishedAt ?? item.createdAt ?? items?.find((entry) => entry.id === item.id)?.createdAt}
+        navigation={{ position: selectedIndex < 0 ? undefined : selectedIndex + 1, total: visibleItems?.length ?? 0, previous: previous && (() => open(previous.id)), next: next && (() => open(next.id)) }}
+        refetch={() => void run(async () => { await write(itemPath(item.id) + '/refetch', 'POST'); setNotice('Browser fetch requested.'); })} /> : <main className="reader placeholder" aria-label="Reader">
         {id && <button className="icon-button mobile-only reader-back" aria-label="Back to list" onClick={showList}><Icon name="left" /></button>}
         {detail && 'error' in detail ? <div><ErrorMessage message={detail.error} /><button className="button" onClick={refresh}>Try again</button></div> : id ? <p role="status">Opening item...</p> : <div className="reader-empty"><div className="book-ornament"><Icon name="book" size="hero" /></div><h2>Choose something to read</h2><p>Open an item from your list or add something new.</p><div className="actions"><button className="button" onClick={() => showDialog('save')}>Save a link</button><button className="button" onClick={() => showDialog('book')}>Add a book</button></div></div>}
       </main>}

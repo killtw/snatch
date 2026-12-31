@@ -656,7 +656,7 @@ test('Feed and RSS source bulk read honor their scopes, refresh unread badges, a
   const list = page.getByRole('region', { name: 'Reading list' });
   const nav = page.getByRole('complementary', { name: 'Library navigation' });
   const bulk = list.getByRole('button', { name: 'Mark all read', exact: true });
-  const unread = list.getByText('Unread', { exact: true });
+  const unread = list.getByRole('list').getByText('Unread', { exact: true });
 
   await nav.getByRole('button', { name: 'Feed', exact: true }).click();
   await unread.first().waitFor({ state: 'attached' });
@@ -672,7 +672,7 @@ test('Feed and RSS source bulk read honor their scopes, refresh unread badges, a
   const later = list.getByRole('button', { name: /RSS saved for later/ });
   await later.getByText('Unread', { exact: true }).waitFor();
   assert.equal(await list.getByRole('button', { name: /RSS archived/ }).count(), 0);
-  const search = list.getByRole('searchbox', { name: 'Search this source' });
+  const search = page.getByRole('searchbox', { name: 'Search this source' });
   await search.fill('RSS');
   await list.getByRole('heading', { name: 'Search results' }).waitFor();
   await later.waitFor();
@@ -694,6 +694,45 @@ test('Feed and RSS source bulk read honor their scopes, refresh unread badges, a
 });
 
 const background = (locator) => locator.evaluate((el) => getComputedStyle(el).backgroundColor);
+
+test('reading panes keep dated previews and the selected article across viewport changes', async (t) => {
+  const today = new Date();
+  today.setHours(10, 42, 0, 0);
+  const yesterday = new Date(today);
+  yesterday.setDate(today.getDate() - 1);
+  const article = {
+    ...rssArticle, title: '沿著舊鐵道，走進花蓮的清晨', url: 'https://example.invalid/hualien',
+    publishedAt: today.toISOString(), preview: '天還沒亮，市場口的豆漿店已經開了。',
+    html: '<p>天還沒亮，市場口的豆漿店已經開了。老闆把一張矮桌搬到騎樓下，桌腳在水泥地上拖出很長的一聲。</p>' +
+      '<p>從花蓮舊站往海邊走，沿途還找得到幾段鐵軌。雨剛停，兩條細細的鋼線映著天色，在路口消失，又從下一條巷子裡冒出來。</p>' +
+      '<h2>一條會轉彎的街</h2><p>我第一次注意到這裡的彎道，是在一間洗衣店門口。兩旁的房子順著弧線排開，連騎樓的柱子也跟著轉了個小小的角度。</p>',
+  };
+  const older = { ...baseItem, id: 'map', kind: 'web', title: 'A quieter kind of city map', url: 'https://example.invalid/map',
+    createdAt: yesterday.toISOString(), preview: 'What changes when we draw a map by ear?' };
+  const { page } = await fixture(t, { width: 1440, height: 900 }, {
+    extraItems: [older, article], extraSources: [{ ...rssSource, title: '島嶼手帖' }],
+  });
+  const list = page.getByRole('region', { name: 'Reading list' });
+  const reader = page.getByRole('main', { name: 'Reader' });
+  await list.getByText('Today', { exact: true }).waitFor();
+  await list.getByText('Yesterday', { exact: true }).waitFor();
+  await list.getByText(article.preview).click();
+  await reader.getByRole('heading', { name: article.title }).waitFor();
+  await reader.getByRole('button', { name: 'Mark unread', exact: true }).waitFor();
+  assert.equal(await list.getByText(article.preview).isVisible(), true);
+  assert.equal((await page.getByRole('complementary').boundingBox()).width, 280);
+  assert.equal((await list.boundingBox()).width, 420);
+  const capture = async (name) => {
+    if (process.env.SNATCH_SCREENSHOTS) await page.screenshot({ path: process.env.SNATCH_SCREENSHOTS + '/' + name + '.png' });
+  };
+  await capture('desktop-layout');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await reader.getByRole('button', { name: 'Back to list' }).waitFor();
+  await capture('mobile-article');
+  await reader.getByRole('button', { name: 'Back to list' }).click();
+  await list.getByText(article.preview).waitFor();
+  await capture('mobile-list');
+});
 
 test('long Inbox stays within the viewport and scrolls inside each pane', async (t) => {
   const extraSources = Array.from({ length: 30 }, (_, i) => ({ ...rssSource, id: 'rss-' + i, title: '科技週報 ' + i }));

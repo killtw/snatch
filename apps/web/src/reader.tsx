@@ -30,12 +30,17 @@ function cleanArticle(html: string, kind: Item['kind']) {
   return template.innerHTML;
 }
 
-export function Reader({ item, busy, back, patch, tags, refetch, fetchFullContent, paste, movedFocus, ai, prefs, changePreferences }: {
+const articleDateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'long' });
+
+export function Reader({ item, busy, back, patch, tags, refetch, fetchFullContent, paste, movedFocus, ai, prefs, changePreferences, sourceName, createdAt, navigation }: {
   item: Item; busy: boolean; back: () => void; patch: (value: Triage) => void;
   fetchFullContent: (browserOnly: boolean) => void;
   tags: () => void; refetch: () => void; paste: () => void; movedFocus: boolean;
   ai: ArticleAi;
   prefs: Preferences; changePreferences: (next: Partial<Preferences>) => void;
+  sourceName?: string;
+  createdAt?: string;
+  navigation: { position?: number; total: number; previous?: () => void; next?: () => void };
 }) {
   const [settings, setSettings] = useState(false);
   const [showAi, setShowAi] = useState(false);
@@ -51,6 +56,9 @@ export function Reader({ item, busy, back, patch, tags, refetch, fetchFullConten
   const displayed: Item = full ? { ...item, status: cached ? 'ready' : full, html: item.fullHtml ?? '', markdown: item.fullMarkdown ?? '' } : item;
   const book = isBook(item.kind);
   const webArticle = !book && item.kind !== 'email' && item.kind !== 'rss';
+  const date = createdAt ? new Date(createdAt) : undefined;
+  const mark = item.isRead ? 'Mark unread' : 'Mark read';
+  const markRead = () => patch({ isRead: !item.isRead });
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => { if (movedFocus) heading.current?.focus({ preventScroll: true }); }, [movedFocus]);
   useEffect(() => {
@@ -61,20 +69,38 @@ export function Reader({ item, busy, back, patch, tags, refetch, fetchFullConten
   }, [canFetch, movedFocus, brokenImages, busy, selection, item.fullContentStatus, fetchFullContent]);
   return <main className="reader" aria-label="Reader">
     <header className="reader-toolbar">
-      <button className="icon-button mobile-only" aria-label="Back to list" onClick={back}><Icon name="left" /></button>
-      {item.location !== 'inbox' && <button className="tool" onClick={() => patch({ location: 'inbox' })} disabled={busy}><Icon name="inbox" /><span>Inbox</span></button>}
-      {item.location !== 'later' && <button className="tool" onClick={() => patch({ location: 'later' })} disabled={busy} title="Move to Later (L)"><Icon name="later" /><span>Later</span></button>}
-      {item.location !== 'archive' && <button className="tool" onClick={() => patch({ location: 'archive' })} disabled={busy} title="Archive (E)"><Icon name="archive" /><span>Archive</span></button>}
-      <button className="tool" onClick={() => patch({ isRead: !item.isRead })} disabled={busy} title={item.isRead ? 'Mark unread' : 'Mark read'}><Icon name={item.isRead ? 'unread' : 'read'} /><span>{item.isRead ? 'Mark unread' : 'Mark read'}</span></button>
-      <button className="tool" onClick={tags} disabled={busy}><Icon name="tag" /><span>Tags</span></button>
+      <div className="reader-navigation">
+        <button className="icon-button mobile-only" aria-label="Back to list" onClick={back}><Icon name="left" size="small" /></button>
+        <button className="icon-button reader-step" aria-label="Previous item" title="Previous item (K)" disabled={!navigation.previous} onClick={navigation.previous}><Icon name="up" size="small" /></button>
+        <button className="icon-button reader-step" aria-label="Next item" title="Next item (J)" disabled={!navigation.next} onClick={navigation.next}><Icon name="down" size="small" /></button>
+        {navigation.position !== undefined && <span className="reader-position" aria-label={navigation.position + ' of ' + navigation.total}>{navigation.position} / {navigation.total}</span>}
+      </div>
+      <div className="reader-actions">
+        {item.location !== 'later' && <button className="tool" onClick={() => patch({ location: 'later' })} disabled={busy} title="Move to Later (L)"><Icon name="later" size="small" /><span>Later</span></button>}
+        {item.location !== 'archive' && <button className="tool" onClick={() => patch({ location: 'archive' })} disabled={busy} title="Archive (E)"><Icon name="archive" size="small" /><span>Archive</span></button>}
+        {!book && articleUrl && <a className="tool" href={articleUrl.href} target="_blank" rel="noopener noreferrer" title="Open original"><Icon name="external" size="small" /><span>Original</span></a>}
+        <button className="icon-button reader-mark" onClick={markRead} disabled={busy} title={mark} aria-label={mark}><Icon name={item.isRead ? 'unread' : 'read'} size="small" /></button>
+        <button className="icon-button reader-tags" onClick={tags} disabled={busy} title="Tags" aria-label="Tags"><Icon name="tag" size="small" /></button>
+        <button className="type-button" aria-label="Reading settings" aria-expanded={settings} aria-controls={settings ? 'reading-settings' : undefined} onClick={() => setSettings(!settings)}>Aa</button>
+        <details className={item.location === 'inbox' ? 'reader-more mobile-only' : 'reader-more'}>
+          <summary className="icon-button" aria-label="More reading actions" title="More reading actions"><Icon name="more" size="small" /></summary>
+          <div className="reader-more-actions">
+            {item.location !== 'inbox' && <button className="nav-item" onClick={() => patch({ location: 'inbox' })} disabled={busy}><Icon name="inbox" size="small" />Inbox</button>}
+            <button className="nav-item mobile-only" disabled={!navigation.previous} onClick={navigation.previous}><Icon name="up" size="small" />Previous item</button>
+            <button className="nav-item mobile-only" disabled={!navigation.next} onClick={navigation.next}><Icon name="down" size="small" />Next item</button>
+            <button className="nav-item mobile-only" onClick={markRead} disabled={busy}><Icon name={item.isRead ? 'unread' : 'read'} size="small" />{mark}</button>
+            {!ai && <button className="nav-item mobile-only" onClick={tags} disabled={busy}><Icon name="tag" size="small" />Tags</button>}
+          </div>
+        </details>
+      </div>
       {ai && <div className="ai-tools">
+        <button className="icon-button mobile-only" onClick={tags} disabled={busy} title="Tags" aria-label="Tags"><Icon name="tag" size="small" /></button>
         <button className="tool ai-toggle" disabled={!!ai.pending} aria-expanded={ai.summaryVisible} onClick={() => {
           if (ai.summary) ai.setCollapsed(ai.summaryVisible);
           else void ai.generate('summary');
         }}>Summarize</button>
         <button className="tool ai-toggle" aria-label="Ask AI" aria-expanded={showAi} aria-controls={showAi ? 'reader-ai' : undefined} onClick={() => setShowAi(!showAi)}>Ask AI</button>
       </div>}
-      <button className="type-button" aria-label="Reading settings" aria-expanded={settings} aria-controls="reading-settings" onClick={() => setSettings(!settings)}>Aa</button>
     </header>
     {settings && <div className="reading-settings" id="reading-settings">
       <ThemeSelect value={prefs.theme} change={(theme) => changePreferences({ theme })} />
@@ -89,7 +115,7 @@ export function Reader({ item, busy, back, patch, tags, refetch, fetchFullConten
       onImageError={canFetch && !full && !brokenImages ? () => setBrokenImages(true) : undefined}>
       <div className="article-metadata">
         <div className="article-actions">
-          {articleUrl && <a className="source-link" href={articleUrl.href} target="_blank" rel="noopener noreferrer">{itemLabel(item)} <Icon name="external" size="small" /></a>}
+          <span className="article-source"><Icon name={item.kind === 'rss' ? 'feed' : item.kind === 'email' ? 'mail' : 'external'} size="small" />{sourceName || itemLabel(item)}</span>
           {canFetch && <button className={full ? 'button primary' : 'button'} aria-pressed={!!full} disabled={busy && !item.fullContentStatus} onClick={() => {
             if (!item.fullContentStatus) fetchFullContent(false);
             setSelection(!full);
@@ -98,6 +124,7 @@ export function Reader({ item, busy, back, patch, tags, refetch, fetchFullConten
           {item.status === 'ready' && webArticle && <button className="quiet-button" onClick={refetch} disabled={busy}>Re-fetch with browser</button>}
         </div>
         <h1 ref={heading} tabIndex={-1}>{item.title || itemLabel(item)}</h1>
+        {date && Number.isFinite(date.getTime()) && <time className="article-date" dateTime={createdAt}>{articleDateFormat.format(date)}</time>}
         {item.tags.length > 0 && <ul className="chips" aria-label="Article tags">{item.tags.map((tag) => <li key={tag}>{tag}</li>)}</ul>}
       </div>
       {ai && <Summary ai={ai} />}

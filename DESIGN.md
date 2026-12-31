@@ -31,6 +31,7 @@ Kami is the default. Apply the theme class to the workspace so dialogs inherit i
 | Role | Tokens and rules |
 |---|---|
 | Targets | --compact 32px for secondary controls, --control 36px for buttons and fields. Both 44px on compact screens. Icon buttons reserve the full target. |
+| Toolbars | --toolbar 60px for the main list and reader bars. Add a second row when controls need more room. |
 | Icons | Small, normal, large and hero use --space-4, --space-5, --space-6 and --space-8. |
 | Corners | --radius-sm 4px fields, --radius 8px rows and buttons, --radius-lg 16px cards and dialogs, --pill 100vmax tags and dots. |
 | Edges | --stroke 1px line. Keyboard focus uses --ring 2px accent with the same offset, inset inside scroll clips. Mark selection with a 4px accent edge. |
@@ -52,11 +53,13 @@ Kami is the default. Apply the theme class to the workspace so dialogs inherit i
 
 | Viewport | Visible panes | --gutter / --title |
 |---|---|---|
-| Expanded, 1200px and up | --nav-width 240px, --list-width 372px, fluid reader | 48px / 48px |
+| Expanded, 1200px and up | --nav-width 280px, --list-width 420px, fluid reader | 48px / 40px |
 | Medium, 840-1199px | --list-width 328px and reader, navigation in drawer | 24px / 36px |
 | Compact, below 840px | List or reader, navigation in drawer | 20px / 32px |
 
 Cap the drawer at --drawer 320px and leave a tappable scrim. Disable background interaction while open and return focus on Escape. Use --card 432px for login and small dialogs, --narrow for settings and sources. Let long AI results scroll independently.
+
+Place search in the expanded sidebar. On narrower screens, open search from the list toolbar. The slash shortcut focuses search in either layout. Group chronological rows by local date when metadata is available. Use the displayed row order for previous and next, including when the Unread filter is active.
 
 ## Change checklist
 

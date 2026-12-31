@@ -27,8 +27,8 @@
   --layer-nav: 3;
   --layer-drop: 4;
   --shadow: 0 8px 32px rgb(0 0 0 / 16%);
-  --nav-width: 240px;
-  --list-width: 372px;
+  --nav-width: 280px;
+  --list-width: 420px;
   --drawer: 320px;
   --card: 432px;
   --narrow: 592px;
@@ -36,6 +36,7 @@
   --wide: 976px;
   --control: 36px;
   --compact: 32px;
+  --toolbar: 60px;
   --leading: 1.5;
   --tight: 1.2;
   --caps: .12em;
@@ -65,7 +66,7 @@
   --row: 1.25rem;
   --section: 1.5rem;
   --heading: 2rem;
-  --title: 3rem;
+  --title: 2.5rem;
   --gutter: var(--space-12);
 }
 .theme-kami, .theme-light, .theme-sepia { color-scheme: light; }

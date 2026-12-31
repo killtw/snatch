@@ -35,6 +35,9 @@ export interface Item {
   tags: string[];
   progress: number;
   status: 'pending' | 'ready' | 'blocked';
+  createdAt?: string;
+  publishedAt?: string | null;
+  preview?: string;
   html: string;
   markdown: string;
   fullContentStatus?: Item['status'] | null;
