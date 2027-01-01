@@ -4,14 +4,16 @@ Save a URL to your inbox, read the article, and move it to Later or Archive. Fil
 
 ## Start the reader
 
-1. Prepare the Docker host and load the [Chromium security profiles](#prepare-the-compose-host).
+### Docker Compose
+
+1. Install Docker with Compose.
 2. Copy the blank settings in `.env.example` to `.env`. Set `ADMIN_EMAIL` and `ADMIN_PASSWORD` for the first account.
 3. Run `docker compose up -d --build`. The first start creates the database schema and seeds the admin in single-user mode.
 4. Open <http://localhost:3000> and sign in. Save a URL to start reading.
 
-Compose starts one Rust app with isolated Chromium rendering. It binds to loopback. Put an HTTPS reverse proxy in front of it for remote access. The app stores SQLite at `/data/snatch.db` on the `book-data` volume. Use a local filesystem that supports WAL and a single app instance. Back up the whole volume with the app stopped. For online database backups, use SQLite's backup API to include committed WAL changes.
+Compose starts one Rust app with HTTP article extraction. It binds to loopback. Put an HTTPS reverse proxy in front of it for remote access. The app stores SQLite at `/data/snatch.db` on the `book-data` volume. Use a local filesystem that supports WAL and a single app instance. Back up the whole volume with the app stopped. For online database backups, use SQLite's backup API to include committed WAL changes.
 
-At the repository root, `docker build -t snatch:latest .` builds the `rust-app-chromium` image by default. Run it with `compose.yaml` on a [prepared Docker host](#prepare-the-compose-host) to apply the Chromium security options, worker settings, and persistent volume.
+Docker and Compose skip Chromium by default. For JavaScript rendering, [prepare the host](#prepare-the-compose-host) and run `docker compose -f compose.yaml -f compose.chromium.yaml up -d --build` on Ubuntu. Fedora users can use `compose.fedora.yaml` in place of `compose.chromium.yaml`. Keep using the same file arguments for subsequent commands.
 
 For an existing SQLite installation, follow [Upgrade from Node to Rust in Compose](#upgrade-from-node-to-rust-in-compose).
 
@@ -23,19 +25,19 @@ Pause automatic deployments during migration and validate the import before swit
 2. Schedule maintenance. Pause automatic updates, incoming traffic and email forwarding. Stop every old app instance and worker. Leave PostgreSQL available to the importer. Back up PostgreSQL and the entire `book-data` volume, verify the backups and retain the original encryption key separately.
 3. Before maintenance, build the importer on the Docker host from the reviewed revision with `docker build --target offline-importer -t snatch-import:reviewed .`. Identify the old Compose project's internal database network and create an empty, private staging directory. Run the importer container on that network using the service hostname `postgres` on port 5432. Supply `SOURCE_DATABASE_URL` through the operator's secret manager with read-only access. Set `OLD_DB_NETWORK` and `STAGING_DIR` to that network name and the absolute staging directory. Run `docker run --rm --network "$OLD_DB_NETWORK" -e SOURCE_DATABASE_URL -e TARGET_DATABASE_PATH=/stage/snatch.db -v "$STAGING_DIR:/stage" snatch-import:reviewed`. For a local rehearsal with direct database access, use Node 24, run `pnpm --filter @snatch/offline-importer install --frozen-lockfile`, then supply both variables to `pnpm --filter @snatch/offline-importer run import`.
 4. Require a successful exit, matching counts for each retained table, and passing integrity and foreign-key checks. The importer excludes search indexes, vectors, embedding settings and embedding jobs. It copies pending deliveries and AI state with triggers suspended to avoid creating duplicate work. On failure keep traffic paused and retry with a fresh target after correcting the cause.
-5. Install the closed database as `snatch.db` at the root of the existing `book-data` volume alongside `books/`. Check for conflicting database or WAL files first. Give UID 1000 read/write access to the file and directory. Preserve the volume mapping and `APP_ENCRYPTION_KEY`. Prepare the host profiles and start the Rust stack with `compose.yaml`. Keep the old PostgreSQL volume and backup for rollback.
+5. Install the closed database as `snatch.db` at the root of the existing `book-data` volume alongside `books/`. Check for conflicting database or WAL files first. Give UID 1000 read/write access to the file and directory. Preserve the volume mapping and `APP_ENCRYPTION_KEY`. For Chromium, prepare the host profiles. Start the Rust stack with `compose.yaml`. Keep the old PostgreSQL volume and backup for rollback.
 6. Deploy the reviewed Rust image once. Check the mounted database path, existing login and sessions, tenant counts, saved items, tags, book files, feeds, inbound mail, AI settings, MCP and webhook queue before reopening traffic. Resume forwarding and updates.
 7. For rollback, pause traffic and stop the new app. Archive its complete volume. Reconcile any writes and external deliveries since cutover before restarting the pinned old stack with the original PostgreSQL database and matching books. Verify access before reopening traffic.
 
 ## Run published images
 
-Use the [published Rust Chromium image](#use-a-published-rust-chromium-image) for the default stack.
+Use the [published Rust Chromium image](#use-a-published-rust-chromium-image) for isolated JavaScript rendering.
 
 ## Configure access
 
 Single-user mode disables signup. Set `AUTO_LOGIN_SINGLE_USER=true` only when everyone with network access should have the admin's access. For separate libraries, set `SINGLE_USER_MODE=false`. Set `ALLOW_SIGNUP=true` to accept new accounts.
 
-Keep `ALLOW_PRIVATE_FETCH=false` unless your users are trusted to fetch services on the app's network. The reader checks each resolved destination. If plain HTTP extraction fails or returns fewer than 200 characters, the worker retries with Chromium. If extraction still fails, open the saved item and paste the text.
+Keep `ALLOW_PRIVATE_FETCH=false` unless your users are trusted to fetch services on the app's network. The reader checks each resolved destination. With Chromium enabled, if plain HTTP extraction fails or returns fewer than 200 characters, the worker retries with Chromium. If extraction still fails, open the saved item and paste the text.
 
 ## Read feeds and newsletters
 
@@ -62,7 +64,7 @@ Ubuntu CI runs `scripts/smoke.mjs` against the native release Rust API with the 
 
 CI checks out the previous Node backend at `6805a14` in a separate directory. Its HTTP tests exercise the current Rust executable. CI also runs the two implementations on the same benchmark fixtures and verifies that Node can reopen databases created or upgraded by Rust.
 
-The Ubuntu Docker job checks SQLite persistence across restarts of the lightweight Rust image. It also builds the default image without a target and runs the same smoke script with isolated Chromium.
+The Ubuntu Docker job checks SQLite persistence across restarts of the lightweight Rust image. It also builds the Chromium target and runs the same smoke script with isolated Chromium.
 
 For an HTTPS reverse proxy, preserve the public Host header and overwrite X-Forwarded-Proto with the scheme used by the client. The API uses it for secure cookies and origin checks.
 
@@ -164,10 +166,10 @@ The named volume keeps SQLite at `/data/snatch.db`, the same path as the Node im
 
 ### Run the Rust container with isolated Chromium
 
-Use Docker Engine on Ubuntu 24.04 with AppArmor and seccomp enabled. The host needs nested user namespace support, `curl`, `jq`, `sha256sum`, and `apparmor_parser`. From the repository root, build the default image and load its AppArmor profile.
+Use Docker Engine on Ubuntu 24.04 with AppArmor and seccomp enabled. The host needs nested user namespace support, `curl`, `jq`, `sha256sum`, and `apparmor_parser`. From the repository root, build the Chromium image and load its AppArmor profile.
 
 ```sh
-docker build -t snatch:latest .
+docker build --target rust-app-chromium -t snatch:latest .
 seccomp=$(mktemp)
 sh deploy/rust-chromium-seccomp.sh > "$seccomp"
 sudo apparmor_parser -a deploy/rust-chromium.apparmor
@@ -204,7 +206,7 @@ sh deploy/rust-chromium-seccomp.sh > "$SNATCH_RUST_SECCOMP_PROFILE"
 sudo apparmor_parser -r deploy/rust-chromium.apparmor
 ```
 
-The default Compose file uses `deploy/rust-chromium-seccomp.json`. If you generate the file elsewhere, export `SNATCH_RUST_SECCOMP_PROFILE` in each shell that runs Compose. Load the AppArmor profile again after each host reboot unless the host loads it at boot.
+The Chromium override uses `deploy/rust-chromium-seccomp.json`. If you generate the file elsewhere, export `SNATCH_RUST_SECCOMP_PROFILE` in each shell that runs Compose. Load the AppArmor profile again after each host reboot unless the host loads it at boot.
 
 #### Fedora with SELinux
 
@@ -233,7 +235,7 @@ Check that PID 1 reports `system_u:system_r:snatch_rust_t:s0` and the health end
 
 Run the commands from the same Compose project directory. If you set the project name with `-p` or `COMPOSE_PROJECT_NAME`, keep it for every command. Preserve your existing environment, including `APP_ENCRYPTION_KEY`, and any custom volume mapping. Both stacks use `book-data` for `/data/snatch.db` and book files. Check that UID 1000 can write to the volume and its contents. Rust reuses an existing admin in single-user mode.
 
-Keep your original Node Compose file as `compose.node.yaml` alongside the new configuration and pin both legacy images by digest or local tag. The new checkout provides the Rust stack. Rehearse with a copy of the volume in a separate Compose project. Prepare the profiles, then build the Rust app with `docker compose build app` or pull a [published image](#use-a-published-rust-chromium-image).
+Keep your original Node Compose file as `compose.node.yaml` alongside the new configuration and pin both legacy images by digest or local tag. The new checkout provides the Rust stack. Rehearse with a copy of the volume in a separate Compose project. For Chromium, prepare the profiles. Then build the Rust app with `docker compose build app` or pull a [published image](#use-a-published-rust-chromium-image).
 
 Pause incoming traffic, email forwarding, and automated deployments. Stop the Node stack and any other app or worker that uses the volume. Back up the entire stopped volume. If your Node installation uses a custom Compose file or an image override, use those same files for both the stop and rollback commands.
 
@@ -257,7 +259,7 @@ docker compose -f compose.node.yaml up -d --no-build --pull never
 
 Verify login, saved items, and book access before resuming traffic.
 
-Ubuntu CI uses a random Compose project and test data for each rehearsal. CI stops Node and backs up the entire `book-data` volume. It starts Rust with the default Compose file and checks that the Rust app is the only container in the project and the only container using the volume. Rust signs in with the Node-created account and updates the test item. Node then reads `archive` with progress `0.75` from the original volume.
+Ubuntu CI uses a random Compose project and test data for each rehearsal. CI stops Node and backs up the entire `book-data` volume. It starts Rust with the Chromium override and checks that the Rust app is the only container in the project and the only container using the volume. Rust signs in with the Node-created account and updates the test item. Node then reads `archive` with progress `0.75` from the original volume.
 
 CI restores the offline backup to a fresh volume with the archived ownership and permissions. Node reads `later` with progress `0.25` from the restored volume, then checks that the original volume still has `archive` with progress `0.75`. CI removes both disposable volumes and the temporary archive.
 
@@ -281,13 +283,13 @@ services:
 Prepare the host profiles and pull the Rust image. On an existing installation, follow the rehearsal, stop, and backup steps before running `up`.
 
 ```sh
-docker compose -f compose.yaml -f compose.rust-image.yaml pull app
+docker compose -f compose.yaml -f compose.chromium.yaml -f compose.rust-image.yaml pull app
 # After stopping Node and backing up book-data:
-docker compose -f compose.yaml -f compose.rust-image.yaml up -d --no-build --pull never --remove-orphans
+docker compose -f compose.yaml -f compose.chromium.yaml -f compose.rust-image.yaml up -d --no-build --pull never --remove-orphans
 curl -fsS http://127.0.0.1:3000/api/health
 ```
 
-Verify login, saved items, and book access before resuming traffic. To roll back, stop Rust with the same two Compose files and follow [Roll back to Node](#roll-back-to-node).
+Verify login, saved items, and book access before resuming traffic. To roll back, stop Rust with the same Compose files and follow [Roll back to Node](#roll-back-to-node).
 
 ### SQLite migrations
 

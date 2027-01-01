@@ -1,5 +1,8 @@
 services:
   app:
+    image: snatch:latest
+    build:
+      target: rust-app-chromium
     security_opt: !override
       - no-new-privileges
       - seccomp=${SNATCH_RUST_SECCOMP_PROFILE:-./deploy/rust-chromium-seccomp.json}

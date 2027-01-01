@@ -1,16 +1,13 @@
 services:
   app:
-    image: snatch:latest
+    image: snatch:light
     build:
       context: .
-      target: rust-app-chromium
+      target: rust-app
     user: "1000:1000"
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges
-      - apparmor=snatch-rust-chromium
-      - seccomp=${SNATCH_RUST_SECCOMP_PROFILE:-./deploy/rust-chromium-seccomp.json}
-      - systempaths=unconfined
     stop_grace_period: 1m
     ports:
       - "127.0.0.1:3000:3000"
@@ -30,6 +27,7 @@ services:
       APP_ENCRYPTION_KEY: ${APP_ENCRYPTION_KEY:-}
       ALLOW_PRIVATE_WEBHOOKS: ${ALLOW_PRIVATE_WEBHOOKS:-false}
       SNATCH_RUST_API_SEED_ADMIN: auto
+      SNATCH_RUST_API_INGESTION_WORKER: 'true'
       SNATCH_RUST_API_RSS_WORKER: 'true'
       SNATCH_RUST_API_OUTBOUND_WORKER: 'true'
       SNATCH_RUST_API_AI_WORKER: 'true'

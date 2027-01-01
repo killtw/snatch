@@ -237,6 +237,7 @@ jobs:
         with:
           context: .
           tags: snatch:ci
+          target: rust-app-chromium
           load: true
           cache-from: type=gha,scope=rust-app-amd64
           cache-to: type=gha,mode=max,scope=rust-chromium-amd64
@@ -309,7 +310,7 @@ jobs:
           state=$(mktemp -d)
           export ADMIN_PASSWORD APP_ENCRYPTION_KEY SNATCH_RUST_SECCOMP_PROFILE="$state/seccomp.json"
           node_compose=(docker compose --env-file /dev/null -p "$project" -f "$RUNNER_TEMP/node-baseline/compose.node.yaml")
-          rust_compose=(docker compose --env-file /dev/null -p "$project")
+          rust_compose=(docker compose --env-file /dev/null -p "$project" -f compose.yaml -f compose.chromium.yaml)
           restore_compose=("${node_compose[@]}" -f "$state/restore.yaml")
           archive_container="${project}-archive"
           archive_run=(docker run --rm --name "$archive_container" --pull never --network none
