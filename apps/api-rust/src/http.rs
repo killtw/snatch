@@ -347,6 +347,7 @@ struct AppState {
     api_port: u16,
     email: EmailConfig,
     book_storage: Option<Arc<BookStorage>>,
+    local_only: bool,
 }
 
 pub fn app(
@@ -355,6 +356,7 @@ pub fn app(
     api_port: u16,
     email: EmailConfig,
     book_storage: Option<Arc<BookStorage>>,
+    local_only: bool,
 ) -> Router {
     Router::new()
         .fallback(dispatch)
@@ -364,6 +366,7 @@ pub fn app(
             api_port,
             email,
             book_storage,
+            local_only,
         })
         .layer(CompressionLayer::new().compress_when(compressible))
         .layer(middleware::from_fn(
@@ -377,6 +380,9 @@ pub fn app(
 }
 
 async fn dispatch(State(state): State<AppState>, request: Request) -> Response {
+    if state.local_only && !local_authority(&request, state.api_port) {
+        return no_store(api_error(StatusCode::FORBIDDEN, "Expected a loopback Host"));
+    }
     let head = request.method() == Method::HEAD;
     let path = request.uri().path();
     let decoded = percent_decode_str(path).decode_utf8_lossy();
@@ -407,6 +413,27 @@ async fn dispatch(State(state): State<AppState>, request: Request) -> Response {
         *response.body_mut() = Body::empty();
     }
     response
+}
+
+fn local_authority(request: &Request, port: u16) -> bool {
+    let valid = |authority: &axum::http::uri::Authority| {
+        (authority.host() == "127.0.0.1" || authority.host().eq_ignore_ascii_case("localhost"))
+            && match authority.port() {
+                Some(value) => value.as_u16() == port,
+                None => !authority.as_str().contains(':') && port == 80,
+            }
+    };
+    let mut hosts = request.headers().get_all(header::HOST).iter();
+    let host = hosts
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<axum::http::uri::Authority>().ok());
+    hosts.next().is_none()
+        && host.as_ref().is_some_and(|host| {
+            !host.as_str().contains('@')
+                && valid(host)
+                && request.uri().authority().is_none_or(|uri| uri == host)
+        })
 }
 
 async fn api(

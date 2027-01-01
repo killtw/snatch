@@ -1,0 +1,48 @@
+name: Standalone
+on:
+  pull_request:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-amd64
+          - runner: ubuntu-24.04-arm
+            platform: linux-arm64
+          - runner: macos-15
+            platform: darwin-arm64
+          - runner: macos-15-intel
+            platform: darwin-amd64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build:standalone
+      - run: node --test apps/api-rust/tests/standalone.test.mjs
+      - name: Check runtime dependencies
+        run: |
+          binary=apps/api-rust/target/release/snatch
+          if [[ $RUNNER_OS == macOS ]]; then
+            otool -L "$binary" | awk 'NR > 1 && $1 !~ /^\/(usr\/lib|System\/Library)\// { print; exit 1 }'
+          else
+            ldd "$binary" > dependencies.txt
+            if grep -E 'not found|lib(ssl|crypto|sqlite3)\.' dependencies.txt; then exit 1; fi
+          fi
+          "$binary" --version
+          tar -czf snatch-${{ matrix.platform }}.tar.gz -C "$(dirname "$binary")" snatch
+      - uses: actions/upload-artifact@v4
+        with:
+          name: snatch-${{ matrix.platform }}
+          path: snatch-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error

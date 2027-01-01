@@ -1,8 +1,4 @@
-use std::{
-    borrow::Cow,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{borrow::Cow, path::PathBuf, time::Duration};
 
 use axum::http::{HeaderMap, header};
 use encoding_rs::Encoding;
@@ -19,10 +15,17 @@ use crate::{
 
 const LEASE_MS: u64 = 90_000;
 
+#[derive(Clone)]
+pub enum BrowserMode {
+    Chromium(PathBuf),
+    ExternalWorker,
+    Disabled,
+}
+
 pub fn run(
     conn: Connection,
     api_port: u16,
-    browser: Option<PathBuf>,
+    browser: BrowserMode,
     concurrency: usize,
     stop: oneshot::Receiver<()>,
 ) {
@@ -33,16 +36,18 @@ pub fn run(
         Duration::from_millis(500),
         "Could not process a SQLite ingestion job",
         |conn, slot| -> rusqlite::Result<_> {
-            let browser = browser.as_ref().filter(|_| slot == 0);
-            let job = if browser.is_some() {
+            let browser = match &browser {
+                BrowserMode::Chromium(_) if slot != 0 => BrowserMode::ExternalWorker,
+                mode => mode.clone(),
+            };
+            let job = if !matches!(browser, BrowserMode::ExternalWorker) {
                 ingestion::claim(conn, LEASE_MS)?
             } else {
                 ingestion::claim_static(conn, LEASE_MS)?
             };
-            let browser = browser.cloned();
             Ok(job.map(|job| async move {
                 let result = if job.should_fetch() {
-                    fetch(&job, api_port, browser.as_deref()).await
+                    fetch(&job, api_port, &browser).await
                 } else {
                     FetchOutcome::Finished(None)
                 };
@@ -61,7 +66,7 @@ enum FetchOutcome {
     NodeHandoff,
 }
 
-async fn fetch(job: &ingestion::Claim, api_port: u16, browser: Option<&Path>) -> FetchOutcome {
+async fn fetch(job: &ingestion::Claim, api_port: u16, browser: &BrowserMode) -> FetchOutcome {
     use FetchOutcome::{Finished, NodeHandoff};
 
     let Some(url) = feed_url(&job.url, None) else {
@@ -76,10 +81,10 @@ async fn fetch(job: &ingestion::Claim, api_port: u16, browser: Option<&Path>) ->
         .take(512)
         .collect();
     let Some(transport) = ResourceTransport::background(api_port) else {
-        return if browser.is_some() {
-            Finished(None)
-        } else {
+        return if matches!(browser, BrowserMode::ExternalWorker) {
             NodeHandoff
+        } else {
+            Finished(None)
         };
     };
     if !job.browser_only
@@ -87,19 +92,23 @@ async fn fetch(job: &ingestion::Claim, api_port: u16, browser: Option<&Path>) ->
     {
         return Finished(Some(result));
     }
-    #[cfg(target_os = "linux")]
-    if let Some(executable) = browser {
-        let result = match crate::browser_ingest::render(executable, &transport, url).await {
-            Ok(Some((url, html))) => {
-                article_result(&html, &url, &title).or(Some(FetchResult::Blocked { title }))
-            }
-            Ok(None) => Some(FetchResult::Blocked { title }),
-            Err(error) if blocked_destination(&error) => Some(FetchResult::Blocked { title }),
-            Err(_) => None,
-        };
-        return Finished(result);
+    match browser {
+        #[cfg(target_os = "linux")]
+        BrowserMode::Chromium(executable) => Finished(
+            match crate::browser_ingest::render(executable, &transport, url).await {
+                Ok(Some((url, html))) => {
+                    article_result(&html, &url, &title).or(Some(FetchResult::Blocked { title }))
+                }
+                Ok(None) => Some(FetchResult::Blocked { title }),
+                Err(error) if blocked_destination(&error) => Some(FetchResult::Blocked { title }),
+                Err(_) => None,
+            },
+        ),
+        #[cfg(not(target_os = "linux"))]
+        BrowserMode::Chromium(_executable) => Finished(None),
+        BrowserMode::ExternalWorker => NodeHandoff,
+        BrowserMode::Disabled => Finished(Some(FetchResult::Blocked { title })),
     }
-    NodeHandoff
 }
 
 fn blocked_destination(error: &std::io::Error) -> bool {

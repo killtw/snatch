@@ -51,3 +51,5 @@ RUN apt-get update && apt-get install -y --no-install-recommends chromium fonts-
 ENV SNATCH_RUST_API_INGESTION_WORKER=true \
     SNATCH_RUST_API_CHROMIUM=/usr/lib/chromium/chromium
 USER snatch
+
+FROM rust-app AS default-app

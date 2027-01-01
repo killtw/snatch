@@ -3,6 +3,15 @@ name = "snatch-api"
 version = "0.1.0"
 edition = "2024"
 publish = false
+default-run = "snatch-api"
+
+[features]
+standalone = ["openssl-src", "rustix/process", "rustix/termios"]
+
+[[bin]]
+name = "snatch"
+path = "src/bin/snatch.rs"
+required-features = ["standalone"]
 
 [dependencies]
 ammonia = "4.2.8"
@@ -42,4 +51,5 @@ webpki-roots = "1"
 libc = "0.2"
 
 [build-dependencies]
+openssl-src = { version = "300", optional = true }
 pkg-config = "0.3"
