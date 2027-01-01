@@ -47,31 +47,28 @@ async function processCpu(pid, row) {
   }
 }
 
-export async function startSampling({ appPid, browserPid, chromiumPid }) {
+export async function startSampling({ appPid }) {
   const cancel = new AbortController();
   const prior = new Map();
-  const cpu = { app: 0, chromium: 0, playwright: 0 };
-  const rss = { app: 0, chromium: 0, playwright: 0, combined: 0 };
+  const cpu = { app: 0, chromium: 0 };
+  const rss = { app: 0, chromium: 0, playwright: null, combined: 0 };
   let samples = 0;
-  const roots = new Map([[appPid, 'app']]);
-  if (browserPid !== undefined) roots.set(browserPid, 'playwright');
-  if (chromiumPid !== undefined) roots.set(chromiumPid, 'chromium');
 
   async function sample() {
     const rows = await snapshot();
-    const totals = { app: 0, chromium: 0, playwright: 0 };
+    const totals = { app: 0, chromium: 0 };
     const tracked = [];
     for (const [pid, row] of rows) {
       let ancestor = pid;
-      while (ancestor > 1 && !roots.has(ancestor)) {
+      while (ancestor > 1 && ancestor !== appPid) {
         ancestor = rows.get(ancestor)?.parent;
       }
-      const group = ancestor === appPid && browserPid === undefined && pid !== appPid ? 'chromium' : roots.get(ancestor);
-      if (!group) continue;
+      if (ancestor !== appPid) continue;
+      const group = pid === appPid ? 'app' : 'chromium';
       totals[group] += row.rss;
       tracked.push({ pid, group, row });
     }
-    if (![...roots.keys()].every(pid => rows.has(pid))) {
+    if (!rows.has(appPid)) {
       throw new Error('A benchmark service exited while sampling');
     }
     const times = await Promise.all(tracked.map(({ pid, row }) => processCpu(pid, row)));
@@ -85,7 +82,7 @@ export async function startSampling({ appPid, browserPid, chromiumPid }) {
       if (times[index] !== undefined) prior.set(pid, times[index]);
     }
     for (const group of Object.keys(totals)) rss[group] = Math.max(rss[group], totals[group]);
-    rss.combined = Math.max(rss.combined, totals.app + totals.chromium + totals.playwright);
+    rss.combined = Math.max(rss.combined, totals.app + totals.chromium);
     samples++;
   }
 
@@ -103,11 +100,6 @@ export async function startSampling({ appPid, browserPid, chromiumPid }) {
     await background;
     if (samplingError) throw samplingError;
     await sample();
-    const combined = cpu.app + cpu.chromium + cpu.playwright;
-    if (!browserPid) {
-      cpu.playwright = null;
-      rss.playwright = null;
-    }
-    return { samples, cpuMs: { ...cpu, combined }, peakRssBytes: rss };
+    return { samples, cpuMs: { ...cpu, playwright: null, combined: cpu.app + cpu.chromium }, peakRssBytes: rss };
   };
 }

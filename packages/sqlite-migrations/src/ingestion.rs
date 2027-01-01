@@ -1,11 +1,8 @@
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 const MAX_ATTEMPTS: i64 = 3;
 
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct Claim {
     pub tenant_id: String,
     pub item_id: String,
@@ -22,8 +19,6 @@ impl Claim {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
 pub enum FetchResult {
     Ready {
         title: String,

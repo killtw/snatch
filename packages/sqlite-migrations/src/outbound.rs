@@ -1,21 +1,15 @@
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 const MAX_ATTEMPTS: i64 = 4;
 
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct Lease {
     pub tenant_id: String,
     pub id: String,
     lease_token: String,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct Claim {
-    #[serde(flatten)]
     pub lease: Lease,
     can_send: bool,
 }

@@ -1,5 +1,4 @@
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub const MAX_ATTEMPTS: i64 = 3;
@@ -8,8 +7,7 @@ const LEASE: &str =
     "tenant_id = ?1 AND item_id = ?2 AND kind = ?3 AND lease_token = ?4 AND automatic";
 const REVISION: &str = "EXISTS (SELECT 1 FROM ai_configs WHERE tenant_id = ?1 AND revision = ?5)";
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy)]
 pub enum Kind {
     Summary,
     Tags,
@@ -24,8 +22,6 @@ impl Kind {
     }
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct Lease {
     pub tenant_id: String,
     pub item_id: String,
@@ -44,23 +40,17 @@ impl Lease {
     }
 }
 
-#[derive(Serialize)]
 pub struct Claim {
-    #[serde(flatten)]
     pub lease: Lease,
     pub automatic: bool,
     pub attempts: i64,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
 pub enum Output {
     Summary(String),
     Tags(Vec<String>),
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
 pub enum Disposition {
     Drop,
     Retry,

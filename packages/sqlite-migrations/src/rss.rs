@@ -1,16 +1,12 @@
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use uuid::Uuid;
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct PollKey {
     tenant_id: String,
     source_id: String,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct Claim {
     pub address: String,
     pub needs_title: i64,
@@ -20,8 +16,6 @@ pub struct Claim {
     pub token: String,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct PollResult {
     pub validator_url: Option<String>,
     pub etag: Option<String>,
@@ -30,7 +24,7 @@ pub struct PollResult {
     pub entries: Vec<Entry>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Serialize)]
 pub struct Entry {
     pub external_id: String,
     pub url: String,
