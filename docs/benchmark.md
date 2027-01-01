@@ -1,6 +1,6 @@
 # Snatch API 效能基準
 
-這組基準沿用 [#26 Phase 0](https://github.com/killtw/snatch/issues/26) 的工作負載，預設執行原生 Rust API。遷移期間可在同一台機器用同一組 fixtures 比對 Node API。
+這組基準沿用 [#26 Phase 0](https://github.com/killtw/snatch/issues/26) 的工作負載，預設執行原生 Rust API。CI 使用固定版本的舊 Node API 在同一台機器比對相同 fixtures。
 
 ## 重跑 Rust 基準
 
@@ -19,15 +19,17 @@ pnpm --silent benchmark --feeds-only > benchmark-rust-feeds.json
 
 ## 重跑 Node 比對基準
 
-在已進入 Devbox shell 的專案根目錄執行。Linux 需要 Chromium 系統套件及 procps 的 `ps`。
+使用 CI 固定的舊版 `6805a140b921d15cd9e7f74c01f029a0cea4060d`。以下指令在 Devbox shell 另建舊版目錄。Linux 需要 Chromium 系統套件及 procps 的 `ps`。
 
 ```sh
-pnpm install --frozen-lockfile
-PLAYWRIGHT_BROWSERS_PATH=0 pnpm --filter @snatch/ingest exec playwright-core install chromium --only-shell
-pnpm --silent benchmark:node > benchmark-node.json
+baseline=$(mktemp -d)
+git archive 6805a140b921d15cd9e7f74c01f029a0cea4060d | tar -x -C "$baseline"
+pnpm -C "$baseline" install --frozen-lockfile
+PLAYWRIGHT_BROWSERS_PATH=0 pnpm -C "$baseline" --filter @snatch/ingest exec playwright-core install chromium --only-shell
+pnpm -C "$baseline" --silent benchmark:node > benchmark-node.json
 ```
 
-Linux 缺少 Chromium 系統套件時，依 Playwright 支援的發行版執行 `pnpm --filter @snatch/ingest exec playwright-core install-deps chromium`。`pnpm benchmark:node` 會依序建置 ingest 和 Node API，再啟動 runner。要重用同一份建置，執行 `node scripts/benchmark.mjs --node`。
+Linux 缺少 Chromium 系統套件時，依 Playwright 支援的發行版執行 `pnpm --filter @snatch/ingest exec playwright-core install-deps chromium`。`pnpm benchmark:node` 會依序建置 ingest 和 Node API，再啟動 runner。要重用同一份建置，執行 `node "$baseline/scripts/benchmark.mjs" --node`。
 
 runner 在 loopback 隨機連接埠啟動 HTTP fixture 和 API。Node 基準另啟動 Playwright Chromium server。每輪使用全新的合成帳號與 SQLite，子行程使用明確設定的環境。runner 結束時清理子行程、fixture 和暫存目錄。每個場景以 90 秒為限。任何驗證、逾時或清理失敗都會以狀態碼 1 結束，JSON 中的 `ok` 會是 `false`。
 
@@ -69,14 +71,14 @@ Ubuntu runner 重用 #75 的 release API 執行檔、完整 Chromium 和 AppArmo
 
 兩版使用同一個 Chromium executable。Node 預先啟動 Playwright server，整輪共用 Chromium。Rust 每個動態擷取工作透過 `unshare` 啟動隔離 Chromium，啟動與關閉成本包含在場景內。Rust 的 `app` 只計 API 主行程及其中的 worker threads，`chromium` 計入快照中仍屬於 API 的子行程，包括 `unshare` 和瀏覽器，`playwright` 為 `null`。已離開該行程樹或在快照間結束的 Chromium 子行程可能漏計，尤其是 Rust 的短命行程。`combined` 仍是可觀測行程的 CPU 與同步取樣 RSS。
 
-在有 #75 隔離設定的 Linux runner 上重跑時，先以 `pnpm --filter @snatch/ingest build` 和 `pnpm --filter @snatch/api build` 建置 Node 端，再使用已建置的 release Rust API 與完整 Chromium。將範例路徑換成 AppArmor profile 指定的 API 路徑和 Playwright 安裝的 Chromium 路徑。
+在有 #75 隔離設定的 Linux runner 上重跑時，先依上方步驟建置 `$baseline` 內的 Node 端，再使用已建置的 release Rust API 與完整 Chromium。將範例路徑換成 AppArmor profile 指定的 API 路徑和 Playwright 安裝的 Chromium 路徑。
 
 ```sh
 api_bin=/absolute/path/to/snatch-chromium-api-test-bin
 chromium=/absolute/path/to/chrome
 for round in 1 2 3 4 5; do
   env -i PATH="$PATH" SNATCH_TEST_CHROMIUM="$chromium" \
-    node scripts/benchmark.mjs --node > "node-$round.json" || break
+    node "$baseline/scripts/benchmark.mjs" --node > "node-$round.json" || break
   env -i PATH="$PATH" SNATCH_TEST_CHROMIUM="$chromium" SNATCH_RUST_API_BINARY="$api_bin" \
     node scripts/benchmark.mjs > "rust-$round.json" || break
 done
@@ -170,7 +172,7 @@ docker image inspect snatch-benchmark-app snatch-benchmark-browser \
   --format '{{join .RepoTags ","}} {{.Os}}/{{.Architecture}} {{.Size}}'
 ```
 
-GitHub Actions 在建置後用 `docker image inspect` 將映像 tag、平台與 `.Size` 寫入 job summary。`verify` job 記錄 Node 的 `snatch-app:latest` 和 `snatch-browser:latest`。`rust-container` job 記錄 Rust 的 `snatch-rust-app:ci` 和 `snatch-rust-chromium:ci`。
+GitHub Actions 的 `rust-container` job 以 `docker image inspect` 將輕量版與 Chromium 版的映像 tag、平台與大小寫入 job summary。
 
 ## Phase 1 Rust 正文擷取（歷史紀錄）
 
@@ -229,7 +231,7 @@ Phase 2a 在 Node API 行程內比較兩個 XML parser。Rust library 接收原�
 
 Phase 2b 在 Node API 行程內比較兩個單跳 HTTP 傳輸實作。Rust addon 處理正文擷取、feed discovery、polling 與 Chromium 攔截中的單跳 HTTP/1.1 GET 和 HEAD。TypeScript 每跳驗證 URL 與 DNS 位址，並決定可轉送的標頭。Rust 只連線至通過驗證的 IP，使用原始主機名設定 HTTP Host 和 TLS SNI，並以 Node 的預設信任根驗證 TLS。單一渲染工作中的並行請求共用已解壓位元組預算。Webhook POST 由 TypeScript 處理。
 
-## Phase 2c RSS 並行抓取
+## Phase 2c RSS 並行抓取（歷史紀錄）
 
 API 啟動時讀取 `SNATCH_RSS_CONCURRENCY`，預設為 4，可設為 1 至 8 的整數。設為 1 並重啟 API 即可恢復序列抓取。RSS worker 在單一 API 行程內共用這個上限。所有租戶的同一訂閱主機最多同時處理 2 筆輪詢。重新導向和標題補抓也按每次 HTTP 請求的目的主機限為 2 筆。主機以 URL hostname 為準，忽略連接埠與結尾的點。多個 DNS 名稱仍各自計數。
 
@@ -239,8 +241,8 @@ worker 會跳過已達上限的訂閱主機，並保留既有交易領取與租�
 
 ```sh
 for round in 1 2 3 4 5; do
-  SNATCH_RSS_CONCURRENCY=1 node scripts/benchmark.mjs --node --feeds-only --rss-multi-host > "benchmark-rss-serial-$round.json" || break
-  SNATCH_RSS_CONCURRENCY=4 node scripts/benchmark.mjs --node --feeds-only --rss-multi-host > "benchmark-rss-parallel-$round.json" || break
+  SNATCH_RSS_CONCURRENCY=1 node "$baseline/scripts/benchmark.mjs" --node --feeds-only --rss-multi-host > "benchmark-rss-serial-$round.json" || break
+  SNATCH_RSS_CONCURRENCY=4 node "$baseline/scripts/benchmark.mjs" --node --feeds-only --rss-multi-host > "benchmark-rss-parallel-$round.json" || break
 done
 ```
 
