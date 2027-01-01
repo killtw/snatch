@@ -11,6 +11,8 @@ Save a URL to your inbox, read the article, and move it to Later or Archive. Fil
 
 Compose starts one Rust app with isolated Chromium rendering. It binds to loopback. Put an HTTPS reverse proxy in front of it for remote access. The app stores SQLite at `/data/snatch.db` on the `book-data` volume. Use a local filesystem that supports WAL and a single app instance. Back up the whole volume with the app stopped. For online database backups, use SQLite's backup API to include committed WAL changes.
 
+At the repository root, `docker build -t snatch-rust-chromium:latest .` builds the `rust-app-chromium` image by default. Run it with `compose.yaml` on a [prepared Docker host](#prepare-the-compose-host) to apply the Chromium security options, worker settings, and persistent volume. For the Node fallback, `compose.node.yaml` builds the `app` and `browser` targets explicitly.
+
 For an existing SQLite installation, follow [Upgrade from Node to Rust in Compose](#upgrade-from-node-to-rust-in-compose).
 
 ## Move an existing installation from PostgreSQL
@@ -71,6 +73,8 @@ Use Node.js 24 and pnpm 10.32.1. Run `pnpm install --frozen-lockfile`, then `pnp
 Ubuntu CI runs `scripts/smoke.mjs` against the native release Rust API with the built Reader and a freshly migrated temporary SQLite database. The API uses the Chromium tests' AppArmor profile and starts its Rust workers. Node runs the HTTP client and loopback fixtures. The smoke test checks Reader assets, signup and login, JavaScript-rendered article ingestion, metadata filtering, RSS, BYOK summaries, signed webhooks, and MCP.
 
 CI also builds the Node app and browser images, starts them with `compose.node.yaml`, and runs the same smoke script inside the Node app container so its worker can reach the loopback fixtures. Both runs enable signup, private fetching, and private webhooks for the test fixtures.
+
+The Ubuntu Docker job builds the default image without a target, checks SQLite persistence across container restarts, and runs the same smoke script with isolated Chromium.
 
 For an HTTPS reverse proxy, preserve the public Host header and overwrite X-Forwarded-Proto with the scheme used by the client. The API uses it for secure cookies and origin checks.
 
@@ -166,7 +170,7 @@ docker run --rm --name snatch-rust -p 127.0.0.1:3000:3000 \
   -e SINGLE_USER_MODE=false -e ALLOW_SIGNUP=true snatch-rust-app
 ```
 
-Open <http://127.0.0.1:3000> and sign up. The Rust runtime includes the built Reader and the PDF tools. The Docker build uses Node to compile the Reader. The Rust container CI checks startup and persistence.
+Open <http://127.0.0.1:3000> and sign up. The Rust runtime includes the built Reader and the PDF tools. The Docker build uses Node to compile the Reader.
 
 The startup command runs `snatch-api migrate` as UID 1000, then starts the Rust API in write mode on `0.0.0.0:3000` inside the container. The host port in the example is published on loopback. Outside the container, the Rust API defaults to `127.0.0.1`. Set `SNATCH_RUST_API_HOST` to select another IPv4 listen address.
 
@@ -174,10 +178,10 @@ The named volume keeps SQLite at `/data/snatch.db`, the same path as the Node im
 
 ### Run the Rust container with isolated Chromium (Phase 6f)
 
-Use Docker Engine on Ubuntu 24.04 with AppArmor and seccomp enabled. The host needs nested user namespace support, `curl`, `jq`, `sha256sum`, and `apparmor_parser`. From the repository root, build the Chromium target and load its AppArmor profile.
+Use Docker Engine on Ubuntu 24.04 with AppArmor and seccomp enabled. The host needs nested user namespace support, `curl`, `jq`, `sha256sum`, and `apparmor_parser`. From the repository root, build the default image and load its AppArmor profile.
 
 ```sh
-docker build --target rust-app-chromium -t snatch-rust-chromium .
+docker build -t snatch-rust-chromium .
 seccomp=$(mktemp)
 sh deploy/rust-chromium-seccomp.sh > "$seccomp"
 sudo apparmor_parser -a deploy/rust-chromium.apparmor
