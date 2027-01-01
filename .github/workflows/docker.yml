@@ -15,20 +15,20 @@ concurrency:
   group: docker-images-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  IMAGE: ghcr.io/killtw/snatch
+
 jobs:
   build:
-    name: Build ${{ matrix.image.target }} (${{ matrix.platform.arch }})
+    name: Build Rust Chromium (${{ matrix.platform.arch }})
     runs-on: ${{ matrix.platform.runner }}
     strategy:
       fail-fast: false
       matrix:
-        image: &images
-          - { target: app, name: ghcr.io/killtw/snatch }
-          - { target: browser, name: ghcr.io/killtw/snatch-browser }
-        platform: &platforms
+        platform:
           - { arch: amd64, runner: ubuntu-latest }
           - { arch: arm64, runner: ubuntu-24.04-arm }
-    steps: &build-steps
+    steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -44,13 +44,13 @@ jobs:
         with:
           context: .
           file: Dockerfile
-          target: ${{ matrix.image.target }}
+          target: rust-app-chromium
           platforms: linux/${{ matrix.platform.arch }}
           provenance: false
           sbom: false
-          outputs: ${{ github.event_name == 'pull_request' && 'type=cacheonly' || format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', matrix.image.name) }}
-          cache-from: type=gha,scope=${{ matrix.image.target }}-${{ matrix.platform.arch }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image.target }}-${{ matrix.platform.arch }}
+          outputs: ${{ github.event_name == 'pull_request' && 'type=cacheonly' || format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE) }}
+          cache-from: type=gha,scope=rust-app-chromium-${{ matrix.platform.arch }}
+          cache-to: type=gha,mode=max,scope=rust-app-chromium-${{ matrix.platform.arch }}
       - name: Record image digest
         if: github.event_name != 'pull_request'
         env:
@@ -62,37 +62,29 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: github.event_name != 'pull_request'
         with:
-          name: digest-${{ matrix.image.target }}-${{ matrix.platform.arch }}
+          name: digest-rust-app-chromium-${{ matrix.platform.arch }}
           path: ${{ runner.temp }}/${{ matrix.platform.arch }}.digest
           if-no-files-found: error
           overwrite: true
 
-  build-rust:
-    name: Build ${{ matrix.image.target }} (${{ matrix.platform.arch }})
-    runs-on: ${{ matrix.platform.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        image: &rust-images
-          - { target: rust-app-chromium, name: ghcr.io/killtw/snatch-rust-chromium }
-        platform: *platforms
-    steps: *build-steps
-
   publish:
-    name: Publish ${{ matrix.image.target }} manifest
+    name: Publish ${{ matrix.image.name }} manifest
     needs: build
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        image: *images
-    steps: &publish-steps
+        image:
+          # Old Node stacks still pull snatch:latest.
+          - { name: ghcr.io/killtw/snatch, default_tag: rust-latest }
+          - { name: ghcr.io/killtw/snatch-rust-chromium, default_tag: latest }
+    steps:
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with: *login
       - uses: actions/download-artifact@v4
         with:
-          pattern: digest-${{ matrix.image.target }}-*
+          pattern: digest-rust-app-chromium-*
           path: digests
           merge-multiple: true
       - uses: docker/metadata-action@v5
@@ -101,12 +93,11 @@ jobs:
           images: ${{ matrix.image.name }}
           flavor: latest=false
           tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=${{ matrix.image.default_tag }},enable={{is_default_branch}}
             type=sha,prefix=sha-
             type=semver,pattern={{version}},enable=${{ startsWith(github.ref, 'refs/tags/v') }}
       - name: Publish both architectures under each tag
         env:
-          IMAGE: ${{ matrix.image.name }}
           TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           args=()
@@ -116,36 +107,3 @@ jobs:
             args+=("$IMAGE@$digest")
           done
           docker buildx imagetools create "${args[@]}"
-
-  publish-rust:
-    name: Publish ${{ matrix.image.target }} manifest
-    needs: build-rust
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        image: *rust-images
-    steps: *publish-steps
-
-  deploy:
-    needs: publish
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - name: Trigger Arcane deploy webhook
-        env:
-          ARCANE_WEBHOOK_URL: ${{ secrets.ARCANE_WEBHOOK_URL }}
-        run: |
-          if [[ -z "$ARCANE_WEBHOOK_URL" ]]; then
-            echo "ARCANE_WEBHOOK_URL is not configured; skipping deploy webhook."
-            exit 0
-          fi
-
-          if ! status=$(curl --silent --show-error --fail-with-body --max-time 30 -X POST "$ARCANE_WEBHOOK_URL" \
-            --globoff --output /dev/null --write-out '%{http_code}' 2>/dev/null) || [[ $status != 2?? ]]; then
-            echo "Arcane deploy webhook failed." >&2
-            exit 1
-          fi
-          echo "Arcane deploy webhook accepted."
