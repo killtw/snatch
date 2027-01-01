@@ -1,15 +1,17 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { concurrency, dynamicCount, feedCount, readRounds } from './benchmark-fixture.mjs';
 
 const rounds = 5;
 const backends = ['node', 'rust'];
 const scenes = [
   { name: 'idle', expected: 1 },
-  { name: 'feeds-first', expected: 120, queued: true },
-  { name: 'feeds-304', expected: 120, queued: true },
-  { name: 'batch-full-text', expected: 120, queued: true },
-  { name: 'dynamic-pages', expected: 12, queued: true },
-  { name: 'concurrent-reads', expected: 240 },
+  { name: 'feeds-first', expected: feedCount, queued: true },
+  { name: 'feeds-304', expected: feedCount, queued: true },
+  { name: 'batch-full-text', expected: feedCount, queued: true },
+  { name: 'dynamic-pages', expected: dynamicCount, queued: true },
+  { name: 'concurrent-reads', expected: concurrency * readRounds * 2 },
 ];
 const metrics = {
   success: { label: 'Success (%)', read: scene => scene.successRate, scale: 100 },
@@ -63,17 +65,32 @@ function loadReport(directory, filename, backend) {
       if (!Number.isFinite(sample) || sample < 0) throw new Error(name + ': invalid ' + label);
     }
   }
-  return byScene;
+  const { platform, arch, release, node, parallelism, workload, chromiumMode, extractor } = report;
+  if (![platform, arch, release, node].every(value => typeof value === 'string' && value.length > 0) ||
+      !Number.isInteger(parallelism) || parallelism < 1 || workload?.feedCount !== feedCount ||
+      workload.dynamicCount !== dynamicCount || workload.concurrency !== concurrency || workload.readRounds !== readRounds) {
+    throw new Error('invalid platform or workload');
+  }
+  const rust = backend === 'rust';
+  if (chromiumMode !== (rust ? 'isolated-per-job' : 'playwright-server') ||
+      extractor !== (rust ? 'rust' : 'typescript')) {
+    throw new Error('unexpected Chromium mode or extractor');
+  }
+  return { byScene, settings: { platform, arch, release, node, parallelism, workload } };
 }
 
 function summarize(directory) {
   const reports = { node: [], rust: [] };
   const problems = [];
+  let baseline;
   for (const backend of backends) {
     for (let round = 1; round <= rounds; round++) {
       const filename = backend + '-' + round + '.json';
       try {
-        reports[backend].push(loadReport(directory, filename, backend));
+        const { byScene, settings } = loadReport(directory, filename, backend);
+        baseline ??= settings;
+        if (!isDeepStrictEqual(settings, baseline)) throw new Error('platform or workload differs across reports');
+        reports[backend].push(byScene);
       } catch (error) {
         problems.push('- ' + filename + ': ' + error.message);
       }

@@ -9,14 +9,12 @@ import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { dynamicCount, feedCount, marker, rssTitle, startFixture } from './benchmark-fixture.mjs';
+import { concurrency, dynamicCount, feedCount, marker, readRounds, rssTitle, startFixture } from './benchmark-fixture.mjs';
 import { distribution, sampleIntervalMs, startSampling } from './benchmark-metrics.mjs';
 
 const idleMs = 5_000;
 const timeoutMs = 90_000;
 const pollIntervalMs = 50;
-const concurrency = 8;
-const readRounds = 15;
 const itemPage = '/items?location=feed&fields=summary&limit=100';
 const feedsOnly = process.argv.includes('--feeds-only');
 const multiHost = process.argv.includes('--rss-multi-host');
