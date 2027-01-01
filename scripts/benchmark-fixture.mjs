@@ -12,7 +12,9 @@ const modified = 'Tue, 01 Apr 2025 12:00:00 GMT';
 const paragraph = 'At sunrise, researchers on the coast recorded wind, tides, and ocean temperatures. '.repeat(12);
 const article = path => '<article><h1>' + marker(path) + '</h1><p>' + paragraph + '</p><p>' + paragraph + '</p></article>';
 
-export async function startFixture({ multiHost = false, feedDelayMs = 0 } = {}) {
+export async function startFixture({ multiHost = false, feedDelayMs = 0, articleDelayMs = 0 } = {}) {
+  let activeArticles = 0;
+  let peakArticles = 0;
   const requests = new Map();
   const active = new Map();
   const peakByHost = new Map();
@@ -58,7 +60,12 @@ export async function startFixture({ multiHost = false, feedDelayMs = 0 } = {}) 
     }
     if (/^\/static\/\d+$/.test(path)) {
       record(path, 200);
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end('<title>Static report</title>' + article(path));
+      peakArticles = Math.max(peakArticles, ++activeArticles);
+      res.once('close', () => activeArticles--);
+      const send = () => res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+        .end('<title>Static report</title>' + article(path));
+      if (articleDelayMs) setTimeout(send, articleDelayMs);
+      else send();
       return;
     }
     if (/^\/dynamic\/\d+$/.test(path)) {
@@ -90,6 +97,7 @@ export async function startFixture({ multiHost = false, feedDelayMs = 0 } = {}) 
   const hosts = multiHost ? ['127.0.0.1', 'localhost', '[::1]'] : ['127.0.0.1'];
   return {
     origin, requests,
+    get peakArticles() { return peakArticles; },
     feedUrl(number, path) {
       return 'http://' + hosts[Math.floor(number / (feedCount / hosts.length))] + ':' + port + path;
     },

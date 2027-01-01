@@ -1,7 +1,6 @@
 use std::{
     borrow::Cow,
-    path::Path,
-    sync::mpsc::{Receiver, RecvTimeoutError},
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -10,53 +9,51 @@ use encoding_rs::Encoding;
 use rusqlite::Connection;
 use snatch_article::{DOCUMENT_LIMIT, extract_article};
 use snatch_sqlite_migrations::ingestion::{self, FetchResult};
-use tokio::runtime::Handle;
+use tokio::sync::oneshot;
 use url::Url;
 
-use crate::feed_fetch::{BlockedDestination, ResourceTransport, feed_url};
+use crate::{
+    feed_fetch::{BlockedDestination, ResourceTransport, feed_url},
+    worker,
+};
 
 const LEASE_MS: u64 = 90_000;
 
-pub fn run(mut conn: Connection, api_port: u16, browser: Option<&Path>, stop: Receiver<()>) {
-    let runtime = Handle::current();
-    let mut delay = Duration::ZERO;
-    while stop.recv_timeout(delay) == Err(RecvTimeoutError::Timeout) {
-        delay = match work_one(&mut conn, api_port, browser, &runtime) {
-            Ok(true) => Duration::ZERO,
-            Ok(false) => Duration::from_millis(500),
-            Err(_) => {
-                eprintln!("Could not process a SQLite ingestion job");
-                Duration::from_secs(1)
-            }
-        };
-    }
-}
-
-fn work_one(
-    conn: &mut Connection,
+pub fn run(
+    conn: Connection,
     api_port: u16,
-    browser: Option<&Path>,
-    runtime: &Handle,
-) -> rusqlite::Result<bool> {
-    let claim = if browser.is_some() {
-        ingestion::claim
-    } else {
-        ingestion::claim_static
-    };
-    let Some(job) = claim(conn, LEASE_MS)? else {
-        return Ok(false);
-    };
-    if !job.should_fetch() {
-        ingestion::finish(conn, &job, None)?;
-    } else {
-        match runtime.block_on(fetch(&job, api_port, browser)) {
-            FetchOutcome::Finished(result) => ingestion::finish(conn, &job, result)?,
-            FetchOutcome::NodeHandoff => {
-                ingestion::hand_off_to_browser(conn, &job)?;
-            }
-        }
-    }
-    Ok(true)
+    browser: Option<PathBuf>,
+    concurrency: usize,
+    stop: oneshot::Receiver<()>,
+) {
+    worker::run(
+        conn,
+        concurrency,
+        stop,
+        Duration::from_millis(500),
+        "Could not process a SQLite ingestion job",
+        |conn, slot| -> rusqlite::Result<_> {
+            let browser = browser.as_ref().filter(|_| slot == 0);
+            let job = if browser.is_some() {
+                ingestion::claim(conn, LEASE_MS)?
+            } else {
+                ingestion::claim_static(conn, LEASE_MS)?
+            };
+            let browser = browser.cloned();
+            Ok(job.map(|job| async move {
+                let result = if job.should_fetch() {
+                    fetch(&job, api_port, browser.as_deref()).await
+                } else {
+                    FetchOutcome::Finished(None)
+                };
+                (job, result)
+            }))
+        },
+        |conn, (job, result)| match result {
+            FetchOutcome::Finished(result) => ingestion::finish(conn, &job, result),
+            FetchOutcome::NodeHandoff => ingestion::hand_off_to_browser(conn, &job).map(|_| ()),
+        },
+    );
 }
 
 enum FetchOutcome {
@@ -78,7 +75,7 @@ async fn fetch(job: &ingestion::Claim, api_port: u16, browser: Option<&Path>) ->
         .chars()
         .take(512)
         .collect();
-    let Some(transport) = ResourceTransport::new(api_port) else {
+    let Some(transport) = ResourceTransport::background(api_port) else {
         return if browser.is_some() {
             Finished(None)
         } else {

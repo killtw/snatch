@@ -20,10 +20,15 @@ const itemPage = '/items?location=feed&fields=summary&limit=100';
 const { values } = parseArgs({
   options: {
     'feeds-only': { type: 'boolean', default: false },
+    'static-only': { type: 'boolean', default: false },
+    serial: { type: 'boolean', default: false },
     'rss-multi-host': { type: 'boolean', default: false },
   },
 });
-const { 'feeds-only': feedsOnly, 'rss-multi-host': multiHost } = values;
+const { 'feeds-only': feedsOnly, 'static-only': staticOnly, 'rss-multi-host': multiHost, serial } = values;
+assert.ok(!(feedsOnly && staticOnly), 'Choose one benchmark mode');
+const browser = !feedsOnly && !staticOnly;
+const workerLimit = serial ? 1 : 8;
 const feedDelayMs = multiHost ? 80 : 0;
 
 async function parallel(tasks, run) {
@@ -68,8 +73,11 @@ async function startRust(binary, chromium, env, children, run) {
       ALLOW_PRIVATE_FETCH: 'true', ALLOW_PRIVATE_WEBHOOKS: 'true',
       APP_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
       SNATCH_RUST_API_RSS_WORKER: 'true',
-      ...(!feedsOnly && {
-        SNATCH_RUST_API_INGESTION_WORKER: 'true', SNATCH_RUST_API_CHROMIUM: chromium,
+      SNATCH_RSS_CONCURRENCY: String(workerLimit),
+      SNATCH_INGESTION_CONCURRENCY: String(workerLimit),
+      ...(!feedsOnly && { SNATCH_RUST_API_INGESTION_WORKER: 'true' }),
+      ...(browser && {
+        SNATCH_RUST_API_CHROMIUM: chromium,
         SNATCH_RUST_API_OUTBOUND_WORKER: 'true', SNATCH_RUST_API_AI_WORKER: 'true',
         SNATCH_RUST_API_EBOOK_WORKER: 'true', SNATCH_RUST_API_BOOK_CLEANUP: 'true',
       }),
@@ -210,6 +218,7 @@ async function runScenes({ api, db, fixture, run, pids, report }) {
       result.failed = expected - verified.size;
       result.successRate = verified.size / expected;
       if (name.startsWith('feeds-')) result.peakFeedRequests = fixture.feedPeaks();
+      if (name === 'batch-full-text') result.peakArticleRequests = fixture.peakArticles;
       Object.assign(result, await stopSampling());
     }
   }
@@ -253,6 +262,7 @@ async function runScenes({ api, db, fixture, run, pids, report }) {
         return finished === feedCount;
       }, check.signal);
       const peaks = fixture.feedPeaks();
+      if (multiHost && !serial) assert.ok(peaks.global > 1, 'RSS requests did not overlap');
       assert.ok(peaks.global >= 1 && peaks.global <= report.rssConcurrency, 'RSS global request limit violated');
       for (const peak of Object.values(peaks.byHost)) {
         assert.ok(peak <= Math.min(report.rssConcurrency, report.rssHostConcurrency), 'RSS host request limit violated');
@@ -304,6 +314,11 @@ async function runScenes({ api, db, fixture, run, pids, report }) {
 
   await scene('batch-full-text', feedCount, check => ingestBatch(check,
     feedItems.map(item => ({ id: item.id, path: new URL(item.url).pathname })), true));
+  assert.ok(fixture.peakArticles <= Math.min(2, workerLimit), 'Article host request limit violated');
+  if (staticOnly) {
+    if (multiHost && !serial) assert.equal(fixture.peakArticles, 2);
+    return;
+  }
   await scene('dynamic-pages', dynamicCount, check => ingestBatch(check,
     Array.from({ length: dynamicCount }, (_, i) => ({ path: '/dynamic/' + i })), false));
 
@@ -343,8 +358,9 @@ async function main() {
     scenes: [],
   };
   const chromium = process.env.SNATCH_TEST_CHROMIUM;
+  if (staticOnly) Object.assign(report.workload, { staticOnly, articleDelayMs: feedDelayMs });
   report.backend = 'rust';
-  report.chromiumMode = feedsOnly ? 'none' : 'isolated-per-job';
+  report.chromiumMode = browser ? 'isolated-per-job' : 'none';
   report.extractor = 'rust';
   const children = [];
   let fixture;
@@ -352,13 +368,13 @@ async function main() {
   try {
     const profile = join(directory, 'profile');
     await Promise.all([mkdir(profile), mkdir(join(directory, 'web'))]);
-    fixture = await startFixture({ multiHost, feedDelayMs });
+    fixture = await startFixture({ multiHost, feedDelayMs, articleDelayMs: staticOnly ? feedDelayMs : 0 });
     const env = {
       NODE_ENV: 'production', PATH: process.env.PATH, HOME: profile, TMPDIR: directory,
       XDG_CONFIG_HOME: profile, XDG_CACHE_HOME: profile, XDG_DATA_HOME: profile,
     };
     const databasePath = join(directory, 'snatch.db');
-    if (!feedsOnly) {
+    if (browser) {
       assert.equal(process.platform, 'linux', 'The isolated Rust browser requires Linux. Use --feeds-only on macOS');
       assert.ok(chromium && isAbsolute(chromium), 'Set SNATCH_TEST_CHROMIUM to an absolute Chromium path');
     }
@@ -372,7 +388,7 @@ async function main() {
     }
     const rust = await startRust(rustBinary, chromium, env, children, run);
     const pids = { appPid: rust.app.pid };
-    Object.assign(report, { feedParser: 'rust', transport: 'rust', rssConcurrency: 1, rssHostConcurrency: 1 });
+    Object.assign(report, { feedParser: 'rust', transport: 'rust', rssConcurrency: workerLimit, rssHostConcurrency: 2 });
     const api = client('http://127.0.0.1:' + rust.port);
     await api('/auth/signup', {
       method: 'POST', body: { email: 'benchmark@example.invalid', password: randomUUID() },

@@ -18,6 +18,7 @@ mod outbound;
 mod rss;
 mod secrets;
 mod sources;
+mod worker;
 
 use snatch_api::auth::{Auth, AuthConfig, DatabaseAccess, validate_credentials};
 use std::{
@@ -30,6 +31,7 @@ use std::{
 use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
+    sync::oneshot,
 };
 
 type MainResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -40,6 +42,22 @@ fn invalid_input(message: &'static str) -> io::Error {
 
 fn env_enabled(name: &str) -> bool {
     env::var(name).as_deref() == Ok("true")
+}
+
+fn worker_concurrency(name: &str) -> io::Result<usize> {
+    match env::var(name) {
+        Err(env::VarError::NotPresent) => Ok(8),
+        value => value
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .filter(|value| (1..=16).contains(value))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{name} must be an integer from 1 to 16"),
+                )
+            }),
+    }
 }
 
 fn open_auth(root: Option<&Path>, config: AuthConfig, write: bool) -> MainResult<Option<Auth>> {
@@ -140,6 +158,8 @@ async fn run() -> MainResult<()> {
         }
         return Err(invalid_input("Usage: snatch-api [migrate | create-user <email>]").into());
     }
+    let rss_concurrency = worker_concurrency("SNATCH_RSS_CONCURRENCY")?;
+    let ingestion_concurrency = worker_concurrency("SNATCH_INGESTION_CONCURRENCY")?;
     let host = match env::var("SNATCH_RUST_API_HOST") {
         Ok(host) => host
             .parse::<Ipv4Addr>()
@@ -325,17 +345,20 @@ async fn run() -> MainResult<()> {
             outbound::run_background(conn, address.port(), outbound_stop)
         })
     });
-    let (stop_rss, rss_stop) = mpsc::channel();
+    let (stop_rss, rss_stop) = oneshot::channel();
     let rss_worker = rss_conn.map(|conn| {
-        tokio::task::spawn_blocking(move || rss::run_background(conn, address.port(), rss_stop))
+        tokio::task::spawn_blocking(move || {
+            rss::run_background(conn, address.port(), rss_concurrency, rss_stop)
+        })
     });
-    let (stop_ingestion, ingestion_stop) = mpsc::channel();
+    let (stop_ingestion, ingestion_stop) = oneshot::channel();
     let ingestion_worker = ingestion_conn.map(|conn| {
         tokio::task::spawn_blocking(move || {
             ingestion_worker::run(
                 conn,
                 address.port(),
-                ingestion_browser.as_deref(),
+                ingestion_browser,
+                ingestion_concurrency,
                 ingestion_stop,
             )
         })
