@@ -4,7 +4,7 @@ use snatch_sqlite_migrations::{Migration, migrate_no_follow};
 
 use crate::{MainResult, invalid_input};
 
-const MIGRATIONS: &[Migration<'_>] = include!(concat!(env!("OUT_DIR"), "/migrations.rs"));
+const MIGRATIONS: &[Migration<'_>] = include!(concat!(std::env!("OUT_DIR"), "/migrations.rs"));
 
 pub fn run(root: &Path, write: bool) -> MainResult<()> {
     if !write {
@@ -12,7 +12,16 @@ pub fn run(root: &Path, write: bool) -> MainResult<()> {
     }
     let path = env::var_os("SNATCH_RUST_API_DATABASE_PATH")
         .ok_or_else(|| invalid_input("Set SNATCH_RUST_API_DATABASE_PATH to migrate"))?;
-    let path = Path::new(&path);
+    command(Path::new(&path), Some(root))
+}
+
+pub fn command(path: &Path, root: Option<&Path>) -> MainResult<()> {
+    migrate(path, root)?;
+    println!("SQLite migrations are up to date");
+    Ok(())
+}
+
+pub fn migrate(path: &Path, root: Option<&Path>) -> MainResult<()> {
     let last = path
         .as_os_str()
         .as_encoded_bytes()
@@ -27,13 +36,15 @@ pub fn run(root: &Path, write: bool) -> MainResult<()> {
         .expect("absolute file path has a parent")
         .canonicalize()?;
     let path = parent.join(name);
-    match root.canonicalize() {
-        Ok(root) if path.starts_with(&root) => {
-            return Err(invalid_input("SQLite file must be outside the Reader root").into());
+    if let Some(root) = root {
+        match root.canonicalize() {
+            Ok(root) if path.starts_with(&root) => {
+                return Err(invalid_input("SQLite file must be outside the Reader root").into());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
     }
 
     match path.symlink_metadata() {
@@ -60,6 +71,5 @@ pub fn run(root: &Path, write: bool) -> MainResult<()> {
         }
         Err(error) => return Err(error.into()),
     }
-    println!("SQLite migrations are up to date");
     Ok(())
 }

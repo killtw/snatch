@@ -5,6 +5,7 @@
   "scripts": {
     "build": "pnpm -r build",
     "build:rust-api": "cargo build --locked --release --manifest-path apps/api-rust/Cargo.toml",
+    "build:standalone": "pnpm --filter @snatch/web build && cargo build --locked --release --manifest-path apps/api-rust/Cargo.toml --features standalone --bin snatch",
     "dev:rust-api": "cargo run --locked --manifest-path apps/api-rust/Cargo.toml",
     "build:rust-migrations": "cargo build --locked --release --manifest-path packages/sqlite-migrations/Cargo.toml",
     "benchmark": "node scripts/benchmark.mjs",

@@ -18,12 +18,16 @@ mod outbound;
 mod rss;
 mod secrets;
 mod sources;
+mod startup;
+
+#[cfg(feature = "standalone")]
+mod standalone;
 
 use snatch_api::auth::{Auth, AuthConfig, DatabaseAccess, validate_credentials};
+use startup::ServerConfig;
 use std::{
     env,
     io::{self, IsTerminal, Read},
-    net::Ipv4Addr,
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
 };
@@ -42,15 +46,28 @@ fn env_enabled(name: &str) -> bool {
     env::var(name).as_deref() == Ok("true")
 }
 
-fn open_auth(root: Option<&Path>, config: AuthConfig, write: bool) -> MainResult<Option<Auth>> {
-    let Some(path) = env::var_os("SNATCH_RUST_API_DATABASE_PATH") else {
+fn auth_config_from_env() -> AuthConfig {
+    AuthConfig {
+        single_user: env::var("SINGLE_USER_MODE").as_deref() != Ok("false"),
+        allow_signup: env_enabled("ALLOW_SIGNUP"),
+        auto_login: env_enabled("AUTO_LOGIN_SINGLE_USER"),
+    }
+}
+
+fn open_auth(
+    database: Option<&Path>,
+    root: Option<&Path>,
+    config: AuthConfig,
+    write: bool,
+) -> MainResult<Option<Auth>> {
+    let Some(path) = database else {
         return if write {
             Err(invalid_input("SQLite writes require SNATCH_RUST_API_DATABASE_PATH").into())
         } else {
             Ok(None)
         };
     };
-    let path = PathBuf::from(path).canonicalize()?;
+    let path = path.canonicalize()?;
     if root.is_some_and(|root| path.starts_with(root)) {
         return Err(invalid_input("SQLite file must be outside the Reader root").into());
     }
@@ -91,7 +108,9 @@ fn create_user(
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
-    let auth = open_auth(root.as_deref(), config, write)?.expect("writes require a database path");
+    let database = env::var_os("SNATCH_RUST_API_DATABASE_PATH").map(PathBuf::from);
+    let auth = open_auth(database.as_deref(), root.as_deref(), config, write)?
+        .expect("writes require a database path");
     let invalid =
         || invalid_input("Provide a valid email and a password between 1 and 1024 characters");
     let mut bytes = Vec::new();
@@ -121,17 +140,22 @@ async fn main() -> std::process::ExitCode {
 }
 
 async fn run() -> MainResult<()> {
+    #[cfg(feature = "standalone")]
+    if std::env!("CARGO_BIN_NAME") == "snatch" {
+        return standalone::run().await;
+    }
+
     let root = env::var_os("SNATCH_WEB_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("apps/web/dist"));
-    let config = AuthConfig {
-        single_user: env::var("SINGLE_USER_MODE").as_deref() != Ok("false"),
-        allow_signup: env_enabled("ALLOW_SIGNUP"),
-        auto_login: env_enabled("AUTO_LOGIN_SINGLE_USER"),
-    };
+    let config = auth_config_from_env();
     let write = env_enabled("SNATCH_RUST_API_DATABASE_WRITE");
     let mut args = env::args_os().skip(1);
     if let Some(command) = args.next() {
+        if command == "--version" && args.next().is_none() {
+            println!("snatch-api {}", std::env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
         if command == "migrate" && args.next().is_none() {
             return migration::run(&root, write);
         }
@@ -140,16 +164,28 @@ async fn run() -> MainResult<()> {
         }
         return Err(invalid_input("Usage: snatch-api [migrate | create-user <email>]").into());
     }
-    let host = match env::var("SNATCH_RUST_API_HOST") {
-        Ok(host) => host
-            .parse::<Ipv4Addr>()
-            .map_err(|_| invalid_input("SNATCH_RUST_API_HOST must be an IPv4 address"))?,
-        Err(env::VarError::NotPresent) => Ipv4Addr::LOCALHOST,
-        Err(error) => return Err(error.into()),
-    };
-    let port = env::var("SNATCH_RUST_API_PORT")
-        .unwrap_or_else(|_| "3000".into())
-        .parse::<u16>()?;
+    serve(ServerConfig::from_env(root, config, write)?).await
+}
+
+async fn serve(settings: ServerConfig) -> MainResult<()> {
+    let ServerConfig {
+        root,
+        config,
+        write,
+        database,
+        host,
+        port,
+        seed_admin,
+        cleanup_enabled,
+        ai_enabled,
+        outbound_enabled,
+        rss_enabled,
+        ingestion_enabled,
+        ingestion_browser,
+        storage_dir,
+        ebook_enabled,
+        local_only,
+    } = settings;
     let root = tokio::fs::canonicalize(root).await?;
     if !tokio::fs::metadata(&root).await?.is_dir() {
         return Err(io::Error::new(
@@ -159,25 +195,18 @@ async fn run() -> MainResult<()> {
         .into());
     }
 
-    let seed_admin = env_enabled("SNATCH_RUST_API_SEED_ADMIN");
     if seed_admin && !(config.single_user && write) {
         return Err(invalid_input(
             "Admin seeding requires single-user mode and SNATCH_RUST_API_DATABASE_WRITE=true",
         )
         .into());
     }
-    let cleanup_enabled = env_enabled("SNATCH_RUST_API_BOOK_CLEANUP");
-    let ai_enabled = env_enabled("SNATCH_RUST_API_AI_WORKER");
-    let outbound_enabled = env_enabled("SNATCH_RUST_API_OUTBOUND_WORKER");
-    let rss_enabled = env_enabled("SNATCH_RUST_API_RSS_WORKER");
-    let ingestion_enabled = env_enabled("SNATCH_RUST_API_INGESTION_WORKER");
     if ingestion_enabled && !write {
         return Err(invalid_input(
             "Article ingestion requires SNATCH_RUST_API_DATABASE_WRITE=true",
         )
         .into());
     }
-    let ingestion_browser = env::var_os("SNATCH_RUST_API_CHROMIUM").map(PathBuf::from);
     if let Some(executable) = &ingestion_browser {
         if !cfg!(target_os = "linux") || !ingestion_enabled {
             return Err(invalid_input(
@@ -212,8 +241,6 @@ async fn run() -> MainResult<()> {
         )
         .into());
     }
-    let storage_dir = env::var_os("SNATCH_RUST_API_STORAGE_DIR");
-    let ebook_enabled = env_enabled("SNATCH_RUST_API_EBOOK_WORKER");
     if ebook_enabled && (!write || storage_dir.is_none()) {
         return Err(invalid_input(
             "Ebook background work requires SNATCH_RUST_API_DATABASE_WRITE=true and SNATCH_RUST_API_STORAGE_DIR",
@@ -226,10 +253,10 @@ async fn run() -> MainResult<()> {
         )
         .into());
     }
-    let auth = open_auth(Some(&root), config, write)?;
+    let auth = open_auth(database.as_deref(), Some(&root), config, write)?;
     let book_storage = storage_dir
         .map(|path| -> MainResult<_> {
-            let path = PathBuf::from(path).canonicalize()?;
+            let path = path.canonicalize()?;
             let books = path.join("books");
             if path.starts_with(&root) || root.starts_with(&books) {
                 return Err(invalid_input("Book storage must be outside the Reader root").into());
@@ -250,14 +277,15 @@ async fn run() -> MainResult<()> {
                 &env::var("ADMIN_PASSWORD").unwrap_or_default(),
             )?;
     }
-    let email_domain = env::var("INBOUND_EMAIL_DOMAIN").ok();
-    let cloudflare_secret = env::var("CLOUDFLARE_EMAIL_WEBHOOK_SECRET").ok();
-    let mailgun_key = env::var("MAILGUN_SIGNING_KEY").ok();
-    let email = email::EmailConfig::new(
-        email_domain.as_deref(),
-        cloudflare_secret.as_deref(),
-        mailgun_key.as_deref(),
-    );
+    let email = if local_only {
+        email::EmailConfig::new(None, None, None)
+    } else {
+        email::EmailConfig::new(
+            env::var("INBOUND_EMAIL_DOMAIN").ok().as_deref(),
+            env::var("CLOUDFLARE_EMAIL_WEBHOOK_SECRET").ok().as_deref(),
+            env::var("MAILGUN_SIGNING_KEY").ok().as_deref(),
+        )
+    };
     let ai_conn = ai_enabled
         .then(|| {
             auth.as_ref()
@@ -332,12 +360,13 @@ async fn run() -> MainResult<()> {
     let (stop_ingestion, ingestion_stop) = mpsc::channel();
     let ingestion_worker = ingestion_conn.map(|conn| {
         tokio::task::spawn_blocking(move || {
-            ingestion_worker::run(
-                conn,
-                address.port(),
-                ingestion_browser.as_deref(),
-                ingestion_stop,
-            )
+            use ingestion_worker::BrowserMode;
+            let browser = match ingestion_browser.as_deref() {
+                Some(path) => BrowserMode::Chromium(path),
+                None if local_only => BrowserMode::Disabled,
+                None => BrowserMode::ExternalWorker,
+            };
+            ingestion_worker::run(conn, address.port(), browser, ingestion_stop)
         })
     });
     let (stop_ebook, ebook_stop) = mpsc::channel();
@@ -345,7 +374,7 @@ async fn run() -> MainResult<()> {
         let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || ebook_worker::run(conn, &storage, ebook_stop, runtime))
     });
-    let app = http::app(root, auth, address.port(), email, book_storage);
+    let app = http::app(root, auth, address.port(), email, book_storage, local_only);
     println!("Snatch Rust API listening on http://{}", address);
     let server = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
