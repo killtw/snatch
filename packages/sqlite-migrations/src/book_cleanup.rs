@@ -1,10 +1,7 @@
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
-use serde::{Deserialize, Serialize};
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%f000Z', 'now')";
 
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct Lease {
     pub tenant_id: String,
     pub id: String,

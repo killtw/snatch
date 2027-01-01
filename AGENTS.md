@@ -8,14 +8,15 @@ Run `devbox install` and enter `devbox shell`. Then run `pnpm install --frozen-l
 `devbox.json` provides Node 24, pnpm, and poppler-utils (pdftotext).
 Never hardcode `/nix/store/...` paths. Docker is separate and required for Compose.
 
-Before running tsc or tsx in `@snatch/api`, run `pnpm --filter @snatch/ingest build`.
-Ingest exports JavaScript and declarations from dist. Without them, API typecheck fails with TS2307.
-Root `pnpm typecheck` and `pnpm test` already build ingest first.
+Run `pnpm build:rust-api` before standalone API contracts. From the repository root run
+`SNATCH_RUST_API_BINARY="$PWD/apps/api-rust/target/release/snatch-api" node --test scripts/test/*.test.mjs`.
+In the pinned legacy CI checkout, build `@snatch/ingest` before running API tsc or tsx.
 
 ## SQLite
 
-Use Node 24 built-in `node:sqlite`. Isolate tests with `:memory:` or a temporary file.
-The API and create-user use `DATABASE_PATH` or `STORAGE_DIR/snatch.db`. Use the transaction helper
+Use Rust SQLite in the API and Node 24 built-in `node:sqlite` in test tools and the importer.
+Isolate tests with `:memory:` or a temporary file. The API and create-user use
+`SNATCH_RUST_API_DATABASE_PATH`. Use the transaction helper
 for read-modify-write operations. Keep network calls outside transactions. Only the offline
 importer uses the development dependency `pg`. Run it against synthetic fixtures in tests.
 
@@ -24,12 +25,11 @@ importer uses the development dependency `pg`. Run it against synthetic fixtures
 Before editing `apps/web`, read `DESIGN.md` and `.agents/skills/snatch-design-system/SKILL.md`.
 Use the shared design tokens and inspect desktop and mobile Chromium screenshots after UI changes.
 
-- `packages/ingest` fetches pages and extracts articles. Tests live in `packages/ingest/test`.
-- `apps/api` serves HTTP requests and runs background jobs. See `apps/api/test`.
-- Node, Rust, and the offline importer share the SQL in `packages/sqlite-migrations/migrations`.
+- `packages/article-extractor` provides article extraction, feed parsing and transport.
+- `apps/api-rust` serves HTTP requests and runs background jobs, including isolated Chromium.
+- Rust and the offline importer share the SQL in `packages/sqlite-migrations/migrations`.
 - `apps/web` contains the reader UI and Chromium tests in `apps/web/test`.
 - `scripts/smoke.mjs` checks article ingestion, metadata filtering, and feeds through HTTP inside the disposable app container.
-- `deploy/browser.mjs` launches the Playwright Chromium server for browser rendering.
 - `examples/cloudflare-email-worker` forwards newsletters to the email webhook. See `index.test.js` there.
 
 ## Before committing

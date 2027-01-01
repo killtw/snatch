@@ -4,12 +4,6 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-[lib]
-crate-type = ["rlib", "cdylib"]
-
-[features]
-node = ["dep:napi", "dep:napi-derive", "dep:napi-build"]
-
 [dependencies]
 ammonia = "4.2.8"
 async-compression = { version = "0.4", features = ["tokio", "brotli", "gzip", "zlib"] }
@@ -20,16 +14,11 @@ html5ever = "0.40"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-napi = { version = "3.18.0", default-features = false, features = ["napi4", "tokio_rt"], optional = true }
-napi-derive = { version = "3.9.0", optional = true }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 url = "2.5.8"
 xmlparser = "0.13.6"
-
-[build-dependencies]
-napi-build = { version = "2", optional = true }
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }

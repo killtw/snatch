@@ -14,6 +14,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Isolate the last dual-backend revision for compatibility tests
+        uses: actions/checkout@v4
+        with:
+          ref: 6805a140b921d15cd9e7f74c01f029a0cea4060d
+          path: node-baseline
+          persist-credentials: false
+      - run: mv node-baseline "$RUNNER_TEMP/node-baseline"
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -22,23 +29,32 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: sudo apt-get update && sudo apt-get install -y poppler-utils libssl-dev pkg-config
       - run: pnpm verify
-      - name: Verify the opt-in Rust HTTP API
+      - name: Verify the Rust API and standalone contracts
         run: |
           cargo fmt --manifest-path apps/api-rust/Cargo.toml -- --check
           cargo clippy --locked --manifest-path apps/api-rust/Cargo.toml --all-targets -- -D warnings
           cargo test --locked --manifest-path apps/api-rust/Cargo.toml
           pnpm build:rust-api
           SNATCH_RUST_API_BINARY="$PWD/apps/api-rust/target/release/snatch-api" \
-            pnpm --filter @snatch/api exec tsx --test test/http.test.ts
+            node --test scripts/test/*.test.mjs
+      - name: Test the current binary against the pinned Node API
+        run: |
+          export SNATCH_RUST_API_BINARY="$PWD/apps/api-rust/target/release/snatch-api"
+          legacy="$RUNNER_TEMP/node-baseline"
+          pnpm -C "$legacy" install --frozen-lockfile
+          pnpm -C "$legacy" --filter @snatch/ingest build
+          pnpm -C "$legacy" --filter @snatch/api build
+          pnpm -C "$legacy" --filter @snatch/api exec tsx --test test/http.test.ts
+          SNATCH_NODE_BASELINE="$legacy" node --test scripts/compat/node-reopen.mjs
       - name: Verify isolated Chromium, smoke test Rust and benchmark both APIs
         id: api-benchmark
         shell: bash
         timeout-minutes: 40
         run: |
           test "$(uname -s)" = Linux
-          PLAYWRIGHT_BROWSERS_PATH=0 pnpm --filter @snatch/ingest exec playwright-core install --with-deps --no-shell chromium
+          PLAYWRIGHT_BROWSERS_PATH=0 pnpm --filter @snatch/web exec playwright-core install --with-deps --no-shell chromium
           export PLAYWRIGHT_BROWSERS_PATH=0
-          SNATCH_TEST_CHROMIUM="$(pnpm --silent --filter @snatch/ingest exec node -p 'require("playwright-core").chromium.executablePath()')"
+          SNATCH_TEST_CHROMIUM="$(pnpm --silent --filter @snatch/web exec node -p 'require("playwright-core").chromium.executablePath()')"
           test -x "$SNATCH_TEST_CHROMIUM"
           export SNATCH_TEST_CHROMIUM
           artifact=$(cargo test --locked --manifest-path apps/api-rust/Cargo.toml --test chromium --no-run --message-format=json |
@@ -62,7 +78,7 @@ jobs:
           sudo apparmor_parser -a "$profile"
           trap 'sudo apparmor_parser -R "$profile"' EXIT
           "$test_bin" --ignored
-          SNATCH_RUST_API_BINARY="$api_bin" pnpm --filter @snatch/api exec tsx --test \
+          SNATCH_RUST_API_BINARY="$api_bin" pnpm -C "$RUNNER_TEMP/node-baseline" --filter @snatch/api exec tsx --test \
             --test-name-pattern='renders dynamic articles through isolated Chromium' test/worker.test.ts
           (
             smoke_dir=$(mktemp -d "$RUNNER_TEMP/snatch-rust-smoke.XXXXXX")
@@ -109,7 +125,7 @@ jobs:
           for round in {1..5}; do
             status=0
             env -i PATH="$PATH" TMPDIR="$RUNNER_TEMP" SNATCH_TEST_CHROMIUM="$SNATCH_TEST_CHROMIUM" \
-              node scripts/benchmark.mjs --node > "$results/node-$round.json" || status=1
+              node "$RUNNER_TEMP/node-baseline/scripts/benchmark.mjs" --node > "$results/node-$round.json" || status=1
             env -i PATH="$PATH" TMPDIR="$RUNNER_TEMP" SNATCH_TEST_CHROMIUM="$SNATCH_TEST_CHROMIUM" \
               SNATCH_RUST_API_BINARY="$api_bin" node scripts/benchmark.mjs > "$results/rust-$round.json" || status=1
             for backend in node rust; do
@@ -136,47 +152,12 @@ jobs:
           name: snatch-api-benchmark
           if-no-files-found: error
           path: ${{ runner.temp }}/snatch-api-benchmark/
-      - run: pnpm build:rust-migrations
-      - name: Verify SQLite migrations across Rust and Node
-        run: |
-          SNATCH_RUST_API_BINARY="$PWD/apps/api-rust/target/release/snatch-api" \
-          SNATCH_TEST_RUST_MIGRATIONS="$PWD/packages/sqlite-migrations/target/release/snatch-sqlite-migrations" \
-            pnpm --filter @snatch/api exec tsx --test test/sqlite-migrations.test.ts
-      - name: Verify the Rust article ingestion worker
-        run: |
-          SNATCH_RUST_API_BINARY="$PWD/apps/api-rust/target/release/snatch-api" \
-          SNATCH_TEST_RUST_INGESTION_WORKER="$PWD/packages/sqlite-migrations/target/release/snatch-ingestion-worker" \
-            pnpm --filter @snatch/api exec tsx --test test/api.test.ts test/worker.test.ts
-      - name: Verify the Rust RSS polling worker
-        run: |
-          SNATCH_TEST_RUST_RSS_WORKER="$PWD/packages/sqlite-migrations/target/release/snatch-rss-worker" \
-            pnpm --filter @snatch/api exec tsx --test test/feeds.test.ts
-      - name: Verify the Rust outbound webhook worker
-        run: |
-          SNATCH_TEST_RUST_OUTBOUND_WORKER="$PWD/packages/sqlite-migrations/target/release/snatch-outbound-worker" \
-            pnpm --filter @snatch/api exec tsx --test test/outbound.test.ts
-      - name: Verify the Rust AI worker and Node lease interoperability
-        run: |
-          SNATCH_TEST_RUST_AI_WORKER="$PWD/packages/sqlite-migrations/target/release/snatch-ai-worker" \
-            pnpm --filter @snatch/api exec tsx --test test/ai.test.ts
-      - name: Verify the Rust ebook worker and Node lease interoperability
-        run: |
-          SNATCH_TEST_RUST_EBOOK_WORKER="$PWD/packages/sqlite-migrations/target/release/snatch-ebook-worker" \
-            pnpm --filter @snatch/api exec tsx --test test/books.test.ts
-      - name: Verify the Rust book cleanup worker and Node lease interoperability
-        run: |
-          SNATCH_TEST_RUST_BOOK_CLEANUP_WORKER="$PWD/packages/sqlite-migrations/target/release/snatch-book-cleanup-worker" \
-            pnpm --filter @snatch/api exec tsx --test test/books.test.ts test/mcp.test.ts
+      - name: Test Rust SQLite migrations and worker queues
+        working-directory: packages/sqlite-migrations
+        run: cargo test --locked
       - name: Test Rust article extraction, feed parsing and transport
         working-directory: packages/article-extractor
         run: cargo test --locked
-      - run: pnpm build:rust-extractor
-      - name: Verify the test-only Rust Node-API module
-        env:
-          SNATCH_TEST_RUST_ADDON: ${{ github.workspace }}/packages/article-extractor/target/release/snatch_article.node
-        run: |
-          pnpm --filter @snatch/ingest test
-          pnpm --filter @snatch/api exec tsx --test test/feed-xml.test.ts
       - run: pnpm --filter @snatch/web exec playwright-core install --with-deps --only-shell chromium
       - run: pnpm --filter @snatch/web test:browser
       - name: Verify the built reader against the Rust API in Chromium
@@ -192,49 +173,17 @@ jobs:
           target: offline-importer
           cache-from: type=gha,scope=offline-importer-amd64
           cache-to: type=gha,mode=max,scope=offline-importer-amd64
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          target: app
-          tags: snatch-app:latest
-          load: true
-          cache-from: type=gha,scope=app-amd64
-          cache-to: type=gha,mode=max,scope=app-amd64
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          target: browser
-          tags: snatch-browser:latest
-          load: true
-          cache-from: type=gha,scope=browser-amd64
-          cache-to: type=gha,mode=max,scope=browser-amd64
-      - name: Record local image sizes
-        run: |
-          docker image inspect --format '{{index .RepoTags 0}} ({{.Os}}/{{.Architecture}}) {{.Size}} bytes' \
-            snatch-app:latest snatch-browser:latest >> "$GITHUB_STEP_SUMMARY"
-      - name: Run the two-service reading loop
-        shell: bash
-        env:
-          COMPOSE_PROJECT_NAME: snatch
-          SINGLE_USER_MODE: 'false'
-          ALLOW_SIGNUP: 'true'
-          ALLOW_PRIVATE_FETCH: 'true'
-          ALLOW_PRIVATE_WEBHOOKS: 'true'
-        run: |
-          export APP_ENCRYPTION_KEY="$(openssl rand -base64 32)"
-          node_compose=(docker compose --env-file /dev/null -f compose.node.yaml)
-          "${node_compose[@]}" up -d --wait --no-build
-          for service in app browser; do
-            container=$("${node_compose[@]}" ps -q "$service")
-            expected=$(docker image inspect -f '{{.Id}}' "snatch-$service:latest")
-            test "$(docker inspect -f '{{.Image}}' "$container")" = "$expected"
-          done
-          curl --retry 30 --retry-all-errors --retry-delay 1 -fsS http://localhost:3000/api/auth/me > /dev/null
-          "${node_compose[@]}" exec -T app node --input-type=module < scripts/smoke.mjs
   rust-container:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Isolate the last dual-backend revision for compatibility tests
+        uses: actions/checkout@v4
+        with:
+          ref: 6805a140b921d15cd9e7f74c01f029a0cea4060d
+          path: node-baseline
+          persist-credentials: false
+      - run: mv node-baseline "$RUNNER_TEMP/node-baseline"
       - uses: docker/setup-buildx-action@v3
       - uses: docker/build-push-action@v6
         with:
@@ -359,7 +308,7 @@ jobs:
           APP_ENCRYPTION_KEY=$(openssl rand -base64 32)
           state=$(mktemp -d)
           export ADMIN_PASSWORD APP_ENCRYPTION_KEY SNATCH_RUST_SECCOMP_PROFILE="$state/seccomp.json"
-          node_compose=(docker compose --env-file /dev/null -p "$project" -f compose.node.yaml)
+          node_compose=(docker compose --env-file /dev/null -p "$project" -f "$RUNNER_TEMP/node-baseline/compose.node.yaml")
           rust_compose=(docker compose --env-file /dev/null -p "$project")
           restore_compose=("${node_compose[@]}" -f "$state/restore.yaml")
           archive_container="${project}-archive"

@@ -48,7 +48,6 @@ impl fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 #[derive(Debug)]
-#[cfg_attr(feature = "node", napi_derive::napi(object))]
 pub struct Feed {
     pub title_html: String,
     pub links: Vec<Link>,
@@ -57,21 +56,18 @@ pub struct Feed {
 }
 
 #[derive(Debug)]
-#[cfg_attr(feature = "node", napi_derive::napi(object))]
 pub struct Base {
     pub value: String,
     pub parent: Option<u32>,
 }
 
 #[derive(Debug)]
-#[cfg_attr(feature = "node", napi_derive::napi(object))]
 pub struct Link {
     pub value: String,
     pub base: Option<u32>,
 }
 
 #[derive(Debug)]
-#[cfg_attr(feature = "node", napi_derive::napi(object))]
 pub struct Entry {
     pub guid: String,
     pub use_guid_as_url: bool,
@@ -83,7 +79,6 @@ pub struct Entry {
 }
 
 #[derive(Debug)]
-#[cfg_attr(feature = "node", napi_derive::napi(object))]
 pub struct Outline {
     pub address: String,
     pub title: String,

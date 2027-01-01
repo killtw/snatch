@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFile, fork, spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { once } from 'node:events';
 import { constants } from 'node:fs';
 import { access, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { availableParallelism, loadavg, release, tmpdir } from 'node:os';
@@ -20,12 +19,11 @@ const pollIntervalMs = 50;
 const itemPage = '/items?location=feed&fields=summary&limit=100';
 const { values } = parseArgs({
   options: {
-    node: { type: 'boolean' },
     'feeds-only': { type: 'boolean', default: false },
     'rss-multi-host': { type: 'boolean', default: false },
   },
 });
-const { node: nodeBackend, 'feeds-only': feedsOnly, 'rss-multi-host': multiHost } = values;
+const { 'feeds-only': feedsOnly, 'rss-multi-host': multiHost } = values;
 const feedDelayMs = multiHost ? 80 : 0;
 
 async function parallel(tasks, run) {
@@ -53,14 +51,8 @@ function trackChild(name, child, children, run) {
       resolve(code === 0 ? undefined : error);
     });
   });
-  children.push({ name, child, exited });
+  children.push({ child, exited });
   return child;
-}
-
-function startChild(name, env, children, run) {
-  return trackChild(name, fork(new URL('./benchmark-service.mjs', import.meta.url), [name], {
-    env, execArgv: [], stdio: ['ignore', 'ignore', 'inherit', 'ipc'], cwd: env.TMPDIR, detached: true,
-  }), children, run);
 }
 
 async function startRust(binary, chromium, env, children, run) {
@@ -111,7 +103,7 @@ function killGroup(pid, signal) {
   }
 }
 
-async function closeChild({ name, child, exited }, chromiumPid) {
+async function closeChild({ child, exited }) {
   const grace = new AbortController();
   try {
     child.kill('SIGTERM');
@@ -125,9 +117,7 @@ async function closeChild({ name, child, exited }, chromiumPid) {
     if (error) throw error;
   } finally {
     grace.abort();
-    // Playwright creates a separate process group for Chromium.
-    killGroup(chromiumPid, 'SIGKILL');
-    if (name === 'rust') killGroup(child.pid, 'SIGKILL');
+    killGroup(child.pid, 'SIGKILL');
   }
 }
 
@@ -353,14 +343,12 @@ async function main() {
     scenes: [],
   };
   const chromium = process.env.SNATCH_TEST_CHROMIUM;
-  const rssLimit = process.env.SNATCH_RSS_CONCURRENCY;
-  report.backend = nodeBackend ? 'node' : 'rust';
-  report.chromiumMode = nodeBackend ? 'playwright-server' : feedsOnly ? 'none' : 'isolated-per-job';
-  report.extractor = nodeBackend ? 'typescript' : 'rust';
+  report.backend = 'rust';
+  report.chromiumMode = feedsOnly ? 'none' : 'isolated-per-job';
+  report.extractor = 'rust';
   const children = [];
   let fixture;
   let db;
-  let chromiumPid;
   try {
     const profile = join(directory, 'profile');
     await Promise.all([mkdir(profile), mkdir(join(directory, 'web'))]);
@@ -370,46 +358,22 @@ async function main() {
       XDG_CONFIG_HOME: profile, XDG_CACHE_HOME: profile, XDG_DATA_HOME: profile,
     };
     const databasePath = join(directory, 'snatch.db');
-    let port;
-    let pids;
-    if (!nodeBackend) {
-      if (!feedsOnly) {
-        assert.equal(process.platform, 'linux', 'The isolated Rust browser requires Linux. Use --feeds-only on macOS');
-        assert.ok(chromium && isAbsolute(chromium), 'Set SNATCH_TEST_CHROMIUM to an absolute Chromium path');
-      }
-      const rustBinary = process.env.SNATCH_RUST_API_BINARY ??
-        fileURLToPath(new URL('../apps/api-rust/target/release/snatch-api', import.meta.url));
-      assert.ok(isAbsolute(rustBinary), 'Set SNATCH_RUST_API_BINARY to an absolute API binary path');
-      try {
-        await access(rustBinary, constants.X_OK);
-      } catch {
-        throw new Error('Run pnpm build:rust-api or set SNATCH_RUST_API_BINARY to an executable API binary');
-      }
-      const rust = await startRust(rustBinary, chromium, env, children, run);
-      port = rust.port;
-      pids = { appPid: rust.app.pid };
-      Object.assign(report, { feedParser: 'rust', transport: 'rust', rssConcurrency: 1, rssHostConcurrency: 1 });
-    } else {
-      const browser = startChild('browser', {
-        ...env, PLAYWRIGHT_BROWSERS_PATH: '0', ...(chromium !== undefined && { SNATCH_TEST_CHROMIUM: chromium }),
-      }, children, run);
-      const startup = { signal: AbortSignal.any([run.signal, AbortSignal.timeout(30_000)]) };
-      const [browserInfo] = await once(browser, 'message', startup);
-      chromiumPid = browserInfo.chromiumPid;
-      const app = startChild('app', {
-        ...env, STORAGE_DIR: directory,
-        ...(rssLimit !== undefined && { SNATCH_RSS_CONCURRENCY: rssLimit }),
-        BROWSER_URL: browserInfo.endpoint, ALLOW_PRIVATE_FETCH: 'true',
-      }, children, run);
-      const [appInfo] = await once(app, 'message', { signal: AbortSignal.any([run.signal, AbortSignal.timeout(30_000)]) });
-      port = appInfo.port;
-      pids = { appPid: app.pid, browserPid: browser.pid, chromiumPid };
-      Object.assign(report, {
-        feedParser: 'typescript', transport: 'typescript',
-        rssConcurrency: appInfo.rss, rssHostConcurrency: appInfo.rssHostConcurrency,
-      });
+    if (!feedsOnly) {
+      assert.equal(process.platform, 'linux', 'The isolated Rust browser requires Linux. Use --feeds-only on macOS');
+      assert.ok(chromium && isAbsolute(chromium), 'Set SNATCH_TEST_CHROMIUM to an absolute Chromium path');
     }
-    const api = client('http://127.0.0.1:' + port);
+    const rustBinary = process.env.SNATCH_RUST_API_BINARY ??
+      fileURLToPath(new URL('../apps/api-rust/target/release/snatch-api', import.meta.url));
+    assert.ok(isAbsolute(rustBinary), 'Set SNATCH_RUST_API_BINARY to an absolute API binary path');
+    try {
+      await access(rustBinary, constants.X_OK);
+    } catch {
+      throw new Error('Run pnpm build:rust-api or set SNATCH_RUST_API_BINARY to an executable API binary');
+    }
+    const rust = await startRust(rustBinary, chromium, env, children, run);
+    const pids = { appPid: rust.app.pid };
+    Object.assign(report, { feedParser: 'rust', transport: 'rust', rssConcurrency: 1, rssHostConcurrency: 1 });
+    const api = client('http://127.0.0.1:' + rust.port);
     await api('/auth/signup', {
       method: 'POST', body: { email: 'benchmark@example.invalid', password: randomUUID() },
       signal: AbortSignal.any([run.signal, AbortSignal.timeout(10_000)]),
@@ -423,7 +387,7 @@ async function main() {
     const cleanup = [];
     for (const child of children.reverse()) {
       try {
-        await closeChild(child, child.name === 'browser' ? chromiumPid : undefined);
+        await closeChild(child);
       } catch (error) {
         cleanup.push(error.message);
       }

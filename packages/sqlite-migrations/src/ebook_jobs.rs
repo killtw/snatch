@@ -1,22 +1,16 @@
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 const MAX_ATTEMPTS: i64 = 3;
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%f000Z', 'now')";
 
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct Lease {
     pub tenant_id: String,
     pub item_id: String,
     pub token: String,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct Claim {
-    #[serde(flatten)]
     pub lease: Lease,
     pub kind: String,
     pub page_count: Option<i64>,
@@ -24,8 +18,6 @@ pub struct Claim {
     pub should_extract: bool,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct Output {
     pub title: Option<String>,
     pub author: Option<String>,

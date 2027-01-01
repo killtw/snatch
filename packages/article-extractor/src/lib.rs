@@ -11,23 +11,18 @@ pub mod feed_html;
 pub mod feed_xml;
 pub mod transport;
 
-#[cfg(all(feature = "node", not(test)))]
-mod node;
-
 pub const DOCUMENT_LIMIT: usize = 5 * 1024 * 1024;
 const MAX_ELEMENTS: usize = 35_000;
 const MAX_DEPTH: usize = 80;
 const MIN_ARTICLE_CHARACTERS: usize = 200;
 
 #[derive(Debug, Default)]
-#[cfg_attr(feature = "node", napi_derive::napi(object))]
 pub struct Article {
     pub title: String,
     pub content: Option<Content>,
 }
 
 #[derive(Debug)]
-#[cfg_attr(feature = "node", napi_derive::napi(object))]
 pub struct Content {
     pub html: String,
     pub markdown: String,

@@ -6,14 +6,12 @@
     "build": "pnpm -r build",
     "build:rust-api": "cargo build --locked --release --manifest-path apps/api-rust/Cargo.toml",
     "dev:rust-api": "cargo run --locked --manifest-path apps/api-rust/Cargo.toml",
-    "build:rust-extractor": "sh packages/article-extractor/build-node.sh",
     "build:rust-migrations": "cargo build --locked --release --manifest-path packages/sqlite-migrations/Cargo.toml",
     "benchmark": "node scripts/benchmark.mjs",
-    "benchmark:node": "pnpm --filter @snatch/ingest build >&2 && pnpm --filter @snatch/api build >&2 && node scripts/benchmark.mjs --node",
-    "verify": "pnpm typecheck && pnpm lint && pnpm -r test && pnpm --filter './apps/*' build",
-    "typecheck": "pnpm --filter @snatch/ingest build && pnpm -r typecheck",
+    "verify": "pnpm typecheck && pnpm lint && pnpm test && pnpm build",
+    "typecheck": "pnpm -r typecheck",
     "lint": "oxlint --deny-warnings apps packages deploy scripts",
-    "test": "pnpm --filter @snatch/ingest build && pnpm -r test"
+    "test": "pnpm -r test"
   },
   "devDependencies": {"oxlint": "1.98.0"}
 }

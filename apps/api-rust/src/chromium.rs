@@ -117,6 +117,10 @@ impl Chromium {
                 "--no-startup-window",
                 "--no-first-run",
                 "--no-default-browser-check",
+                "--disable-default-apps",
+                "--disable-extensions",
+                "--disable-component-extensions-with-background-pages",
+                "--disable-features=SpareRendererForSitePerProcess",
                 "--no-proxy-server",
                 "--disable-dev-shm-usage",
             ])
