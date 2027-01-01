@@ -70,11 +70,11 @@ done
 
 跑完後，將目前目錄 `.` 傳給摘要工具。用同一次執行的 Node 和 Rust 數據比較兩版，並以 `combined` 檢查包含瀏覽器的資源開銷。摘要並列[遷移期間的資源預算](#遷移期間的資源預算)和兩版中位數。Phase 0 預算來自 macOS arm64，CI 在 Linux hosted runner 執行，硬體和行程取樣方式不同。預算供人工參考。Workflow 以正確性為通過條件。
 
-## Phase 6l 原生 Rust API 實測
+## Phase 6l 六個場景的實測結果
 
 在同一台 Ubuntu runner 交替執行 Node 與 Rust，各跑五輪。六個場景每輪成功率均為 100%。表內數字為五輪中位數，P95 先在每輪計算。時間單位為 ms，峰值 RSS 單位為 MiB。App CPU 只計入應用程式，合計 RSS 包含瀏覽器相關程序。[#83 執行紀錄與原始報告](https://github.com/killtw/snatch/actions/runs/53084701633)
 
-| 場景 | 後端 | 耗時 | App CPU | App RSS | 合計 RSS | API P95 | 佇列 P95 |
+| 場景 | 後端 | 耗時 (ms) | App CPU (ms) | App RSS (MiB) | 合計 RSS (MiB) | API P95 (ms) | 佇列 P95 (ms) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | idle | node | 5006.00 | 10.00 | 245.51 | 976.54 | 5.28 | N/A |
 | idle | rust | 5003.39 | 10.00 | 21.36 | 21.36 | 2.78 | N/A |
@@ -89,11 +89,13 @@ done
 | concurrent-reads | node | 297.22 | 400.00 | 504.16 | 1302.62 | 15.59 | N/A |
 | concurrent-reads | rust | 148.35 | 230.00 | 37.88 | 37.88 | 8.46 | N/A |
 
-120 篇批次全文擷取的佇列 P95 從 Node 的 8.23 秒降至 Rust 的 1.33 秒，同場景的 API P95 則升至 95.51 ms。Rust 在 304 更新和動態頁面花費較長時間。解讀這兩項時，需考慮 Rust 逐一輪詢訂閱，且每次動態擷取都啟動獨立瀏覽器。
+批次擷取 120 篇全文時，Rust 較快完成佇列工作，佇列 P95 從 Node 的 8.23 秒降至 1.33 秒。送出擷取要求的 API P95 從 23.88 ms 升至 95.51 ms，約為 Node 的 4 倍。動態頁面新增連結的 API P95 也從 13.86 ms 升至 71.00 ms。這兩個場景的 API 計時只涵蓋送出工作的 POST 請求，讀取結果的驗證時間另計。定位延遲來源還需要量測請求處理各階段的耗時。
 
-對照 Phase 0 的 macOS 參考預算，Rust 超出兩項。動態頁面合計峰值 RSS 為 1311.05 MiB，預算為 820 MiB。並行閱讀 API P95 為 8.46 ms，預算為 7 ms。其餘四項在預算內。
+Rust 在 304 更新和動態頁面花費較長時間。解讀這兩項時，需考慮 Rust RSS 使用序列輪詢，且每次動態擷取都啟動獨立瀏覽器。
 
-移除 Chromium 啟動頁前後，Rust 動態頁面合計峰值 RSS 中位數從 1462.34 降至 1311.05 MiB，降幅 10.3%。兩次 CI 使用不同執行環境，Rust 耗時從 9.18 秒降至 4.78 秒，Node 同期也從 3.43 秒降至 2.62 秒。跨次耗時差包含 runner 差異。[#82 啟動頁調整前的報告](https://github.com/killtw/snatch/actions/runs/53084395513)
+對照 Phase 0 的六項 macOS 參考預算，Rust 有四項達標，Node 有兩項達標。兩版都超出動態頁面合計峰值 RSS（820 MiB）和並行閱讀 API P95（7 ms）的預算。Node 另有批次全文擷取的 App CPU 時間和佇列 P95 超出預算。
+
+比較移除 Chromium 啟動頁前後的兩次 CI，runner 環境與取樣時點都可能影響峰值 RSS 和耗時。Rust 動態頁面合計峰值 RSS 中位數從 1462.34 降至 1311.05 MiB，降幅 10.3%。Rust 耗時從 9.18 秒降至 4.78 秒，Node 同期也從 3.43 秒降至 2.62 秒。[#82 啟動頁調整前的報告](https://github.com/killtw/snatch/actions/runs/53084395513)
 
 ## Node.js 基準結果
 
