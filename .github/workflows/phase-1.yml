@@ -44,8 +44,17 @@ jobs:
           pnpm -C "$legacy" install --frozen-lockfile
           pnpm -C "$legacy" --filter @snatch/ingest build
           pnpm -C "$legacy" --filter @snatch/api build
-          pnpm -C "$legacy" --filter @snatch/api exec tsx --test test/http.test.ts
+          # The pinned queue handoff tests use the next request as a completion barrier.
+          cat > "$RUNNER_TEMP/serial-api" <<EOF
+          #!/bin/sh
+          export SNATCH_RSS_CONCURRENCY=1 SNATCH_INGESTION_CONCURRENCY=1
+          exec "$SNATCH_RUST_API_BINARY" "\$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/serial-api"
+          SNATCH_RUST_API_BINARY="$RUNNER_TEMP/serial-api" pnpm -C "$legacy" --filter @snatch/api exec tsx --test test/http.test.ts
           SNATCH_NODE_BASELINE="$legacy" node --test scripts/compat/node-reopen.mjs
+      - name: Check concurrent RSS and article requests
+        run: node scripts/benchmark.mjs --static-only --rss-multi-host
       - name: Verify isolated Chromium, smoke test Rust and benchmark both APIs
         id: api-benchmark
         shell: bash
