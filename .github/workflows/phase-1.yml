@@ -29,6 +29,8 @@ jobs:
           cargo test --locked --manifest-path apps/api-rust/Cargo.toml
           pnpm build:rust-api
           SNATCH_RUST_API_BINARY="$PWD/apps/api-rust/target/release/snatch-api" \
+            node --test scripts/test/rust-api-migrate.test.mjs
+          SNATCH_RUST_API_BINARY="$PWD/apps/api-rust/target/release/snatch-api" \
             pnpm --filter @snatch/api exec tsx --test test/http.test.ts
       - name: Verify isolated Chromium, smoke test Rust and benchmark both APIs
         id: api-benchmark
