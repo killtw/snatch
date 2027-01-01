@@ -41,7 +41,15 @@ runner 在 loopback 隨機連接埠啟動 HTTP fixture、API 和 Playwright Chro
 
 ## Phase 6d 原生 Rust API 比對
 
-在 GitHub Actions 的 `Core reader` workflow 選擇同一次執行，下載 `snatch-api-benchmark` artifact。`runner.json` 記錄 commit SHA、runner image、Chromium 和 Rust 工具鏈版本。`node-1.json` 到 `node-5.json` 與 `rust-1.json` 到 `rust-5.json` 包含每輪的 `backend`、`chromiumMode`、起始負載和各場景數據。基準失敗時，workflow 仍上傳已產生的報告。
+在 GitHub Actions 的 `Core reader` workflow 查看 `verify` job summary，或下載同一次執行的 `snatch-api-benchmark` artifact。Artifact 的 `summary.md` 與 job summary 的基準摘要相同。`runner.json` 記錄 commit SHA、runner image、Chromium 和 Rust 工具鏈版本。`node-1.json` 到 `node-5.json` 與 `rust-1.json` 到 `rust-5.json` 包含每輪的 `backend`、`chromiumMode`、起始負載和各場景數據。基準失敗時，workflow 仍上傳已產生的報告。
+
+使用 Node.js 24 從報告目錄重新產生摘要。此指令只讀 JSON。
+
+```sh
+node scripts/benchmark-summary.mjs /path/to/snatch-api-benchmark > summary.md
+```
+
+摘要要求兩版各五份報告都通過六個場景的驗證。報告缺漏、無效或失敗時，摘要會列出問題檔名並以狀態碼 1 結束。有效的摘要逐場景列出成功率、總時間、App CPU、App 與合計峰值 RSS，以及適用的 API 和佇列 P95。每個數值是五輪的中位數，括號列最小值和最大值。P95 先在各輪計算，再彙總五輪。
 
 Ubuntu runner 重用 #75 的 release API 執行檔、完整 Chromium 和 AppArmor profile。依序執行 Node、Rust，再重複四次。每輪啟動同一組 loopback fixtures，並建立獨立的暫存 SQLite 和合成帳號。Node 以 production 模式執行既有的 TypeScript 正文擷取、feed parser 和傳輸。Node RSS 預設使用全域 4、每主機 2 個並行名額，Rust RSS 使用序列輪詢。兩版各自的排程和退避時間包含在佇列延遲內。
 
@@ -60,7 +68,7 @@ for round in 1 2 3 4 5; do
 done
 ```
 
-先確認十份報告的 `ok` 為 `true`，且六個場景的 `successRate` 皆為 1。逐場景比較各版五輪的中位數和最小至最大值，以 `combined` 檢查含瀏覽器的資源開銷。這組結果比較同一 runner 上各 API 的部署方式，也包含 RSS 並行度與瀏覽器生命週期的差異。歷史 macOS 數字與預算來自另一個環境。GitHub hosted runner 的負載和資源取樣會變動，workflow 以正確性為通過條件。
+跑完後，將目前目錄 `.` 傳給摘要工具。用同一次執行的 Node 和 Rust 數據比較兩版，並以 `combined` 檢查包含瀏覽器的資源開銷。摘要並列[遷移期間的資源預算](#遷移期間的資源預算)和兩版中位數。Phase 0 預算來自 macOS arm64，CI 在 Linux hosted runner 執行，硬體和行程取樣方式不同。預算供人工參考。Workflow 以正確性為通過條件。
 
 ## Node.js 基準結果
 
@@ -121,7 +129,7 @@ docker image inspect snatch-benchmark-app snatch-benchmark-browser \
   --format '{{join .RepoTags ","}} {{.Os}}/{{.Architecture}} {{.Size}}'
 ```
 
-基準主機沒有 Docker，映像大小待量。GitHub Actions 的 Phase 1 工作流程會在建置後將兩個映像的大小寫入工作摘要。
+GitHub Actions 在建置後用 `docker image inspect` 將映像 tag、平台與 `.Size` 寫入 job summary。`verify` job 記錄 Node 的 `snatch-app:latest` 和 `snatch-browser:latest`。`rust-container` job 記錄 Rust 的 `snatch-rust-app:ci` 和 `snatch-rust-chromium:ci`。
 
 ## Phase 1 Rust 正文擷取
 
