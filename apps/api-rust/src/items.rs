@@ -343,10 +343,13 @@ pub(crate) fn trim_text(value: &str) -> &str {
 
 pub fn list(conn: &Connection, tenant_id: &str, query: ItemQuery) -> rusqlite::Result<Vec<Value>> {
     let projection = query.projection.sql();
+    let location_filter = match query.location.as_deref() {
+        Some("inbox") => "location IN ('inbox', 'feed') AND NOT is_read",
+        _ => "(?2 IS NULL OR location = ?2)",
+    };
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT {METADATA}, {projection} FROM items
-         WHERE tenant_id = ?1 AND (?2 IS NULL OR CASE WHEN ?2 = 'inbox'
-           THEN location IN ('inbox', 'feed') AND NOT is_read ELSE location = ?2 END)
+         WHERE tenant_id = ?1 AND {location_filter}
            AND (?3 IS NULL OR EXISTS (SELECT 1 FROM json_each(items.tags) WHERE value = ?3))
            AND (?4 IS NULL OR instr(lower(title), lower(?4)) > 0 OR instr(lower(url), lower(?4)) > 0 OR EXISTS (
              SELECT 1 FROM ebooks WHERE ebooks.tenant_id = items.tenant_id AND ebooks.item_id = items.id
