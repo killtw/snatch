@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, readdir, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { createServer, request, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -186,6 +186,101 @@ async function startNodeListener(t: TestContext, root: string, db: Database, con
   assert.ok(address && typeof address === 'object');
   return address.port;
 }
+
+test('Rust migrate creates a private database outside the checkout and the API opens it', { skip: !rustBinary, timeout: 15_000 }, async (t) => {
+  assert.ok(rustBinary);
+  const dir = await mkdtemp(join(tmpdir(), 'snatch-rust-migrate-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const root = await readerRoot(t);
+  const path = join(dir, 'reader.db');
+  const env = { SNATCH_RUST_API_DATABASE_PATH: path, SNATCH_WEB_ROOT: root };
+  const write = { SNATCH_RUST_API_DATABASE_WRITE: 'true' };
+  for (const settings of [env, write, { ...env, ...write, SNATCH_RUST_API_DATABASE_PATH: 'relative.db' }]) {
+    const result: SpawnSyncReturns<string> = spawnSync(rustBinary, ['migrate'], { cwd: dir, env: settings, encoding: 'utf8', timeout: 5_000 });
+    assert.equal(result.status, 1, result.stderr);
+  }
+  for (const settings of [env, { ...env, ...write }]) {
+    const result: SpawnSyncReturns<string> = spawnSync(rustBinary, [], { cwd: dir, env: settings, encoding: 'utf8', timeout: 5_000 });
+    assert.equal(result.status, 1, result.stderr);
+  }
+  assert.deepEqual(await readdir(dir), []);
+  const migrateEnv = { ...env, ...write, SNATCH_RUST_API_PORT: 'invalid' };
+  for (let run = 0; run < 2; run++) {
+    const result: SpawnSyncReturns<string> = spawnSync(rustBinary, ['migrate'], { cwd: dir, env: migrateEnv, encoding: 'utf8', timeout: 5_000 });
+    assert.equal(result.status, 0, result.stderr);
+  }
+  assert.deepEqual(await readdir(dir), ['reader.db']);
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  const rust = await startRustListener(t, root, env);
+  assert.equal((await getResponse(rust.port, '/api/health')).status, 200);
+});
+
+test('Rust migrate protects the Reader root and refuses to replace symlinks or non-SQLite files', { skip: !rustBinary, timeout: 15_000 }, async (t) => {
+  assert.ok(rustBinary);
+  const dir = await mkdtemp(join(tmpdir(), 'snatch-rust-migrate-paths-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const root = await readerRoot(t);
+  const readerAlias = join(dir, 'reader');
+  const link = join(dir, 'link.db');
+  const absent = join(dir, 'absent.db');
+  const other = join(dir, 'other.db');
+  await symlink(root, readerAlias);
+  await symlink(absent, link);
+  await writeFile(other, 'fixture bytes');
+  await writeFile(join(dir, 'orphan.db-wal'), 'fixture sidecar');
+  for (const path of [join(readerAlias, 'hidden.db'), link, other, join(dir, 'orphan.db')]) {
+    const result: SpawnSyncReturns<string> = spawnSync(rustBinary, ['migrate'], {
+      cwd: dir,
+      env: { SNATCH_WEB_ROOT: root, SNATCH_RUST_API_DATABASE_PATH: path, SNATCH_RUST_API_DATABASE_WRITE: 'true' },
+      encoding: 'utf8',
+      timeout: 5_000,
+    });
+    assert.equal(result.status, 1, result.stderr);
+  }
+  await assert.rejects(stat(join(root, 'hidden.db')), { code: 'ENOENT' });
+  await assert.rejects(stat(absent), { code: 'ENOENT' });
+  await assert.rejects(stat(join(dir, 'orphan.db')), { code: 'ENOENT' });
+  assert.equal(await readFile(join(dir, 'orphan.db-wal'), 'utf8'), 'fixture sidecar');
+  assert.equal(await readFile(other, 'utf8'), 'fixture bytes');
+});
+
+test('Rust migrate upgrades a Node baseline and rolls back all pending SQL on failure', { skip: !rustBinary, timeout: 15_000 }, async (t) => {
+  assert.ok(rustBinary);
+  const dir = await mkdtemp(join(tmpdir(), 'snatch-rust-migrate-legacy-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'legacy.db');
+  const baseline = await readFile(new URL('../migrations/001_baseline.sql', import.meta.url), 'utf8');
+  const db = new Database(path);
+  try {
+    db.sqlite.exec(baseline);
+    db.sqlite.exec("CREATE TABLE schema_migrations (name TEXT PRIMARY KEY NOT NULL); INSERT INTO schema_migrations VALUES ('001_baseline.sql'); INSERT INTO tenants VALUES ('reader'); INSERT INTO book_cleanup_jobs (tenant_id, item_id) VALUES ('reader', 'legacy-book'); ALTER TABLE book_cleanup_jobs ADD COLUMN lease_until TEXT");
+    const run = () => spawnSync(rustBinary, ['migrate'], {
+      cwd: dir,
+      env: { SNATCH_RUST_API_DATABASE_PATH: path, SNATCH_RUST_API_DATABASE_WRITE: 'true' },
+      encoding: 'utf8',
+      timeout: 5_000,
+    });
+    const failed = run();
+    assert.equal(failed.status, 1, failed.stderr);
+    assert.match(failed.stderr, /003_book_cleanup_lease[.]sql:.*duplicate column name: lease_until/);
+    assert.deepEqual((await db.query('SELECT name FROM schema_migrations')).rows, [{ name: '001_baseline.sql' }]);
+    await assert.rejects(db.query('SELECT cover_key FROM ebooks'), /no such column/);
+    await assert.rejects(db.query('SELECT lease_token FROM book_cleanup_jobs'), /no such column/);
+    db.sqlite.exec('ALTER TABLE book_cleanup_jobs DROP COLUMN lease_until');
+    const upgraded = run();
+    assert.equal(upgraded.status, 0, upgraded.stderr);
+    await migrate(db);
+    assert.deepEqual((await db.query('SELECT tenant_id, item_id, lease_token, lease_until FROM book_cleanup_jobs')).rows, [
+      { tenant_id: 'reader', item_id: 'legacy-book', lease_token: null, lease_until: null },
+    ]);
+    assert.deepEqual((await db.query('SELECT name FROM schema_migrations ORDER BY name')).rows, [
+      { name: '001_baseline.sql' }, { name: '002_ebook_cover_key.sql' }, { name: '003_book_cleanup_lease.sql' },
+    ]);
+    assert.deepEqual((await db.query('PRAGMA integrity_check')).rows, [{ integrity_check: 'ok' }]);
+  } finally {
+    await db.end();
+  }
+});
 
 test('Rust and Node agree on health and Reader HTTP behavior', { skip: !rustBinary, timeout: 10_000 }, async (t) => {
   const root = await readerRoot(t);

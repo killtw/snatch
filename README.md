@@ -132,7 +132,23 @@ With `SNATCH_RUST_API_DATABASE_PATH` unset, the entry point runs without a datab
 
 Outside Devbox, install OpenSSL development files and `pkg-config` before building. The Rust executable links to OpenSSL's `libcrypto`.
 
-### Try Rust SQLite migrations
+### Initialize or upgrade SQLite with the Rust API
+
+Run the built `snatch-api migrate` before starting the Rust API with a database. The executable includes the same ordered SQL files as the Node API and can run from any working directory without Node or the SQL files on disk.
+
+For a new installation, create a private storage directory owned by the API user. For an upgrade, stop the API and workers, back up the database, and use its existing path. Rehearse the upgrade on a copy first.
+
+```sh
+SNATCH_RUST_API_DATABASE_PATH=/absolute/path/to/storage/snatch.db \
+SNATCH_RUST_API_DATABASE_WRITE=true \
+  /absolute/path/to/snatch-api migrate
+```
+
+Use an absolute path in an existing directory outside the Reader root. If you set `SNATCH_WEB_ROOT` for the API, pass the same path to `migrate`. The command refuses database symlinks. It creates a private file for a new installation and never replaces an existing file. For an upgrade, all pending migrations commit together. You can rerun the command after success or after correcting a migration error.
+
+Start the API with the same database path. The server opens an existing database and does not run migrations. Set `SNATCH_RUST_API_DATABASE_WRITE=true` for the server only if it needs to accept writes.
+
+### Try the Rust SQLite migration runner with the Node API
 
 Run `pnpm build:rust-migrations` in Devbox with a stable Rust toolchain. Set `SNATCH_RUST_MIGRATIONS` to the absolute path of `packages/sqlite-migrations/target/release/snatch-sqlite-migrations` before starting the API or running `create-user`. The runner needs a file-backed database. The stock Compose image uses Node migrations. To opt in there, provide the executable for the container's platform and set the variable to its path inside the container.
 

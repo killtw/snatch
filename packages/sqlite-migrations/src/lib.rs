@@ -20,7 +20,11 @@ pub struct Migration<'a> {
 }
 
 pub fn open_database(path: &Path) -> rusqlite::Result<Connection> {
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    open_write_database(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+}
+
+fn open_write_database(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(path, flags)?;
     conn.busy_timeout(Duration::from_secs(5))?;
     conn.pragma_update(None, "foreign_keys", true)?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -50,8 +54,26 @@ pub fn open_read_only_database(path: &Path) -> rusqlite::Result<Connection> {
 pub fn migrate(
     path: &Path,
     migrations: &[Migration<'_>],
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = open_database(path)?;
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    apply_migrations(open_database(path)?, migrations)
+}
+
+/// Apply migrations to an existing file using its canonical parent directory.
+pub fn migrate_no_follow(
+    path: &Path,
+    migrations: &[Migration<'_>],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let conn = open_write_database(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    apply_migrations(conn, migrations)
+}
+
+fn apply_migrations(
+    mut conn: Connection,
+    migrations: &[Migration<'_>],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // The dedicated connection rolls back any open transaction when dropped.
     conn.execute_batch(
         "BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY NOT NULL)",

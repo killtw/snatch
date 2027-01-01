@@ -13,6 +13,7 @@ mod http;
 mod ingestion_worker;
 mod items;
 mod mcp;
+mod migration;
 mod outbound;
 mod rss;
 mod secrets;
@@ -130,10 +131,13 @@ async fn run() -> MainResult<()> {
     let write = env_enabled("SNATCH_RUST_API_DATABASE_WRITE");
     let mut args = env::args_os().skip(1);
     if let Some(command) = args.next() {
+        if command == "migrate" && args.next().is_none() {
+            return migration::run(&root, write);
+        }
         if command == "create-user" {
             return create_user(&root, config, write, args);
         }
-        return Err(invalid_input("Usage: snatch-api [create-user <email>]").into());
+        return Err(invalid_input("Usage: snatch-api [migrate | create-user <email>]").into());
     }
     let port = env::var("SNATCH_RUST_API_PORT")
         .unwrap_or_else(|_| "3000".into())
