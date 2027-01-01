@@ -6,7 +6,7 @@ fn main() {
         .probe("libcrypto")
         .expect("OpenSSL libcrypto development files are required");
 
-    const MIGRATION_DIR: &str = "../api/migrations";
+    const MIGRATION_DIR: &str = "../../packages/sqlite-migrations/migrations";
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed={MIGRATION_DIR}");
     let mut names = Vec::new();

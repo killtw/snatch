@@ -25,7 +25,8 @@ Before editing `apps/web`, read `DESIGN.md` and `.agents/skills/snatch-design-sy
 Use the shared design tokens and inspect desktop and mobile Chromium screenshots after UI changes.
 
 - `packages/ingest` fetches pages and extracts articles. Tests live in `packages/ingest/test`.
-- `apps/api` serves HTTP requests and runs background jobs. See `apps/api/test` and `apps/api/migrations`.
+- `apps/api` serves HTTP requests and runs background jobs. See `apps/api/test`.
+- Node, Rust, and the offline importer share the SQL in `packages/sqlite-migrations/migrations`.
 - `apps/web` contains the reader UI and Chromium tests in `apps/web/test`.
 - `scripts/smoke.mjs` checks article ingestion, metadata filtering, and feeds through HTTP inside the disposable app container.
 - `deploy/browser.mjs` launches the Playwright Chromium server for browser rendering.

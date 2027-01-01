@@ -251,7 +251,7 @@ test('Rust migrate upgrades a Node baseline and rolls back all pending SQL on fa
   const dir = await mkdtemp(join(tmpdir(), 'snatch-rust-migrate-legacy-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const path = join(dir, 'legacy.db');
-  const baseline = await readFile(new URL('../migrations/001_baseline.sql', import.meta.url), 'utf8');
+  const baseline = await readFile(new URL('../../../packages/sqlite-migrations/migrations/001_baseline.sql', import.meta.url), 'utf8');
   const db = new Database(path);
   try {
     db.sqlite.exec(baseline);

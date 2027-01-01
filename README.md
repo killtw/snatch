@@ -278,7 +278,7 @@ Verify login, saved items, and book access before resuming traffic. To roll back
 
 Run `pnpm build:rust-migrations` in Devbox with a stable Rust toolchain. Set `SNATCH_RUST_MIGRATIONS` to the absolute path of `packages/sqlite-migrations/target/release/snatch-sqlite-migrations` before starting the API or running `create-user`. The runner needs a file-backed database. The image built by `compose.node.yaml` uses Node migrations. To opt in there, provide the executable for the container's platform and set the variable to its path inside the container.
 
-Both runners read the same SQL files and share `schema_migrations`. Rust applies all pending files on a dedicated connection in one write transaction. A runner error stops startup. Unset `SNATCH_RUST_MIGRATIONS` and restart to use the default Node runner with the same database. SQL migrations must leave transaction control to the runner.
+Both runners and the offline PostgreSQL importer use the SQL files in `packages/sqlite-migrations/migrations` and share `schema_migrations` for SQLite. Rust applies all pending files on a dedicated connection in one write transaction. A runner error stops startup. Unset `SNATCH_RUST_MIGRATIONS` and restart to use the default Node runner with the same database. SQL migrations must leave transaction control to the runner.
 
 ### Try the Rust article ingestion worker
 

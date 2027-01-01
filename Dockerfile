@@ -22,7 +22,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends cmake libssl-de
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /opt/snatch
 COPY apps/api-rust apps/api-rust
-COPY apps/api/migrations apps/api/migrations
 COPY packages/article-extractor packages/article-extractor
 COPY packages/sqlite-migrations packages/sqlite-migrations
 RUN cargo build --locked --release --manifest-path apps/api-rust/Cargo.toml --bin snatch-api
@@ -63,7 +62,7 @@ WORKDIR /opt/snatch/apps/api
 COPY --from=build /prod/api/node_modules ./node_modules
 COPY --from=build /opt/snatch/apps/api/package.json ./
 COPY --from=build /opt/snatch/apps/api/dist ./dist
-COPY --from=build /opt/snatch/apps/api/migrations ./migrations
+COPY --from=build /opt/snatch/packages/sqlite-migrations/migrations /opt/snatch/packages/sqlite-migrations/migrations
 COPY --from=build /opt/snatch/apps/web/dist /opt/snatch/apps/web/dist
 USER node
 EXPOSE 3000

@@ -26,7 +26,7 @@ fn reusable_identity_retains_pat_scope_and_tenant() {
         &path,
         &[Migration {
             name: "001_baseline.sql",
-            sql: include_str!("../../api/migrations/001_baseline.sql"),
+            sql: include_str!("../../../packages/sqlite-migrations/migrations/001_baseline.sql"),
         }],
     )
     .unwrap();

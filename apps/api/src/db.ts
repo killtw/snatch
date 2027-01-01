@@ -124,7 +124,7 @@ export function transaction<T>(db: Database, run: (client: Database) => Promise<
 }
 
 export async function migrate(db: Database, rustRunner?: string) {
-  const directory = new URL('../migrations/', import.meta.url);
+  const directory = new URL('../../../packages/sqlite-migrations/migrations/', import.meta.url);
   const names = (await readdir(directory)).filter(name => /^\d+_\w+\.sql$/.test(name)).sort();
   const files = names.map(name => fileURLToPath(new URL(name, directory)));
   if (rustRunner) return db.migrateWithRust(rustRunner, files);
