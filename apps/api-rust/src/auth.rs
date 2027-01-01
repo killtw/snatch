@@ -155,6 +155,7 @@ pub struct Auth {
     config: AuthConfig,
     access: DatabaseAccess,
     reader_idle: Arc<Mutex<Vec<Connection>>>,
+    item_ingestion_write: Arc<Mutex<()>>,
 }
 
 impl Auth {
@@ -190,6 +191,7 @@ impl Auth {
             config,
             access,
             reader_idle: Arc::default(),
+            item_ingestion_write: Arc::default(),
         })
     }
 
@@ -436,6 +438,16 @@ impl Auth {
             );
         }
         Ok(open_database(&self.path)?)
+    }
+
+    pub fn with_item_ingestion_write<T>(
+        &self,
+        write: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
+    ) -> AuthResult<T> {
+        // Queue HTTP enqueues before SQLite's single writer lock to avoid busy backoff.
+        let _guard = self.item_ingestion_write.lock().unwrap();
+        let mut conn = self.write_connection()?;
+        Ok(write(&mut conn)?)
     }
 
     pub fn read_connection(&self) -> rusqlite::Result<Connection> {

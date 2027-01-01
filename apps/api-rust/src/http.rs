@@ -1179,8 +1179,7 @@ async fn item_write(auth: Auth, mut route: ItemWrite, request: Request) -> Respo
                 let Some(url) = input().as_ref().and_then(items::submitted_url) else {
                     return invalid_input();
                 };
-                auth.write_connection()
-                    .and_then(|mut conn| Ok(items::create(&mut conn, tenant_id, &url)?))
+                auth.with_item_ingestion_write(|conn| items::create(conn, tenant_id, &url))
                     .map(|id| (StatusCode::CREATED, Json(json!({ "id": id }))).into_response())
             }
             ItemWrite::Patch(id) => {
@@ -1208,29 +1207,23 @@ async fn item_write(auth: Auth, mut route: ItemWrite, request: Request) -> Respo
                 let Some(browser_only) = input().as_ref().and_then(items::browser_only) else {
                     return invalid_input();
                 };
-                auth.write_connection()
-                    .and_then(|mut conn| {
-                        Ok(items::full_content(
-                            &mut conn,
-                            tenant_id,
-                            &id,
-                            browser_only,
-                        )?)
-                    })
-                    .map(|item| match item {
-                        Some(item) => {
-                            let status = if item["fullContentStatus"] == "pending" {
-                                StatusCode::ACCEPTED
-                            } else {
-                                StatusCode::OK
-                            };
-                            (status, Json(item)).into_response()
-                        }
-                        None => api_error(
-                            StatusCode::NOT_FOUND,
-                            "RSS article with a valid URL not found",
-                        ),
-                    })
+                auth.with_item_ingestion_write(|conn| {
+                    items::full_content(conn, tenant_id, &id, browser_only)
+                })
+                .map(|item| match item {
+                    Some(item) => {
+                        let status = if item["fullContentStatus"] == "pending" {
+                            StatusCode::ACCEPTED
+                        } else {
+                            StatusCode::OK
+                        };
+                        (status, Json(item)).into_response()
+                    }
+                    None => api_error(
+                        StatusCode::NOT_FOUND,
+                        "RSS article with a valid URL not found",
+                    ),
+                })
             }
             ItemWrite::Refetch(id) => auth
                 .write_connection()
