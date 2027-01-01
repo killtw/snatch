@@ -168,3 +168,50 @@ pub fn finish(
     tx.commit()?;
     Ok(())
 }
+
+#[test]
+fn repeated_poll_backfills_publication_without_duplicating_items_or_jobs() {
+    let mut db = crate::open_database(std::path::Path::new(":memory:")).unwrap();
+    db.execute_batch(include_str!("../migrations/001_baseline.sql"))
+        .unwrap();
+    db.execute_batch(
+        "INSERT INTO tenants VALUES ('reader');
+         INSERT INTO sources (tenant_id, id, kind, address, title, fetch_full_content)
+         VALUES ('reader', 'feed', 'rss', 'https://example.test/feed', 'Feed', 1);
+         INSERT INTO rss_polls (tenant_id, source_id) VALUES ('reader', 'feed');",
+    )
+    .unwrap();
+    let published = "2026-01-01T00:00:00Z";
+    for date in [None, Some(published)] {
+        db.execute("UPDATE rss_polls SET available_at = '2000-01-01'", [])
+            .unwrap();
+        let key = next_due(&db).unwrap().unwrap();
+        let lease = claim(&mut db, &key).unwrap().unwrap();
+        let result = PollResult {
+            validator_url: None,
+            etag: None,
+            last_modified: None,
+            title: None,
+            entries: vec![Entry {
+                external_id: "story".into(),
+                url: "https://example.test/story".into(),
+                title: "Story".into(),
+                html: "<p>Story</p>".into(),
+                markdown: "Story".into(),
+                published_at: date.map(String::from),
+            }],
+        };
+        finish(&mut db, &key, &lease.token, Some(result)).unwrap();
+        let (count, id, timestamp, jobs): (i64, String, Option<String>, i64) = db
+            .query_row(
+                "SELECT count(*), external_id, published_at, (SELECT count(*) FROM ingestion_jobs) FROM items",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (count, id.as_str(), timestamp.as_deref(), jobs),
+            (1, "story", date, 1)
+        );
+    }
+}
