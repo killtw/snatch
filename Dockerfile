@@ -45,6 +45,12 @@ USER snatch
 EXPOSE 3000
 CMD ["/usr/local/bin/snatch-rust-start"]
 
+FROM rust-app AS rust-app-chromium
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends chromium fonts-liberation + && rm -rf /var/lib/apt/lists/*
+ENV SNATCH_RUST_API_INGESTION_WORKER=true +    SNATCH_RUST_API_CHROMIUM=/usr/lib/chromium/chromium
+USER snatch
+
 FROM node:24-bookworm-slim AS browser
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/chromium
 WORKDIR /opt/render

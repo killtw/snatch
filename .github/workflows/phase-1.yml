@@ -215,7 +215,7 @@ jobs:
           curl --retry 30 --retry-all-errors --retry-delay 1 -fsS http://localhost:3000/api/auth/me > /dev/null
           docker compose exec -T app node --input-type=module < scripts/smoke.mjs
   rust-container:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -267,3 +267,60 @@ jobs:
           start
           curl -fsS -H 'Content-Type: application/json' -d "$account" "$base/api/auth/login" |
             jq -e --arg email "$email" '.user.email == $email'
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: rust-app-chromium
+          tags: snatch-rust-chromium:ci
+          load: true
+          cache-from: type=gha,scope=rust-app-amd64
+          cache-to: type=gha,mode=max,scope=rust-chromium-amd64
+      - name: Smoke test isolated Chromium in the Rust container
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          container=snatch-rust-chromium-ci
+          seccomp=$(mktemp)
+          profile_loaded=false
+          cleanup() {
+            if [ "$?" -ne 0 ]; then
+              docker logs "$container" || true
+            fi
+            docker rm -f "$container-smoke" "$container" >/dev/null 2>&1 || true
+            if "$profile_loaded"; then sudo apparmor_parser -R deploy/rust-chromium.apparmor; fi
+            rm -f "$seccomp"
+          }
+          trap cleanup EXIT
+          sh deploy/rust-chromium-seccomp.sh > "$seccomp"
+          sudo apparmor_parser -a deploy/rust-chromium.apparmor
+          profile_loaded=true
+          docker pull node:24-bookworm-slim
+
+          APP_ENCRYPTION_KEY="$(openssl rand -base64 32)"
+          export APP_ENCRYPTION_KEY
+          docker run -d --name "$container" --network none \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --security-opt apparmor=snatch-rust-chromium --security-opt "seccomp=$seccomp" \
+            --security-opt systempaths=unconfined --tmpfs /data:uid=1000,gid=1000,mode=0700 \
+            -e SNATCH_RUST_API_HOST=127.0.0.1 -e SINGLE_USER_MODE=false -e ALLOW_SIGNUP=true \
+            -e ALLOW_PRIVATE_FETCH=true -e ALLOW_PRIVATE_WEBHOOKS=true -e APP_ENCRYPTION_KEY \
+            -e SNATCH_RUST_API_RSS_WORKER=true -e SNATCH_RUST_API_OUTBOUND_WORKER=true \
+            -e SNATCH_RUST_API_AI_WORKER=true snatch-rust-chromium:ci
+          unset APP_ENCRYPTION_KEY
+          docker exec "$container" sh -ec '
+            test "$(id -u)" = 1000
+            test -z "$(command -v node)"
+            test "$(cat /proc/self/attr/current)" = "snatch-rust-chromium (enforce)"
+            grep -Eq "^CapBnd:[[:space:]]+0+$" /proc/self/status
+            grep -Eq "^NoNewPrivs:[[:space:]]+1$" /proc/self/status
+            grep -Eq "^Seccomp:[[:space:]]+2$" /proc/self/status
+          '
+          docker run --rm -i --name "$container-smoke" --network "container:$container" \
+            --user node --cap-drop ALL --security-opt no-new-privileges node:24-bookworm-slim \
+            sh -ec 'for attempt in $(seq 20); do
+              if node -e "fetch(\"http://127.0.0.1:3000/api/health\").then(res => { if (!res.ok) process.exit(1) }).catch(() => process.exit(1))"; then
+                exec timeout 150s node --input-type=module
+              fi
+              sleep 1
+            done
+            exit 1' < scripts/smoke.mjs

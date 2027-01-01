@@ -30,8 +30,13 @@ const fixture = createServer(async (request, res) => {
     res.end('<rss version="2.0"><channel><title>Coast</title><link>' + origin + '/</link><description>Coast reports</description><item><guid isPermaLink="false">first</guid><title>海岸潮汐</title><pubDate>Tue, 01 Apr 2025 12:00:00 GMT</pubDate><link>' + origin + '/tide</link><description>清晨觀測</description></item></channel></rss>');
     return;
   }
+  if (request.url === '/article.js') {
+    res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' });
+    res.end('document.querySelector("article").innerHTML = ' + JSON.stringify('<h1>Reading fixture</h1><p>' + paragraph + '</p>'));
+    return;
+  }
   res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-  res.end('<title>Reading fixture</title><article></article><script>document.querySelector("article").innerHTML = ' + JSON.stringify('<h1>Reading fixture</h1><p>' + paragraph + '</p>') + '</script>');
+  res.end('<title>Reading fixture</title><article></article><script src="/article.js"></script>');
 });
 await new Promise(resolve => fixture.listen(0, '127.0.0.1', resolve));
 const origin = 'http://127.0.0.1:' + fixture.address().port;

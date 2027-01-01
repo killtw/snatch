@@ -1,0 +1,31 @@
+abi <abi/4.0>,
+include <tunables/global>
+
+profile snatch-rust-chromium flags=(attach_disconnected,mediate_deleted) {
+  file,
+  capability,
+  network inet,
+  network inet6,
+  network netlink,
+  network unix,
+  userns,
+
+  # unshare makes the mount tree private before mounting the new PID namespace's procfs.
+  mount options=(rw,make-rprivate) -> /,
+  mount fstype=proc options=(rw,nosuid,nodev,noexec) -> /proc/,
+
+  # Apply these restrictions to both the container and the nested proc mount.
+  deny /proc/{asound,acpi,interrupts,kcore,keys,latency_stats,timer_list,timer_stats,sched_debug,scsi}{,/**} rwklx,
+  deny /proc/{bus,fs,irq,sys}{,/**} wklx,
+  deny /proc/sysrq-trigger rwklx,
+  deny /proc/* w,
+  deny /sys/** wklx,
+  deny /sys/{firmware,devices/virtual/powercap,devices/system/cpu/cpu*/thermal_throttle,kernel/security}{,/**} r,
+
+  signal (receive) peer=unconfined,
+  signal (receive) peer=runc,
+  signal (receive) peer=crun,
+  signal (receive) peer=dockerd,
+  signal (send,receive) peer=snatch-rust-chromium,
+  ptrace (trace,tracedby,read,readby) peer=snatch-rust-chromium,
+}
