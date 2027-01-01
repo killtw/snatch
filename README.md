@@ -17,14 +17,14 @@ For an existing SQLite installation, follow [Upgrade from Node to Rust in Compos
 
 ## Move an existing installation from PostgreSQL
 
-Merging to `main` triggers Arcane on `machine`. Karl must approve the cutover after validating the import and before merging. Starting the app with an empty database creates a new installation.
+Pause Arcane deployments during migration. Karl must approve the cutover after validating the import and before merging. Starting the app with an empty database creates a new installation.
 
 1. Rehearse on an isolated restore at PostgreSQL migration `013_ai_full_content`. Record the current app and browser image digests, Compose configuration and actual volume names. Confirm free space for backups, the SQLite file and its WAL.
 2. Schedule maintenance. Pause automatic updates, incoming traffic and email forwarding. Stop every old app instance and worker. Leave PostgreSQL available to the importer. Back up PostgreSQL and the entire `book-data` volume, verify the backups and retain the original encryption key separately.
 3. Before maintenance, build the importer on the Docker host from the reviewed revision with `docker build --target offline-importer -t snatch-import:reviewed .`. Identify the old Compose project's internal database network and create an empty, private staging directory. Run the importer container on that network using the service hostname `postgres` on port 5432. Supply `SOURCE_DATABASE_URL` through the operator's secret manager with read-only access. Set `OLD_DB_NETWORK` and `STAGING_DIR` to that network name and the absolute staging directory. Run `docker run --rm --network "$OLD_DB_NETWORK" -e SOURCE_DATABASE_URL -e TARGET_DATABASE_PATH=/stage/snatch.db -v "$STAGING_DIR:/stage" snatch-import:reviewed`. For a local rehearsal with direct database access, use Node 24, run `pnpm --filter @snatch/offline-importer install --frozen-lockfile`, then supply both variables to `pnpm --filter @snatch/offline-importer run import`.
 4. Require a successful exit, matching counts for each retained table, and passing integrity and foreign-key checks. The importer excludes search indexes, vectors, embedding settings and embedding jobs. It copies pending deliveries and AI state with triggers suspended to avoid creating duplicate work. On failure keep traffic paused and retry with a fresh target after correcting the cause.
 5. Install the closed database as `snatch.db` at the root of the existing `book-data` volume alongside `books/`. Check for conflicting database or WAL files first. Give UID 1000 read/write access to the file and directory. Preserve the volume mapping and `APP_ENCRYPTION_KEY`. Prepare the host profiles and start the Rust stack with `compose.yaml`. Keep the old PostgreSQL volume and backup for rollback.
-6. After approval, merge and allow one deployment of the reviewed images. Check the mounted database path, existing login and sessions, tenant counts, saved items, tags, book files, feeds, inbound mail, AI settings, MCP and webhook queue before reopening traffic. Resume forwarding and updates.
+6. After approval, deploy the reviewed Rust image once. Check the mounted database path, existing login and sessions, tenant counts, saved items, tags, book files, feeds, inbound mail, AI settings, MCP and webhook queue before reopening traffic. Resume forwarding and updates.
 7. For rollback, pause traffic and stop the new app. Archive its complete volume. Reconcile any writes and external deliveries since cutover before restarting the pinned old stack with the original PostgreSQL database and matching books. Verify access before reopening traffic.
 
 ## Run published images
@@ -236,7 +236,7 @@ CI restores the offline backup to a fresh volume with the archived ownership and
 
 ### Use a published Rust Chromium image
 
-The Docker workflow publishes Rust Chromium for `linux/amd64` and `linux/arm64` under `ghcr.io/killtw/snatch:rust-latest` and `ghcr.io/killtw/snatch-rust-chromium:latest`. Both repositories also receive commit and version tags. The old `snatch:latest` points to the legacy Node image. Deploy the matching Compose and sandbox configuration manually after publication.
+The Docker workflow publishes Rust Chromium for `linux/amd64` and `linux/arm64` under `ghcr.io/killtw/snatch:rust-latest` and `ghcr.io/killtw/snatch-rust-chromium:latest`. Both repositories also receive commit and version tags. The old `snatch:latest` points to the legacy Node image. Deploy the matching Compose and sandbox configuration manually for the first upgrade. After verifying the Rust stack and its image tag, set the GitHub Actions repository variable `SNATCH_RUST_ARCANE_DEPLOY=true` to enable the existing Arcane webhook after successful publication on pushes to `main`.
 
 Before upgrading an existing two-service installation, pin the previous Node and browser images and pause automatic updates until the new stack passes the checks below.
 
