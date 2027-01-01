@@ -207,7 +207,14 @@ function ReadingContent({ item, size, width, onImageError, children }: {
       <article className={'article width-' + width.toLowerCase()}>
         {children}
         {ready && (markup.__html ? <div className={item.kind === 'email' ? 'article-body newsletter' : 'article-body'} style={{ fontSize: size }} onErrorCapture={(event) => {
-          if (event.target instanceof HTMLImageElement) onImageError?.();
+          const image = event.target;
+          if (!(image instanceof HTMLImageElement)) return;
+          if (image.referrerPolicy === 'strict-origin') {
+            image.referrerPolicy = 'no-referrer';
+            image.setAttribute('src', image.src);
+            return;
+          }
+          onImageError?.();
         }} dangerouslySetInnerHTML={markup} /> : item.markdown ? <div className="article-body plain" style={{ fontSize: size }}>{item.markdown}</div> : <p className="reader-state">This article has no readable text.</p>)}
       </article>
     </div>
