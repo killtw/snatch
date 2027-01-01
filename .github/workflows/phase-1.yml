@@ -341,7 +341,7 @@ jobs:
               sleep 1
             done
             exit 1' < scripts/smoke.mjs
-      - name: Verify the Compose cutover and rollback on one SQLite volume
+      - name: Verify Compose cutover, rollback, and offline volume restore
         shell: bash
         timeout-minutes: 25
         env:
@@ -350,24 +350,39 @@ jobs:
         run: |
           project="snatch-cutover-$(cat /proc/sys/kernel/random/uuid)"
           volume="${project}_book-data"
+          restore_volume="${project}_book-data-restore"
+          umask 077
+          ADMIN_PASSWORD=$(cat /proc/sys/kernel/random/uuid)
+          APP_ENCRYPTION_KEY=$(openssl rand -base64 32)
           state=$(mktemp -d)
-          export SNATCH_RUST_SECCOMP_PROFILE="$state/seccomp.json"
-          export ADMIN_PASSWORD="$(cat /proc/sys/kernel/random/uuid)"
-          export APP_ENCRYPTION_KEY="$(openssl rand -base64 32)"
+          export ADMIN_PASSWORD APP_ENCRYPTION_KEY SNATCH_RUST_SECCOMP_PROFILE="$state/seccomp.json"
           node_compose=(docker compose --env-file /dev/null -p "$project" -f compose.yaml)
           rust_compose=("${node_compose[@]}" -f compose.rust.yaml)
+          restore_compose=("${node_compose[@]}" -f "$state/restore.yaml")
+          archive_container="${project}-archive"
+          archive_run=(docker run --rm --name "$archive_container" --pull never --network none
+            --security-opt no-new-privileges --user 0:0 --entrypoint /bin/sh)
+          restore_started=false
           profile_loaded=false
           cleanup() {
             local status=$?
+            local helper
             if [ "$status" -ne 0 ]; then
               "${node_compose[@]}" ps -a || true
             fi
+            helper=$(docker ps -aq --filter "name=^/${archive_container}$") || status=1
+            if [ -n "$helper" ]; then docker rm -f "$helper" >/dev/null || status=1; fi
+            if "$restore_started"; then
+              "${restore_compose[@]}" down --volumes --remove-orphans || status=1
+            fi
             "${node_compose[@]}" down --volumes --remove-orphans || status=1
             if "$profile_loaded"; then sudo apparmor_parser -R deploy/rust-chromium.apparmor || status=1; fi
-            rm -rf -- "$state"
+            rm -rf -- "$state" || status=1
             exit "$status"
           }
           trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
 
           "${node_compose[@]}" build
           docker tag snatch-rust-chromium:ci snatch-rust-chromium:latest
@@ -375,12 +390,21 @@ jobs:
           sudo apparmor_parser -a deploy/rust-chromium.apparmor
           profile_loaded=true
 
+          assert_volume_idle() {
+            local users
+            users=$(docker ps -q --filter "volume=$1")
+            if [ -n "$users" ]; then
+              echo "Expected no running container to mount $1" >&2
+              return 1
+            fi
+          }
+
           start() {
             local expected_image=$1
-            shift
+            local data_volume=$2
+            shift 2
             local writers expected
-            writers=$(docker ps -q --filter "volume=$volume")
-            test -z "$writers"
+            assert_volume_idle "$data_volume"
             "$@" up -d --no-build --pull never
             container=$("$@" ps -q app)
             test -n "$container"
@@ -390,7 +414,8 @@ jobs:
               echo 'Compose started an unexpected app image' >&2
               return 1
             fi
-            writers=$(docker ps -q --no-trunc --filter "volume=$volume")
+            test "$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}' "$container")" = "$data_volume"
+            writers=$(docker ps -q --no-trunc --filter "volume=$data_volume")
             if [ "$writers" != "$container" ]; then
               echo 'Expected only the app container to mount the SQLite volume' >&2
               return 1
@@ -411,14 +436,18 @@ jobs:
 
           account=$(jq -nc --arg email "$ADMIN_EMAIL" --arg password "$ADMIN_PASSWORD" '{$email, $password}')
           url=http://127.0.0.1:1/compose-fixture
-          start "$project-app:latest" "${node_compose[@]}"
+          start "$project-app:latest" "$volume" "${node_compose[@]}"
           login
           item=$(api -d "$(jq -nc --arg url "$url" '{$url}')" "$base/items" | jq -er '.id')
           api -X PATCH -d '{"location":"later","progress":0.25}' "$base/items/$item" > /dev/null
           "${node_compose[@]}" stop -t 60
           test "$(docker inspect -f '{{.State.ExitCode}}' "$container")" = 0
+          assert_volume_idle "$volume"
+          test "$(docker volume inspect -f '{{index .Labels "com.docker.compose.project"}}' "$volume")" = "$project"
+          "${archive_run[@]}" --mount "type=volume,src=$volume,dst=/snapshot,readonly,volume-nocopy" \
+            "$project-app:latest" -ec 'exec tar --create --file=- --numeric-owner -C /snapshot .' > "$state/book-data.tar"
 
-          start snatch-rust-chromium:latest "${rust_compose[@]}"
+          start snatch-rust-chromium:latest "$volume" "${rust_compose[@]}"
           browser=$("${node_compose[@]}" ps -q browser)
           test -z "$browser"
           docker exec "$container" sh -ec '
@@ -435,7 +464,40 @@ jobs:
           "${rust_compose[@]}" stop app
           test "$(docker inspect -f '{{.State.ExitCode}}' "$container")" = 0
 
-          start "$project-app:latest" "${node_compose[@]}"
+          start "$project-app:latest" "$volume" "${node_compose[@]}"
+          login
+          api "$base/items/$item" | jq -e --arg url "$url" \
+            '.url == $url and .location == "archive" and .progress == 0.75' > /dev/null
+          "${node_compose[@]}" stop -t 60
+
+          existing=$(docker volume ls -q --filter "name=$restore_volume")
+          test -z "$existing"
+          cat > "$state/restore.yaml" <<EOF
+          services:
+            app:
+              volumes:
+                - restored-book-data:/data
+          volumes:
+            restored-book-data:
+              name: $restore_volume
+          EOF
+          restore_started=true
+          "${restore_compose[@]}" up --no-start --no-build --pull never
+          assert_volume_idle "$restore_volume"
+          test "$(docker volume inspect -f '{{index .Labels "com.docker.compose.project"}}' "$restore_volume")" = "$project"
+          "${archive_run[@]}" -i --mount "type=volume,src=$restore_volume,dst=/snapshot,volume-nocopy" \
+            "$project-app:latest" -ec '
+              existing=$(find /snapshot -mindepth 1 -maxdepth 1 -print -quit)
+              test -z "$existing"
+              exec tar --extract --file=- --numeric-owner --same-owner --same-permissions -C /snapshot
+            ' < "$state/book-data.tar"
+          start "$project-app:latest" "$restore_volume" "${restore_compose[@]}"
+          login
+          api "$base/items/$item" | jq -e --arg url "$url" \
+            '.url == $url and .location == "later" and .progress == 0.25' > /dev/null
+          "${restore_compose[@]}" stop -t 60
+
+          start "$project-app:latest" "$volume" "${node_compose[@]}"
           login
           api "$base/items/$item" | jq -e --arg url "$url" \
             '.url == $url and .location == "archive" and .progress == 0.75' > /dev/null

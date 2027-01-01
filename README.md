@@ -229,7 +229,9 @@ docker compose -f compose.yaml -f compose.rust.yaml stop app
 docker compose -f compose.yaml up -d --no-build --pull never
 ```
 
-Ubuntu CI gives each rehearsal its own project and volume. It checks that Rust can sign in with a Node-created account and edit a Node-created item. After Rust stops, Node checks that the edit persisted.
+Ubuntu CI uses a random Compose project and test data for each rehearsal. CI stops Node and backs up the entire `book-data` volume before starting Rust. Rust signs in with the Node-created account and updates the test item. Node then reads `archive` with progress `0.75` from the original volume.
+
+CI restores the offline backup to a fresh volume with the archived ownership and permissions. Node reads `later` with progress `0.25` from the restored volume, then checks that the original volume still has `archive` with progress `0.75`. CI removes both disposable volumes and the temporary archive.
 
 ### Use a published Rust Chromium image (Phase 6i)
 
