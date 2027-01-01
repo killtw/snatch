@@ -4,7 +4,14 @@ import { transaction } from './db.js';
 import type { Database } from './db.js';
 import { createRssQueue } from './feeds.js';
 import type { ClaimRssPoll } from './feeds.js';
-import type { ClaimIngestion, FetchResult } from './ingestion-rust.js';
+
+export type FetchResult = { status: 'ready' | 'blocked'; title: string; html: string; markdown: string };
+export type ClaimIngestion = (leaseMs: number) => Promise<{
+  url: string;
+  browserOnly: boolean;
+  shouldFetch: boolean;
+  finish: (result: FetchResult | undefined) => Promise<void>;
+} | undefined>;
 
 export type Ingest = (url: string, browserOnly: boolean) => Promise<FetchResult>;
 type Job = { tenantId: string; itemId: string; kind: string; url: string; browserOnly: boolean; attempts: number };

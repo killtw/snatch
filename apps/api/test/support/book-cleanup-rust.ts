@@ -1,13 +1,13 @@
 import { execFile } from 'node:child_process';
 import { accessSync, constants } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import type { Database } from './db.js';
-import { hasDueBookCleanup, type BookCleanupQueue } from './book-cleanup-jobs.js';
+import type { Database } from '../../src/db.js';
+import { hasDueBookCleanup, type BookCleanupQueue } from '../../src/book-cleanup-jobs.js';
 
 export function createRustBookCleanupQueue(db: Database, runner: string): BookCleanupQueue {
   const path = db.sqlite.location();
   if (!path) throw new Error('Rust book cleanup requires a file-backed SQLite database');
-  if (!isAbsolute(runner)) throw new Error('SNATCH_RUST_BOOK_CLEANUP_WORKER must be an absolute executable path');
+  if (!isAbsolute(runner)) throw new Error('SNATCH_TEST_RUST_BOOK_CLEANUP_WORKER must be an absolute executable path');
   accessSync(runner, constants.X_OK);
 
   const request = (message: object) => new Promise<string>((resolve, reject) => {

@@ -10,9 +10,9 @@ import { test } from 'node:test';
 import { createApp } from '../src/app.js';
 import { Database, migrate, transaction } from '../src/db.js';
 import { deliverOne } from '../src/outbound.js';
-import { createRustOutboundClaim } from '../src/outbound-rust.js';
+import { createRustOutboundClaim } from './support/outbound-rust.js';
 
-const runner = process.env.SNATCH_RUST_OUTBOUND_WORKER;
+const runner = process.env.SNATCH_TEST_RUST_OUTBOUND_WORKER;
 const allEvents = ['item.created', 'item.updated', 'item.archived'];
 
 type CreatedTarget = { id: string; secret: string };

@@ -12,11 +12,11 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { createApp } from '../src/app.js';
 import { createSession, createToken, revokeToken, seedAdmin, signup } from '../src/auth.js';
 import { cleanDeletedBook } from '../src/mcp-items.js';
-import { createRustBookCleanupQueue } from '../src/book-cleanup-rust.js';
+import { createRustBookCleanupQueue } from './support/book-cleanup-rust.js';
 import { Database, migrate } from '../src/db.js';
 
 const config = { singleUser: false, autoLogin: false, allowSignup: true };
-const cleanupRunner = process.env.SNATCH_RUST_BOOK_CLEANUP_WORKER;
+const cleanupRunner = process.env.SNATCH_TEST_RUST_BOOK_CLEANUP_WORKER;
 const password = 'synthetic-mcp-test-password';
 const readTools = ['get_item', 'list_feeds', 'list_items', 'list_tags', 'search_items'];
 const writeTools = ['delete_item', 'save_url', 'subscribe_feed', 'unsubscribe_feed', 'update_item'];

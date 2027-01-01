@@ -1,15 +1,15 @@
 import { execFile } from 'node:child_process';
 import { accessSync, constants } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import type { Database } from './db.js';
-import type { ClaimOutbound } from './outbound-worker.js';
+import type { Database } from '../../src/db.js';
+import type { ClaimOutbound } from '../../src/outbound-worker.js';
 
 type ClaimResponse = { tenantId: string; id: string; leaseToken: string; canSend: boolean };
 
 export function createRustOutboundClaim(db: Database, runner: string): ClaimOutbound {
   const path = db.sqlite.location();
   if (!path) throw new Error('Rust outbound delivery requires a file-backed SQLite database');
-  if (!isAbsolute(runner)) throw new Error('SNATCH_RUST_OUTBOUND_WORKER must be an absolute executable path');
+  if (!isAbsolute(runner)) throw new Error('SNATCH_TEST_RUST_OUTBOUND_WORKER must be an absolute executable path');
   accessSync(runner, constants.X_OK);
 
   const request = (message: object) => new Promise<string>((resolve, reject) => {

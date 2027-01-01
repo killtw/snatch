@@ -145,27 +145,27 @@ jobs:
       - name: Verify the Rust article ingestion worker
         run: |
           SNATCH_RUST_API_BINARY="$PWD/apps/api-rust/target/release/snatch-api" \
-          SNATCH_RUST_INGESTION_WORKER="$PWD/packages/sqlite-migrations/target/release/snatch-ingestion-worker" \
+          SNATCH_TEST_RUST_INGESTION_WORKER="$PWD/packages/sqlite-migrations/target/release/snatch-ingestion-worker" \
             pnpm --filter @snatch/api exec tsx --test test/api.test.ts test/worker.test.ts
       - name: Verify the Rust RSS polling worker
         run: |
-          SNATCH_RUST_RSS_WORKER="$PWD/packages/sqlite-migrations/target/release/snatch-rss-worker" \
+          SNATCH_TEST_RUST_RSS_WORKER="$PWD/packages/sqlite-migrations/target/release/snatch-rss-worker" \
             pnpm --filter @snatch/api exec tsx --test test/feeds.test.ts
       - name: Verify the Rust outbound webhook worker
         run: |
-          SNATCH_RUST_OUTBOUND_WORKER="$PWD/packages/sqlite-migrations/target/release/snatch-outbound-worker" \
+          SNATCH_TEST_RUST_OUTBOUND_WORKER="$PWD/packages/sqlite-migrations/target/release/snatch-outbound-worker" \
             pnpm --filter @snatch/api exec tsx --test test/outbound.test.ts
       - name: Verify the Rust AI worker and Node lease interoperability
         run: |
-          SNATCH_RUST_AI_WORKER="$PWD/packages/sqlite-migrations/target/release/snatch-ai-worker" \
+          SNATCH_TEST_RUST_AI_WORKER="$PWD/packages/sqlite-migrations/target/release/snatch-ai-worker" \
             pnpm --filter @snatch/api exec tsx --test test/ai.test.ts
       - name: Verify the Rust ebook worker and Node lease interoperability
         run: |
-          SNATCH_RUST_EBOOK_WORKER="$PWD/packages/sqlite-migrations/target/release/snatch-ebook-worker" \
+          SNATCH_TEST_RUST_EBOOK_WORKER="$PWD/packages/sqlite-migrations/target/release/snatch-ebook-worker" \
             pnpm --filter @snatch/api exec tsx --test test/books.test.ts
       - name: Verify the Rust book cleanup worker and Node lease interoperability
         run: |
-          SNATCH_RUST_BOOK_CLEANUP_WORKER="$PWD/packages/sqlite-migrations/target/release/snatch-book-cleanup-worker" \
+          SNATCH_TEST_RUST_BOOK_CLEANUP_WORKER="$PWD/packages/sqlite-migrations/target/release/snatch-book-cleanup-worker" \
             pnpm --filter @snatch/api exec tsx --test test/books.test.ts test/mcp.test.ts
       - name: Test Rust article extraction, feed parsing and transport
         working-directory: packages/article-extractor

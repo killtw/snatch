@@ -280,43 +280,13 @@ The Node API and Node `create-user` apply migrations with Node SQLite. For the R
 
 The Node API, Rust API, and offline PostgreSQL importer use the SQL files in `packages/sqlite-migrations/migrations` and record applied migrations in `schema_migrations`. SQL migrations must leave transaction control to the runner.
 
-### Try the Rust article ingestion worker
+### Test worker interoperability
 
-Run `pnpm build:rust-migrations` in Devbox. This also builds `packages/sqlite-migrations/target/release/snatch-ingestion-worker`. Set `SNATCH_RUST_INGESTION_WORKER` to its absolute path before starting the API with a file-backed database. For Compose, provide an executable built for the container's platform and use its path inside the container.
+The Node API uses its own background workers. See [Try the Rust HTTP API](#try-the-rust-http-api-phase-4e) for the Rust API worker settings.
 
-Rust claims jobs and records retries or results in SQLite. Node fetches articles outside the transaction and launches the Rust worker only when a job appears due. To switch back to Node, unset `SNATCH_RUST_INGESTION_WORKER` and restart with the same database. Abandoned jobs become eligible again when their leases expire.
-
-### Try the Rust RSS polling worker
-
-Run `pnpm build:rust-migrations` in Devbox. Set `SNATCH_RUST_RSS_WORKER` to the absolute path of `packages/sqlite-migrations/target/release/snatch-rss-worker` before starting the API with a file-backed database. For Compose, provide an executable built for the container's platform and set the variable to its path inside the container.
-
-Node selects due sources and enforces the per-host fetch limit. Rust claims one selected source at a time and records retries, feed items, and full-content jobs in SQLite. Feed fetching and parsing run outside the transaction. To switch back to Node, unset `SNATCH_RUST_RSS_WORKER` and restart with the same database. Unfinished polls become eligible again when their leases expire.
-
-### Try the Rust outbound webhook worker
-
-Run `pnpm build:rust-migrations` in Devbox. Set `SNATCH_RUST_OUTBOUND_WORKER` to the absolute path of `packages/sqlite-migrations/target/release/snatch-outbound-worker` before starting the API with a file-backed database. For Compose, mount an executable built for the container's platform and set the variable to its path inside the container using a Compose override.
-
-Rust claims deliveries and records results and retries in SQLite. Node reads the payload, signs it, and sends the POST outside the SQLite transaction. Node launches the Rust worker only when a delivery appears due or a result needs to be recorded.
-
-To switch back to Node, unset `SNATCH_RUST_OUTBOUND_WORKER` and restart with the same database. Both workers can reclaim expired leases and reuse the same `X-Snatch-Delivery` identifier on retry.
-
-### Try the Rust ebook worker
-
-Run `pnpm build:rust-migrations` in Devbox to build `packages/sqlite-migrations/target/release/snatch-ebook-worker`. Set `SNATCH_RUST_EBOOK_WORKER` to the executable's absolute path before starting the API with a file-backed database. For Compose, mount an executable built for the container's platform and set the variable to its path inside the container.
-
-Rust claims ebook jobs and records retries or results in SQLite. Node extracts PDF and EPUB content and stores cover files outside the job transactions. Node starts the Rust worker only when a job appears due or its outcome needs recording. To switch back to Node, unset `SNATCH_RUST_EBOOK_WORKER` and restart the same API version with the same database. Both backends can reclaim expired leases.
-
-### Try the Rust book cleanup worker
-
-Run `pnpm build:rust-migrations` in Devbox. With a file-backed database, set `SNATCH_RUST_BOOK_CLEANUP_WORKER` to the absolute path of `packages/sqlite-migrations/target/release/snatch-book-cleanup-worker` before starting the API. For Compose, mount an executable built for the container's platform and use its path inside the container.
-
-Rust claims due cleanup jobs and records completion or schedules a retry after one minute. Node removes the files outside SQLite transactions. To switch back to Node, unset `SNATCH_RUST_BOOK_CLEANUP_WORKER` and restart the same API version with the same database. Either backend can reclaim a job 90 seconds after a worker claims it without recording an outcome.
+The worker interoperability tests use CLI adapters under `apps/api/test/support`. In Devbox, run `pnpm build:rust-migrations` and `pnpm --filter @snatch/ingest build`. Use the `SNATCH_TEST_RUST_*_WORKER` variables and test commands in the [Core reader workflow](.github/workflows/phase-1.yml) to run the CLI-backed tests against temporary SQLite databases.
 
 ## AI
-
-Run 'pnpm build:rust-migrations' in Devbox to build 'packages/sqlite-migrations/target/release/snatch-ai-worker'. To opt in on a file-backed database, set 'SNATCH_RUST_AI_WORKER' to its absolute path before starting the API. For Compose, mount an executable built for the container's platform and set the variable to its path inside the container using a Compose override.
-
-The Rust worker claims background jobs and records results and retries in SQLite. Node starts the worker only when a job appears due or its outcome needs recording. Both HTTP servers handle manual requests and call the provider outside job transactions. To switch the background worker back to Node, unset `SNATCH_RUST_AI_WORKER` and restart with the same database. Both workers can reclaim expired automatic leases.
 
 Set `APP_ENCRYPTION_KEY` to the base64 encoding of 32 random bytes before saving provider credentials or creating webhook targets. Keep this key with your deployment secrets and back it up separately from the data volume. Changing it makes existing encrypted credentials unreadable.
 

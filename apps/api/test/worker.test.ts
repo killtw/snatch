@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import { Database, migrate } from '../src/db.js';
-import { createRustIngestionClaim } from '../src/ingestion-rust.js';
+import { createRustIngestionClaim } from './support/ingestion-rust.js';
 import { startWorker, workOne } from '../src/worker.js';
 import type { Ingest } from '../src/worker.js';
 
@@ -81,7 +81,7 @@ test('shutdown cancels pending interactive and maintenance timers', { timeout: 2
   assert.equal(polls, 2);
 });
 
-const runner = process.env.SNATCH_RUST_INGESTION_WORKER;
+const runner = process.env.SNATCH_TEST_RUST_INGESTION_WORKER;
 const rustOnly = { skip: !runner, timeout: 10_000 };
 const rustApi = process.env.SNATCH_RUST_API_BINARY;
 const chromium = process.env.SNATCH_TEST_CHROMIUM;

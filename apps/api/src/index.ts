@@ -6,20 +6,13 @@ import { seedAdmin } from './auth.js';
 import { Database, migrate } from './db.js';
 import { createHttpApp } from './http.js';
 import { startWorker } from './worker.js';
-import { createRustIngestionClaim } from './ingestion-rust.js';
-import { createRustRssClaim } from './rss-rust.js';
-import { createRustOutboundClaim } from './outbound-rust.js';
-import { createRustAiQueue } from './ai-rust.js';
-import { createRustEbookQueue } from './ebook-rust.js';
-import { createNodeEbookQueue, type EbookQueue } from './ebook-jobs.js';
-import { createRustBookCleanupQueue } from './book-cleanup-rust.js';
-import { createNodeBookCleanupQueue, type BookCleanupQueue } from './book-cleanup-jobs.js';
-
+import { createNodeEbookQueue } from './ebook-jobs.js';
+import { createNodeBookCleanupQueue } from './book-cleanup-jobs.js';
 import { rssConcurrency } from './feeds.js';
 import { extractOne } from './books.js';
 import { cleanDeletedBook } from './mcp-items.js';
-import { workAi, type AiJobQueue } from './ai-jobs.js';
-import { deliverOne, type ClaimOutbound } from './outbound-worker.js';
+import { workAi } from './ai-jobs.js';
+import { deliverOne } from './outbound-worker.js';
 
 async function main() {
   const rss = rssConcurrency();
@@ -29,31 +22,7 @@ async function main() {
     autoLogin: process.env.AUTO_LOGIN_SINGLE_USER === 'true',
   };
   const db = new Database();
-  let claimIngestion;
-  let claimRss;
-  let claimOutbound: ClaimOutbound | undefined;
-  let aiQueue: AiJobQueue | undefined;
-  let ebookQueue: EbookQueue;
-  let bookCleanupQueue: BookCleanupQueue;
   try {
-    ebookQueue = process.env.SNATCH_RUST_EBOOK_WORKER
-      ? createRustEbookQueue(db, process.env.SNATCH_RUST_EBOOK_WORKER)
-      : createNodeEbookQueue(db);
-    bookCleanupQueue = process.env.SNATCH_RUST_BOOK_CLEANUP_WORKER
-      ? createRustBookCleanupQueue(db, process.env.SNATCH_RUST_BOOK_CLEANUP_WORKER)
-      : createNodeBookCleanupQueue(db);
-    if (process.env.SNATCH_RUST_INGESTION_WORKER) {
-      claimIngestion = createRustIngestionClaim(db, process.env.SNATCH_RUST_INGESTION_WORKER);
-    }
-    if (process.env.SNATCH_RUST_RSS_WORKER) {
-      claimRss = createRustRssClaim(db, process.env.SNATCH_RUST_RSS_WORKER);
-    }
-    if (process.env.SNATCH_RUST_OUTBOUND_WORKER) {
-      claimOutbound = createRustOutboundClaim(db, process.env.SNATCH_RUST_OUTBOUND_WORKER);
-    }
-    if (process.env.SNATCH_RUST_AI_WORKER) {
-      aiQueue = createRustAiQueue(db, process.env.SNATCH_RUST_AI_WORKER);
-    }
     await migrate(db);
     if (config.singleUser) await seedAdmin(db, { email: process.env.ADMIN_EMAIL, password: process.env.ADMIN_PASSWORD });
   } catch (error) {
@@ -63,14 +32,14 @@ async function main() {
 
   const root = fileURLToPath(new URL('../../web/dist/', import.meta.url));
   const app = createHttpApp(createApp(db, config), root);
+  const ebookQueue = createNodeEbookQueue(db);
+  const bookCleanupQueue = createNodeBookCleanupQueue(db);
 
   const server = serve({ fetch: app.fetch, port: 3000 });
   const stopWorker = startWorker(db, ingest, {
-    interactive: [() => extractOne(db, undefined, ebookQueue), () => workAi(db, aiQueue), () => deliverOne(db, claimOutbound)],
+    interactive: [() => extractOne(db, undefined, ebookQueue), () => workAi(db), () => deliverOne(db)],
     maintenance: [() => cleanDeletedBook(db, bookCleanupQueue)],
     rss,
-    claimIngestion,
-    claimRss,
   });
   let shutdownStarted = false;
   async function shutdown() {

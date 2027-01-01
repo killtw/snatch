@@ -6,13 +6,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { workAi } from '../src/ai.js';
-import { createRustAiQueue } from '../src/ai-rust.js';
+import { createRustAiQueue } from './support/ai-rust.js';
 import { createApp } from '../src/app.js';
 import { createSession, createToken } from '../src/auth.js';
 import { Database, migrate } from '../src/db.js';
 import { workOne } from '../src/worker.js';
 
-const runner = process.env.SNATCH_RUST_AI_WORKER;
+const runner = process.env.SNATCH_TEST_RUST_AI_WORKER;
 
 test('BYOK with SQLite and an OpenAI-compatible HTTP provider (' + (runner ? 'Rust' : 'Node') + ')', { timeout: 20_000 }, async (t) => {
   const previousAllowPrivate = process.env.ALLOW_PRIVATE_FETCH;

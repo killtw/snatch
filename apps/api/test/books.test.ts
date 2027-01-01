@@ -12,15 +12,15 @@ import { createApp } from '../src/app.js';
 import { createToken } from '../src/auth.js';
 import { bookStorage, type StorageAdapter } from '../src/book-storage.js';
 import { createNodeBookCleanupQueue } from '../src/book-cleanup-jobs.js';
-import { createRustBookCleanupQueue } from '../src/book-cleanup-rust.js';
+import { createRustBookCleanupQueue } from './support/book-cleanup-rust.js';
 import { extractOne } from '../src/books.js';
 import { Database, migrate } from '../src/db.js';
 import { createNodeEbookQueue } from '../src/ebook-jobs.js';
-import { createRustEbookQueue } from '../src/ebook-rust.js';
+import { createRustEbookQueue } from './support/ebook-rust.js';
 import { cleanDeletedBook, deleteItem } from '../src/mcp-items.js';
 
-const runner = process.env.SNATCH_RUST_EBOOK_WORKER;
-const cleanupRunner = process.env.SNATCH_RUST_BOOK_CLEANUP_WORKER;
+const runner = process.env.SNATCH_TEST_RUST_EBOOK_WORKER;
+const cleanupRunner = process.env.SNATCH_TEST_RUST_BOOK_CLEANUP_WORKER;
 
 const cover = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aCpoAAAAASUVORK5CYII=', 'base64');
 const zipFiles = new Map<string, string | Buffer>([

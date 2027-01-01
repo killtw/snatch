@@ -1,13 +1,13 @@
 import { execFile } from 'node:child_process';
 import { accessSync, constants } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import { hasDueAiJob, type AiJobQueue } from './ai-jobs.js';
-import type { Database } from './db.js';
+import { hasDueAiJob, type AiJobQueue } from '../../src/ai-jobs.js';
+import type { Database } from '../../src/db.js';
 
 export function createRustAiQueue(db: Database, runner: string): AiJobQueue {
   const path = db.sqlite.location();
   if (!path) throw new Error('Rust AI jobs require a file-backed SQLite database');
-  if (!isAbsolute(runner)) throw new Error('SNATCH_RUST_AI_WORKER must be an absolute executable path');
+  if (!isAbsolute(runner)) throw new Error('SNATCH_TEST_RUST_AI_WORKER must be an absolute executable path');
   accessSync(runner, constants.X_OK);
 
   const request = (message: object) => new Promise<string>((resolve, reject) => {
