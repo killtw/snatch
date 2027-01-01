@@ -1,81 +1,37 @@
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
-import { once } from 'node:events';
-import { accessSync, constants } from 'node:fs';
-import { mkdir, mkdtemp, readFile, readlink, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { createInterface } from 'node:readline';
+import { readFile, readlink, readdir, stat, symlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-
-assert.ok(process.env.SNATCH_RUST_API_BINARY, 'Set SNATCH_RUST_API_BINARY to the built Rust API');
-const rustBinary = resolve(process.env.SNATCH_RUST_API_BINARY);
-accessSync(rustBinary, constants.X_OK);
-
-const writable = { SNATCH_RUST_API_DATABASE_WRITE: 'true' };
-const loopback = { SNATCH_RUST_API_HOST: '127.0.0.1', SNATCH_RUST_API_PORT: '0' };
-
-async function fixture(t) {
-  const dir = await mkdtemp(join(tmpdir(), 'snatch-rust-migrate-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const root = join(dir, 'reader');
-  const storage = join(dir, 'storage');
-  await mkdir(root);
-  await mkdir(storage);
-  await writeFile(join(root, 'index.html'), '<!doctype html><title>Snatch</title>');
-  return { dir, root, storage };
-}
-
-function run(args, cwd, env, status) {
-  const result = spawnSync(rustBinary, args, { cwd, env, encoding: 'utf8', timeout: 5_000, killSignal: 'SIGKILL' });
-  assert.ifError(result.error);
-  assert.equal(result.status, status, result.stderr);
-  return result.stderr;
-}
+import { fixture, writable } from './rust-api-fixture.mjs';
 
 test('Rust migrate creates a private database outside the checkout and the API opens it', { timeout: 30_000 }, async (t) => {
-  const { dir, root, storage } = await fixture(t);
+  const { dir, storage, run, start } = await fixture(t);
   const path = join(storage, 'reader.db');
-  const env = { SNATCH_RUST_API_DATABASE_PATH: path, SNATCH_WEB_ROOT: root };
+  const env = { SNATCH_RUST_API_DATABASE_PATH: path };
   for (const settings of [env, writable, { ...env, ...writable, SNATCH_RUST_API_DATABASE_PATH: 'relative.db' }]) {
-    run(['migrate'], dir, settings, 1);
+    run(['migrate'], settings, 1);
   }
   for (const settings of [env, { ...env, ...writable }]) {
-    run([], dir, { ...loopback, ...settings }, 1);
+    run([], settings, 1);
   }
   assert.deepEqual((await readdir(dir)).sort(), ['reader', 'storage']);
   assert.deepEqual(await readdir(storage), []);
 
   const migrateEnv = { ...env, ...writable, SNATCH_RUST_API_PORT: 'invalid' };
-  run(['migrate'], dir, migrateEnv, 0);
-  run(['migrate'], dir, migrateEnv, 0);
+  run(['migrate'], migrateEnv, 0);
+  run(['migrate'], migrateEnv, 0);
   assert.deepEqual(await readdir(storage), ['reader.db']);
   assert.equal((await stat(path)).mode & 0o777, 0o600);
 
-  const child = spawn(rustBinary, [], { cwd: dir, env: { ...loopback, ...env }, stdio: ['ignore', 'pipe', 'inherit'] });
-  const closed = once(child, 'close');
-  const lines = createInterface({ input: child.stdout });
-  try {
-    const [line] = await Promise.race([
-      once(lines, 'line', { signal: AbortSignal.timeout(5_000) }),
-      closed.then(([code, signal]) => { throw new Error('Rust API exited before startup: ' + (code ?? signal)); }),
-    ]);
-    const address = new URL(line.split(' ').at(-1));
-    assert.equal(address.hostname, '127.0.0.1');
-    assert.ok(Number(address.port) > 0);
-    const response = await fetch(new URL('/api/health', address), { signal: AbortSignal.timeout(5_000), redirect: 'error' });
-    assert.equal(response.status, 200);
-    await response.body.cancel();
-  } finally {
-    lines.close();
-    child.kill('SIGKILL');
-    await closed;
-  }
+  const { port } = await start(env);
+  const response = await fetch('http://127.0.0.1:' + port + '/api/health', { signal: AbortSignal.timeout(5_000), redirect: 'error' });
+  assert.equal(response.status, 200);
+  await response.body.cancel();
 });
 
 test('Rust migrate protects the Reader root and refuses to replace symlinks or non-SQLite files', { timeout: 30_000 }, async (t) => {
-  const { root, storage } = await fixture(t);
+  const { root, storage, run } = await fixture(t);
   const readerAlias = join(storage, 'reader');
   const link = join(storage, 'link.db');
   const absent = join(storage, 'absent.db');
@@ -86,7 +42,7 @@ test('Rust migrate protects the Reader root and refuses to replace symlinks or n
   await writeFile(other, 'fixture bytes');
   await writeFile(orphan + '-wal', 'fixture sidecar');
   for (const path of [join(readerAlias, 'hidden.db'), link, other, orphan]) {
-    run(['migrate'], storage, { ...writable, SNATCH_WEB_ROOT: root, SNATCH_RUST_API_DATABASE_PATH: path }, 1);
+    run(['migrate'], { ...writable, SNATCH_RUST_API_DATABASE_PATH: path }, 1);
   }
   await assert.rejects(stat(join(root, 'hidden.db')), { code: 'ENOENT' });
   await assert.rejects(stat(absent), { code: 'ENOENT' });
@@ -97,7 +53,7 @@ test('Rust migrate protects the Reader root and refuses to replace symlinks or n
 });
 
 test('Rust migrate upgrades the shared baseline and rolls back all pending SQL on failure', { timeout: 15_000 }, async (t) => {
-  const { dir, root, storage } = await fixture(t);
+  const { storage, run } = await fixture(t);
   const path = join(storage, 'legacy.db');
   const baseline = await readFile(new URL('../../packages/sqlite-migrations/migrations/001_baseline.sql', import.meta.url), 'utf8');
   const db = new DatabaseSync(path);
@@ -110,17 +66,17 @@ test('Rust migrate upgrades the shared baseline and rolls back all pending SQL o
       INSERT INTO book_cleanup_jobs (tenant_id, item_id) VALUES ('reader', 'legacy-book');
       ALTER TABLE book_cleanup_jobs ADD COLUMN lease_until TEXT;
     `);
-    const env = { ...writable, SNATCH_WEB_ROOT: root, SNATCH_RUST_API_DATABASE_PATH: path };
+    const env = { ...writable, SNATCH_RUST_API_DATABASE_PATH: path };
     const migrationNames = () => db.prepare('SELECT name FROM schema_migrations ORDER BY name').all().map(row => row.name);
 
-    assert.match(run(['migrate'], dir, env, 1), /003_book_cleanup_lease[.]sql:.*duplicate column name: lease_until/);
+    assert.match(run(['migrate'], env, 1), /003_book_cleanup_lease[.]sql:.*duplicate column name: lease_until/);
     assert.deepEqual(migrationNames(), ['001_baseline.sql']);
     assert.throws(() => db.prepare('SELECT cover_key FROM ebooks'), /no such column/);
     assert.throws(() => db.prepare('SELECT lease_token FROM book_cleanup_jobs'), /no such column/);
     db.exec('ALTER TABLE book_cleanup_jobs DROP COLUMN lease_until');
 
-    run(['migrate'], dir, env, 0);
-    run(['migrate'], dir, env, 0);
+    run(['migrate'], env, 0);
+    run(['migrate'], env, 0);
     assert.deepEqual(migrationNames(), ['001_baseline.sql', '002_ebook_cover_key.sql', '003_book_cleanup_lease.sql']);
     assert.deepEqual(db.prepare('SELECT cover_key FROM ebooks').all(), []);
     const jobs = db.prepare('SELECT tenant_id, item_id, lease_token, lease_until FROM book_cleanup_jobs').all();
