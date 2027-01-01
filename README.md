@@ -4,6 +4,16 @@ Save a URL to your inbox, read the article, and move it to Later or Archive. Fil
 
 ## Start the reader
 
+### Single executable
+
+On macOS or Linux, extract the matching archive from the Standalone workflow and run `./snatch` from a writable directory. Enter your email and password at the first prompt, then sign in at <http://127.0.0.1:3000>. Use `./snatch serve --port 8080` to change the port. The server listens only on loopback.
+
+Start in the same directory each time. Snatch keeps the account, SQLite database and books under `./data` and unpacks the embedded Reader into a private temporary directory. Stop Snatch and back up the entire data directory before upgrading. For unattended setup, run `./snatch setup reader@example.org` with the password on standard input.
+
+HTTP extraction and RSS work without Chromium. For JavaScript rendering on Linux, set `SNATCH_RUST_API_CHROMIUM` and follow the namespace requirements below. PDF processing needs Poppler's `pdfinfo` and `pdftotext`, plus `prlimit` on Linux.
+
+To build from source, run `pnpm install --frozen-lockfile` and `pnpm build:standalone` in Devbox. The executable is `apps/api-rust/target/release/snatch`.
+
 ### Docker Compose
 
 1. Install Docker with Compose.
