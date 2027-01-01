@@ -1,8 +1,4 @@
-use std::{
-    collections::HashSet,
-    sync::mpsc::{Receiver, RecvTimeoutError},
-    time::Duration,
-};
+use std::{collections::HashSet, time::Duration};
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use data_encoding::HEXLOWER;
@@ -14,49 +10,47 @@ use time::{
     OffsetDateTime,
     format_description::well_known::{Rfc2822, Rfc3339},
 };
-use tokio::runtime::Handle;
+use tokio::sync::oneshot;
 use url::Url;
 
 use crate::{
     content::{clean_html, to_markdown},
     feed_fetch::{ResourceTransport, alternate_link, feed_bases, feed_url},
     items::trim_text,
+    worker,
 };
 
-pub fn run_background(mut conn: Connection, api_port: u16, stop: Receiver<()>) {
-    let runtime = Handle::current();
-    let mut delay = Duration::ZERO;
-    while stop.recv_timeout(delay) == Err(RecvTimeoutError::Timeout) {
-        delay = match poll_one(&mut conn, api_port, &runtime) {
-            Ok(true) => Duration::ZERO,
-            Ok(false) => Duration::from_secs(1),
-            Err(_) => {
-                eprintln!("Could not process a SQLite RSS poll");
-                Duration::from_secs(1)
-            }
-        };
-    }
-}
-
-fn poll_one(
-    conn: &mut Connection,
+pub fn run_background(
+    conn: Connection,
     api_port: u16,
-    runtime: &Handle,
-) -> Result<bool, Box<dyn std::error::Error>> {
-    let Some(key) = rss::next_due(conn)? else {
-        return Ok(false);
-    };
-    let Some(claim) = rss::claim(conn, &key)? else {
-        return Ok(false);
-    };
-    let result = runtime.block_on(fetch_poll(&claim, api_port));
-    rss::finish(conn, &key, &claim.token, result)?;
-    Ok(true)
+    concurrency: usize,
+    stop: oneshot::Receiver<()>,
+) {
+    worker::run(
+        conn,
+        concurrency,
+        stop,
+        Duration::from_secs(1),
+        "Could not process a SQLite RSS poll",
+        |conn, _| -> rusqlite::Result<_> {
+            let Some(key) = rss::next_due(conn)? else {
+                return Ok(None);
+            };
+            let Some(claim) = rss::claim(conn, &key)? else {
+                return Ok(None);
+            };
+            Ok(Some(async move {
+                let result = fetch_poll(&claim, api_port).await;
+                (key, claim.token, result)
+            }))
+        },
+        |conn, (key, token, result)| rss::finish(conn, &key, &token, result),
+    );
 }
 
 async fn fetch_poll(claim: &Claim, api_port: u16) -> Option<PollResult> {
     let url = feed_url(&claim.address, None)?;
-    let transport = ResourceTransport::new(api_port)?;
+    let transport = ResourceTransport::background(api_port)?;
     let mut headers = HeaderMap::new();
     let validator_url = claim
         .validator_url

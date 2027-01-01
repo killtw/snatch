@@ -19,6 +19,7 @@ mod rss;
 mod secrets;
 mod sources;
 mod startup;
+mod worker;
 
 #[cfg(feature = "standalone")]
 mod standalone;
@@ -34,6 +35,7 @@ use std::{
 use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
+    sync::oneshot,
 };
 
 type MainResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -44,6 +46,22 @@ fn invalid_input(message: &'static str) -> io::Error {
 
 fn env_enabled(name: &str) -> bool {
     env::var(name).as_deref() == Ok("true")
+}
+
+fn worker_concurrency(name: &str) -> io::Result<usize> {
+    match env::var(name) {
+        Err(env::VarError::NotPresent) => Ok(8),
+        value => value
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .filter(|value| (1..=16).contains(value))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{name} must be an integer from 1 to 16"),
+                )
+            }),
+    }
 }
 
 fn auth_config_from_env() -> AuthConfig {
@@ -186,6 +204,8 @@ async fn serve(settings: ServerConfig) -> MainResult<()> {
         ebook_enabled,
         local_only,
     } = settings;
+    let rss_concurrency = worker_concurrency("SNATCH_RSS_CONCURRENCY")?;
+    let ingestion_concurrency = worker_concurrency("SNATCH_INGESTION_CONCURRENCY")?;
     let root = tokio::fs::canonicalize(root).await?;
     if !tokio::fs::metadata(&root).await?.is_dir() {
         return Err(io::Error::new(
@@ -353,20 +373,28 @@ async fn serve(settings: ServerConfig) -> MainResult<()> {
             outbound::run_background(conn, address.port(), outbound_stop)
         })
     });
-    let (stop_rss, rss_stop) = mpsc::channel();
+    let (stop_rss, rss_stop) = oneshot::channel();
     let rss_worker = rss_conn.map(|conn| {
-        tokio::task::spawn_blocking(move || rss::run_background(conn, address.port(), rss_stop))
+        tokio::task::spawn_blocking(move || {
+            rss::run_background(conn, address.port(), rss_concurrency, rss_stop)
+        })
     });
-    let (stop_ingestion, ingestion_stop) = mpsc::channel();
+    let (stop_ingestion, ingestion_stop) = oneshot::channel();
     let ingestion_worker = ingestion_conn.map(|conn| {
         tokio::task::spawn_blocking(move || {
             use ingestion_worker::BrowserMode;
-            let browser = match ingestion_browser.as_deref() {
+            let browser = match ingestion_browser {
                 Some(path) => BrowserMode::Chromium(path),
                 None if local_only => BrowserMode::Disabled,
                 None => BrowserMode::ExternalWorker,
             };
-            ingestion_worker::run(conn, address.port(), browser, ingestion_stop)
+            ingestion_worker::run(
+                conn,
+                address.port(),
+                browser,
+                ingestion_concurrency,
+                ingestion_stop,
+            )
         })
     });
     let (stop_ebook, ebook_stop) = mpsc::channel();

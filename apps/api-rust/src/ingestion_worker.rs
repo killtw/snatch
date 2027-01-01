@@ -1,68 +1,64 @@
-use std::{
-    borrow::Cow,
-    path::Path,
-    sync::mpsc::{Receiver, RecvTimeoutError},
-    time::Duration,
-};
+use std::{borrow::Cow, path::PathBuf, time::Duration};
 
 use axum::http::{HeaderMap, header};
 use encoding_rs::Encoding;
 use rusqlite::Connection;
 use snatch_article::{DOCUMENT_LIMIT, extract_article};
 use snatch_sqlite_migrations::ingestion::{self, FetchResult};
-use tokio::runtime::Handle;
+use tokio::sync::oneshot;
 use url::Url;
 
-use crate::feed_fetch::{BlockedDestination, ResourceTransport, feed_url};
+use crate::{
+    feed_fetch::{BlockedDestination, ResourceTransport, feed_url},
+    worker,
+};
 
 const LEASE_MS: u64 = 90_000;
 
-pub enum BrowserMode<'a> {
-    Chromium(&'a Path),
+#[derive(Clone)]
+pub enum BrowserMode {
+    Chromium(PathBuf),
     ExternalWorker,
     Disabled,
 }
 
-pub fn run(mut conn: Connection, api_port: u16, browser: BrowserMode<'_>, stop: Receiver<()>) {
-    let runtime = Handle::current();
-    let mut delay = Duration::ZERO;
-    while stop.recv_timeout(delay) == Err(RecvTimeoutError::Timeout) {
-        delay = match work_one(&mut conn, api_port, &browser, &runtime) {
-            Ok(true) => Duration::ZERO,
-            Ok(false) => Duration::from_millis(500),
-            Err(_) => {
-                eprintln!("Could not process a SQLite ingestion job");
-                Duration::from_secs(1)
-            }
-        };
-    }
-}
-
-fn work_one(
-    conn: &mut Connection,
+pub fn run(
+    conn: Connection,
     api_port: u16,
-    browser: &BrowserMode<'_>,
-    runtime: &Handle,
-) -> rusqlite::Result<bool> {
-    let claim = if matches!(browser, BrowserMode::ExternalWorker) {
-        ingestion::claim_static
-    } else {
-        ingestion::claim
-    };
-    let Some(job) = claim(conn, LEASE_MS)? else {
-        return Ok(false);
-    };
-    if !job.should_fetch() {
-        ingestion::finish(conn, &job, None)?;
-    } else {
-        match runtime.block_on(fetch(&job, api_port, browser)) {
-            FetchOutcome::Finished(result) => ingestion::finish(conn, &job, result)?,
-            FetchOutcome::NodeHandoff => {
-                ingestion::hand_off_to_browser(conn, &job)?;
-            }
-        }
-    }
-    Ok(true)
+    browser: BrowserMode,
+    concurrency: usize,
+    stop: oneshot::Receiver<()>,
+) {
+    worker::run(
+        conn,
+        concurrency,
+        stop,
+        Duration::from_millis(500),
+        "Could not process a SQLite ingestion job",
+        |conn, slot| -> rusqlite::Result<_> {
+            let browser = match &browser {
+                BrowserMode::Chromium(_) if slot != 0 => BrowserMode::ExternalWorker,
+                mode => mode.clone(),
+            };
+            let job = if !matches!(browser, BrowserMode::ExternalWorker) {
+                ingestion::claim(conn, LEASE_MS)?
+            } else {
+                ingestion::claim_static(conn, LEASE_MS)?
+            };
+            Ok(job.map(|job| async move {
+                let result = if job.should_fetch() {
+                    fetch(&job, api_port, &browser).await
+                } else {
+                    FetchOutcome::Finished(None)
+                };
+                (job, result)
+            }))
+        },
+        |conn, (job, result)| match result {
+            FetchOutcome::Finished(result) => ingestion::finish(conn, &job, result),
+            FetchOutcome::NodeHandoff => ingestion::hand_off_to_browser(conn, &job).map(|_| ()),
+        },
+    );
 }
 
 enum FetchOutcome {
@@ -70,7 +66,7 @@ enum FetchOutcome {
     NodeHandoff,
 }
 
-async fn fetch(job: &ingestion::Claim, api_port: u16, browser: &BrowserMode<'_>) -> FetchOutcome {
+async fn fetch(job: &ingestion::Claim, api_port: u16, browser: &BrowserMode) -> FetchOutcome {
     use FetchOutcome::{Finished, NodeHandoff};
 
     let Some(url) = feed_url(&job.url, None) else {
@@ -84,7 +80,7 @@ async fn fetch(job: &ingestion::Claim, api_port: u16, browser: &BrowserMode<'_>)
         .chars()
         .take(512)
         .collect();
-    let Some(transport) = ResourceTransport::new(api_port) else {
+    let Some(transport) = ResourceTransport::background(api_port) else {
         return if matches!(browser, BrowserMode::ExternalWorker) {
             NodeHandoff
         } else {

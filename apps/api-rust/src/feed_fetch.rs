@@ -1,4 +1,10 @@
-use std::{collections::HashSet, env, io, net::IpAddr, sync::LazyLock, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    env, io,
+    net::IpAddr,
+    sync::{Arc, LazyLock, Mutex, Weak},
+    time::Duration,
+};
 
 use axum::http::{HeaderMap, StatusCode, header};
 use snatch_article::{
@@ -6,7 +12,7 @@ use snatch_article::{
     feed_xml::{self, FEED_LIMIT, Feed, Link},
     transport::{HopHead, HopResponse, HttpClient, PinnedRequest, RequestMethod, TransferBudget},
 };
-use tokio::{io::AsyncWrite, net::lookup_host, time::timeout};
+use tokio::{io::AsyncWrite, net::lookup_host, sync::Semaphore, time::timeout};
 use url::{Host, Url};
 
 use crate::{items::trim_text, sources::Subscription};
@@ -81,6 +87,20 @@ pub fn alternate_link(links: &[Link], base: &Url, bases: &[Url]) -> Option<Url> 
 
 pub struct ResourceTransport {
     destination: DestinationGuard,
+    background: bool,
+}
+
+fn host_slots(host: &str) -> Arc<Semaphore> {
+    static HOSTS: LazyLock<Mutex<HashMap<String, Weak<Semaphore>>>> = LazyLock::new(Mutex::default);
+    let mut hosts = HOSTS.lock().unwrap();
+    let host = host.trim_end_matches('.');
+    if let Some(slots) = hosts.get(host).and_then(Weak::upgrade) {
+        return slots;
+    }
+    hosts.retain(|_, slots| slots.strong_count() > 0);
+    let slots = Arc::new(Semaphore::new(2));
+    hosts.insert(host.to_owned(), Arc::downgrade(&slots));
+    slots
 }
 
 struct Download<'a> {
@@ -110,6 +130,14 @@ impl ResourceTransport {
     pub fn new(api_port: u16) -> Option<Self> {
         Some(Self {
             destination: DestinationGuard::new(api_port, "ALLOW_PRIVATE_FETCH")?,
+            background: false,
+        })
+    }
+
+    pub fn background(api_port: u16) -> Option<Self> {
+        Some(Self {
+            background: true,
+            ..Self::new(api_port)?
         })
     }
 
@@ -254,6 +282,17 @@ impl ResourceTransport {
             {
                 return Err(blocked());
             }
+            let _permit = if self.background {
+                let slots = host_slots(url.host_str().ok_or_else(blocked)?);
+                Some(
+                    slots
+                        .acquire_owned()
+                        .await
+                        .expect("host semaphore stays open"),
+                )
+            } else {
+                None
+            };
             let addresses = self
                 .destination
                 .targets(&url, &mut service_addresses)

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { copyFile, mkdir, readdir, symlink, writeFile } from 'node:fs/promises';
-import { request } from 'node:http';
+import { createServer, request } from 'node:http';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
@@ -145,6 +145,46 @@ test('Rust serves Reader cache, compression and range contracts', { timeout: 15_
     assert.equal(res.headers['cache-control'], cache, path);
     assert.equal(res.bytes.length, 0, path);
   }
+});
+
+test('Rust drains claimed articles on shutdown and leaves queued work available', { timeout: 15_000 }, async t => {
+  const { storage, start, run } = await fixture(t);
+  const path = join(storage, 'queue.db');
+  const env = { ...writable, SNATCH_RUST_API_DATABASE_PATH: path, ALLOW_PRIVATE_FETCH: 'true',
+    SNATCH_RUST_API_INGESTION_WORKER: 'true', SNATCH_INGESTION_CONCURRENCY: '2' };
+  for (const name of ['SNATCH_RSS_CONCURRENCY', 'SNATCH_INGESTION_CONCURRENCY']) {
+    for (const value of ['0', '17', 'invalid']) assert.ok(run([], { ...env, [name]: value }, 1).includes(name));
+  }
+  run(['migrate'], env, 0);
+  const pending = [];
+  const ready = Promise.withResolvers();
+  const server = createServer((req, res) => {
+    pending.push(res);
+    if (pending.length === 2) ready.resolve();
+  });
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const db = new DatabaseSync(path);
+  t.after(() => db.close());
+  db.function('random_uuid', () => randomUUID());
+  db.exec("INSERT INTO tenants VALUES ('test')");
+  for (let i = 0; i < 3; i++) {
+    const id = randomUUID();
+    db.prepare("INSERT INTO items (tenant_id,id,url,title) VALUES ('test',?,?, 'Article')")
+      .run(id, 'http://127.0.0.1:' + server.address().port + '/' + i);
+    db.prepare("INSERT INTO ingestion_jobs (tenant_id,item_id,browser_only) VALUES ('test',?,0)").run(id);
+  }
+  const { child, closed, port } = await start(env);
+  await ready.promise;
+  child.kill('SIGTERM');
+  await t.waitFor(async () => {
+    await assert.rejects(getResponse(port, '/health'), { code: 'ECONNREFUSED' });
+  });
+  for (const res of pending) res.writeHead(200, { 'content-type': 'text/html' }).end(page);
+  assert.equal((await closed)[0], 0);
+  assert.equal(pending.length, 2);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM items WHERE status = 'ready'").get().n, 2);
+  assert.deepEqual(db.prepare('SELECT attempts FROM ingestion_jobs').all().map(row => row.attempts), [0]);
 });
 
 test('Rust requires explicit SQLite and worker storage configuration outside Reader', { timeout: 30_000 }, async (t) => {
