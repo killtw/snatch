@@ -2,13 +2,15 @@ import assert from 'node:assert/strict';
 import { execFile, fork, spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { access, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { availableParallelism, loadavg, release, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
-import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import { parseArgs, promisify } from 'node:util';
 import { concurrency, dynamicCount, feedCount, marker, readRounds, rssTitle, startFixture } from './benchmark-fixture.mjs';
 import { distribution, sampleIntervalMs, startSampling } from './benchmark-metrics.mjs';
 
@@ -16,8 +18,14 @@ const idleMs = 5_000;
 const timeoutMs = 90_000;
 const pollIntervalMs = 50;
 const itemPage = '/items?location=feed&fields=summary&limit=100';
-const feedsOnly = process.argv.includes('--feeds-only');
-const multiHost = process.argv.includes('--rss-multi-host');
+const { values } = parseArgs({
+  options: {
+    node: { type: 'boolean' },
+    'feeds-only': { type: 'boolean', default: false },
+    'rss-multi-host': { type: 'boolean', default: false },
+  },
+});
+const { node: nodeBackend, 'feeds-only': feedsOnly, 'rss-multi-host': multiHost } = values;
 const feedDelayMs = multiHost ? 80 : 0;
 
 async function parallel(tasks, run) {
@@ -67,9 +75,12 @@ async function startRust(binary, chromium, env, children, run) {
       SINGLE_USER_MODE: 'false', ALLOW_SIGNUP: 'true',
       ALLOW_PRIVATE_FETCH: 'true', ALLOW_PRIVATE_WEBHOOKS: 'true',
       APP_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
-      SNATCH_RUST_API_INGESTION_WORKER: 'true', SNATCH_RUST_API_CHROMIUM: chromium,
-      SNATCH_RUST_API_RSS_WORKER: 'true', SNATCH_RUST_API_OUTBOUND_WORKER: 'true', SNATCH_RUST_API_AI_WORKER: 'true',
-      SNATCH_RUST_API_EBOOK_WORKER: 'true', SNATCH_RUST_API_BOOK_CLEANUP: 'true',
+      SNATCH_RUST_API_RSS_WORKER: 'true',
+      ...(!feedsOnly && {
+        SNATCH_RUST_API_INGESTION_WORKER: 'true', SNATCH_RUST_API_CHROMIUM: chromium,
+        SNATCH_RUST_API_OUTBOUND_WORKER: 'true', SNATCH_RUST_API_AI_WORKER: 'true',
+        SNATCH_RUST_API_EBOOK_WORKER: 'true', SNATCH_RUST_API_BOOK_CLEANUP: 'true',
+      }),
     },
   };
   const signal = AbortSignal.any([run.signal, AbortSignal.timeout(30_000)]);
@@ -341,12 +352,11 @@ async function main() {
     workload: { feedCount, dynamicCount, idleMs, concurrency, readRounds, sampleIntervalMs, pollIntervalMs, timeoutMs, feedsOnly, multiHost, feedDelayMs },
     scenes: [],
   };
-  const rustBinary = process.env.SNATCH_RUST_API_BINARY;
   const chromium = process.env.SNATCH_TEST_CHROMIUM;
   const rssLimit = process.env.SNATCH_RSS_CONCURRENCY;
-  report.backend = rustBinary === undefined ? 'node' : 'rust';
-  report.chromiumMode = rustBinary === undefined ? 'playwright-server' : 'isolated-per-job';
-  report.extractor = rustBinary === undefined ? 'typescript' : 'rust';
+  report.backend = nodeBackend ? 'node' : 'rust';
+  report.chromiumMode = nodeBackend ? 'playwright-server' : feedsOnly ? 'none' : 'isolated-per-job';
+  report.extractor = nodeBackend ? 'typescript' : 'rust';
   const children = [];
   let fixture;
   let db;
@@ -362,10 +372,19 @@ async function main() {
     const databasePath = join(directory, 'snatch.db');
     let port;
     let pids;
-    if (rustBinary !== undefined) {
-      assert.equal(process.platform, 'linux', 'The isolated Rust browser requires Linux');
+    if (!nodeBackend) {
+      if (!feedsOnly) {
+        assert.equal(process.platform, 'linux', 'The isolated Rust browser requires Linux. Use --feeds-only on macOS');
+        assert.ok(chromium && isAbsolute(chromium), 'Set SNATCH_TEST_CHROMIUM to an absolute Chromium path');
+      }
+      const rustBinary = process.env.SNATCH_RUST_API_BINARY ??
+        fileURLToPath(new URL('../apps/api-rust/target/release/snatch-api', import.meta.url));
       assert.ok(isAbsolute(rustBinary), 'Set SNATCH_RUST_API_BINARY to an absolute API binary path');
-      assert.ok(chromium && isAbsolute(chromium), 'Set SNATCH_TEST_CHROMIUM to an absolute Chromium path');
+      try {
+        await access(rustBinary, constants.X_OK);
+      } catch {
+        throw new Error('Run pnpm build:rust-api or set SNATCH_RUST_API_BINARY to an executable API binary');
+      }
       const rust = await startRust(rustBinary, chromium, env, children, run);
       port = rust.port;
       pids = { appPid: rust.app.pid };

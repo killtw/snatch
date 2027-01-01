@@ -109,7 +109,7 @@ jobs:
           for round in {1..5}; do
             status=0
             env -i PATH="$PATH" TMPDIR="$RUNNER_TEMP" SNATCH_TEST_CHROMIUM="$SNATCH_TEST_CHROMIUM" \
-              node scripts/benchmark.mjs > "$results/node-$round.json" || status=1
+              node scripts/benchmark.mjs --node > "$results/node-$round.json" || status=1
             env -i PATH="$PATH" TMPDIR="$RUNNER_TEMP" SNATCH_TEST_CHROMIUM="$SNATCH_TEST_CHROMIUM" \
               SNATCH_RUST_API_BINARY="$api_bin" node scripts/benchmark.mjs > "$results/rust-$round.json" || status=1
             for backend in node rust; do
