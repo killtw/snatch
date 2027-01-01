@@ -30,7 +30,7 @@ jobs:
           pnpm build:rust-api
           SNATCH_RUST_API_BINARY="$PWD/apps/api-rust/target/release/snatch-api" \
             pnpm --filter @snatch/api exec tsx --test test/http.test.ts
-      - name: Verify isolated Chromium rendering through Rust CDP
+      - name: Verify isolated Chromium and Rust browser ingestion
         run: |
           test "$(uname -s)" = Linux
           PLAYWRIGHT_BROWSERS_PATH=0 pnpm --filter @snatch/ingest exec playwright-core install --with-deps --no-shell chromium
@@ -43,17 +43,23 @@ jobs:
           test -x "$artifact"
           test_bin="$RUNNER_TEMP/snatch-chromium-test-bin"
           install -m 700 "$artifact" "$test_bin"
-          # Allow nested user namespaces only for the Chromium test and its children.
+          api_bin="$RUNNER_TEMP/snatch-chromium-api-test-bin"
+          install -m 700 apps/api-rust/target/release/snatch-api "$api_bin"
+          # Allow nested user namespaces only for the test binaries and their children.
           profile="$RUNNER_TEMP/snatch-chromium-test"
           cat > "$profile" <<EOF
           abi <abi/4.0>,
           profile snatch-chromium-test "$test_bin" flags=(unconfined) {
             userns,
           }
+          profile snatch-chromium-api-test "$api_bin" flags=(unconfined) {
+            userns,
+          }
           EOF
           sudo apparmor_parser -a "$profile"
           trap 'sudo apparmor_parser -R "$profile"' EXIT
           "$test_bin" --ignored
+          SNATCH_RUST_API_BINARY="$api_bin" pnpm --filter @snatch/api exec tsx --test +            --test-name-pattern='renders dynamic articles through isolated Chromium' test/worker.test.ts
       - run: pnpm build:rust-migrations
       - name: Verify SQLite migrations across Rust and Node
         run: |

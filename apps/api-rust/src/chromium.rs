@@ -16,11 +16,12 @@ use tokio::time::{Instant, timeout, timeout_at};
 const MAX_FRAME: u64 = 16 * 1024 * 1024;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 
-/// A private CDP connection. Only one command can be in flight.
+/// A private CDP connection. Match pipelined responses by command ID.
 pub struct Chromium {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
     next_id: u64,
+    incoming: Vec<u8>,
 }
 
 impl Chromium {
@@ -90,6 +91,7 @@ impl Chromium {
             reader: BufReader::new(UnixStream::from_std(reader)?),
             writer: UnixStream::from_std(writer)?,
             next_id: 1,
+            incoming: Vec::new(),
         };
         let child_read_fd = fcntl_dupfd_cloexec(&chromium_reader, 5)?;
         let child_write_fd = fcntl_dupfd_cloexec(&chromium_writer, 5)?;
@@ -153,13 +155,35 @@ impl Chromium {
 
     /// Send a CDP command to the browser or a flattened target session.
     /// Keep the command alive until it resolves or let the enclosing job time out.
-    /// Unsolicited protocol events are discarded.
+    /// Discards other messages. Use `send` and `receive` when handling events.
     pub async fn command(
         &mut self,
         session: Option<&str>,
         method: &str,
         params: Value,
     ) -> io::Result<Value> {
+        let id = self.send(session, method, params).await?;
+        loop {
+            let response = self.receive().await?;
+            if response["id"].as_u64() == Some(id) {
+                return Self::result(response);
+            }
+        }
+    }
+
+    pub fn result(mut response: Value) -> io::Result<Value> {
+        if let Some(error) = response.get("error") {
+            return Err(io::Error::other(error.to_string()));
+        }
+        Ok(response["result"].take())
+    }
+
+    pub async fn send(
+        &mut self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> io::Result<u64> {
         let id = self.next_id;
         self.next_id += 1;
         let mut request = json!({ "id": id, "method": method, "params": params });
@@ -169,29 +193,25 @@ impl Chromium {
         let mut frame = serde_json::to_vec(&request)?;
         frame.push(0);
         self.writer.write_all(&frame).await?;
+        Ok(id)
+    }
 
-        loop {
-            frame.clear();
-            (&mut self.reader)
-                .take(MAX_FRAME)
-                .read_until(0, &mut frame)
-                .await?;
-            if frame.last() != Some(&0) {
-                return Err(if frame.len() as u64 == MAX_FRAME {
-                    io::Error::new(io::ErrorKind::InvalidData, "CDP frame exceeds limit")
-                } else {
-                    io::Error::new(io::ErrorKind::UnexpectedEof, "Chromium closed the CDP pipe")
-                });
-            }
-            frame.pop();
-            let mut response: Value = serde_json::from_slice(&frame)?;
-            if response["id"].as_u64() != Some(id) {
-                continue;
-            }
-            if let Some(error) = response.get("error") {
-                return Err(io::Error::other(format!("{method}: {error}")));
-            }
-            return Ok(response["result"].take());
+    /// Keep partial frames across cancellations when polling CDP alongside HTTP transfers.
+    pub async fn receive(&mut self) -> io::Result<Value> {
+        (&mut self.reader)
+            .take(MAX_FRAME - self.incoming.len() as u64)
+            .read_until(0, &mut self.incoming)
+            .await?;
+        if self.incoming.last() != Some(&0) {
+            return Err(if self.incoming.len() as u64 == MAX_FRAME {
+                io::Error::new(io::ErrorKind::InvalidData, "CDP frame exceeds limit")
+            } else {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "Chromium closed the CDP pipe")
+            });
         }
+        self.incoming.pop();
+        let message = serde_json::from_slice(&self.incoming)?;
+        self.incoming.clear();
+        Ok(message)
     }
 }

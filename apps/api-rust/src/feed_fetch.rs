@@ -83,6 +83,20 @@ pub struct ResourceTransport {
     destination: DestinationGuard,
 }
 
+struct Download<'a> {
+    limit: usize,
+    budget: &'a TransferBudget,
+    conditional: Option<(&'a Url, &'a HeaderMap)>,
+    asset: Option<BrowserAsset<'a>>,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub struct BrowserAsset<'a> {
+    pub origin: &'a url::Origin,
+    pub headers: &'a HeaderMap,
+    pub head: bool,
+}
+
 struct DestinationGuard {
     own_addresses: HashSet<IpAddr>,
     browser_host: String,
@@ -142,9 +156,45 @@ impl ResourceTransport {
         limit: usize,
         conditional: Option<(&Url, &HeaderMap)>,
     ) -> io::Result<(Url, HopResponse)> {
+        self.download_response(
+            url,
+            Download {
+                limit,
+                budget: &TransferBudget::new(limit),
+                conditional,
+                asset: None,
+            },
+        )
+        .await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub async fn download_for_browser(
+        &self,
+        url: Url,
+        limit: usize,
+        budget: &TransferBudget,
+        asset: Option<BrowserAsset<'_>>,
+    ) -> io::Result<(Url, HopResponse)> {
+        self.download_response(
+            url,
+            Download {
+                limit,
+                budget,
+                conditional: None,
+                asset,
+            },
+        )
+        .await
+    }
+
+    async fn download_response(
+        &self,
+        url: Url,
+        request: Download<'_>,
+    ) -> io::Result<(Url, HopResponse)> {
         let mut body = Vec::new();
-        let (url, HopHead { status, headers }) =
-            self.fetch_to(url, limit, &mut body, conditional).await?;
+        let (url, HopHead { status, headers }) = self.fetch_to(url, &mut body, request).await?;
         Ok((
             url,
             HopResponse {
@@ -161,19 +211,27 @@ impl ResourceTransport {
         limit: usize,
         output: &mut (impl AsyncWrite + Unpin),
     ) -> io::Result<(Url, StatusCode)> {
-        self.fetch_to(url, limit, output, None)
-            .await
-            .map(|(url, head)| (url, head.status))
+        self.fetch_to(
+            url,
+            output,
+            Download {
+                limit,
+                budget: &TransferBudget::new(limit),
+                conditional: None,
+                asset: None,
+            },
+        )
+        .await
+        .map(|(url, head)| (url, head.status))
     }
 
     async fn fetch_to(
         &self,
         url: Url,
-        limit: usize,
         output: &mut (impl AsyncWrite + Unpin),
-        conditional: Option<(&Url, &HeaderMap)>,
+        request: Download<'_>,
     ) -> io::Result<(Url, HopHead)> {
-        timeout(FETCH_TIMEOUT, self.follow(url, limit, output, conditional))
+        timeout(FETCH_TIMEOUT, self.follow(url, output, request))
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
     }
@@ -181,15 +239,19 @@ impl ResourceTransport {
     async fn follow(
         &self,
         mut url: Url,
-        limit: usize,
         output: &mut (impl AsyncWrite + Unpin),
-        conditional: Option<(&Url, &HeaderMap)>,
+        request: Download<'_>,
     ) -> io::Result<(Url, HopHead)> {
-        let budget = TransferBudget::new(limit);
         let mut service_addresses = None;
         for redirects in 0..=REDIRECT_LIMIT {
             url.set_fragment(None);
-            if !is_http_url(&url) || url.as_str().encode_utf16().count() > 8192 {
+            if !is_http_url(&url)
+                || url.as_str().encode_utf16().count() > 8192
+                || request
+                    .asset
+                    .as_ref()
+                    .is_some_and(|asset| url.origin() != *asset.origin)
+            {
                 return Err(blocked());
             }
             let addresses = self
@@ -201,13 +263,26 @@ impl ResourceTransport {
                     PinnedRequest {
                         url: url.clone(),
                         addresses,
-                        method: RequestMethod::Get,
-                        headers: conditional
-                            .filter(|(target, _)| *target == &url)
-                            .map_or_else(HeaderMap::new, |(_, headers)| headers.clone()),
-                        limit,
+                        method: if request.asset.as_ref().is_some_and(|asset| asset.head) {
+                            RequestMethod::Head
+                        } else {
+                            RequestMethod::Get
+                        },
+                        headers: request
+                            .asset
+                            .as_ref()
+                            .map(|asset| asset.headers)
+                            .or_else(|| {
+                                request
+                                    .conditional
+                                    .filter(|(target, _)| *target == &url)
+                                    .map(|(_, headers)| headers)
+                            })
+                            .cloned()
+                            .unwrap_or_default(),
+                        limit: request.limit,
                     },
-                    &budget,
+                    request.budget,
                     output,
                 )
                 .await?;

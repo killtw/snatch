@@ -105,7 +105,8 @@ pub fn finish(
         conn.execute(
             "UPDATE ingestion_jobs SET lease_token = NULL, lease_until = NULL,
                available_at = strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', ?4)
-             WHERE tenant_id = ?1 AND item_id = ?2 AND lease_token = ?3",
+             WHERE tenant_id = ?1 AND item_id = ?2 AND lease_token = ?3
+               AND lease_until > strftime('%Y-%m-%dT%H:%M:%f000Z', 'now')",
             params![job.tenant_id, job.item_id, job.token, backoff],
         )?;
         return Ok(());
@@ -113,7 +114,8 @@ pub fn finish(
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let removed = tx.execute(
-        "DELETE FROM ingestion_jobs WHERE tenant_id = ?1 AND item_id = ?2 AND lease_token = ?3",
+        "DELETE FROM ingestion_jobs WHERE tenant_id = ?1 AND item_id = ?2 AND lease_token = ?3
+           AND lease_until > strftime('%Y-%m-%dT%H:%M:%f000Z', 'now')",
         params![job.tenant_id, job.item_id, job.token],
     )?;
     if removed == 0 {

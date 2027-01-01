@@ -1,5 +1,6 @@
 use std::{
     borrow::Cow,
+    path::Path,
     sync::mpsc::{Receiver, RecvTimeoutError},
     time::Duration,
 };
@@ -10,21 +11,17 @@ use rusqlite::Connection;
 use snatch_article::{DOCUMENT_LIMIT, extract_article};
 use snatch_sqlite_migrations::ingestion::{self, FetchResult};
 use tokio::runtime::Handle;
+use url::Url;
 
 use crate::feed_fetch::{BlockedDestination, ResourceTransport, feed_url};
 
 const LEASE_MS: u64 = 90_000;
 
-enum StaticOutcome {
-    Finished(FetchResult),
-    BrowserFallback,
-}
-
-pub fn run(mut conn: Connection, api_port: u16, stop: Receiver<()>) {
+pub fn run(mut conn: Connection, api_port: u16, browser: Option<&Path>, stop: Receiver<()>) {
     let runtime = Handle::current();
     let mut delay = Duration::ZERO;
     while stop.recv_timeout(delay) == Err(RecvTimeoutError::Timeout) {
-        delay = match work_one(&mut conn, api_port, &runtime) {
+        delay = match work_one(&mut conn, api_port, browser, &runtime) {
             Ok(true) => Duration::ZERO,
             Ok(false) => Duration::from_millis(500),
             Err(_) => {
@@ -35,16 +32,26 @@ pub fn run(mut conn: Connection, api_port: u16, stop: Receiver<()>) {
     }
 }
 
-fn work_one(conn: &mut Connection, api_port: u16, runtime: &Handle) -> rusqlite::Result<bool> {
-    let Some(job) = ingestion::claim_static(conn, LEASE_MS)? else {
+fn work_one(
+    conn: &mut Connection,
+    api_port: u16,
+    browser: Option<&Path>,
+    runtime: &Handle,
+) -> rusqlite::Result<bool> {
+    let claim = if browser.is_some() {
+        ingestion::claim
+    } else {
+        ingestion::claim_static
+    };
+    let Some(job) = claim(conn, LEASE_MS)? else {
         return Ok(false);
     };
     if !job.should_fetch() {
         ingestion::finish(conn, &job, None)?;
     } else {
-        match runtime.block_on(fetch(&job.url, api_port)) {
-            StaticOutcome::Finished(result) => ingestion::finish(conn, &job, Some(result))?,
-            StaticOutcome::BrowserFallback => {
+        match runtime.block_on(fetch(&job, api_port, browser)) {
+            FetchOutcome::Finished(result) => ingestion::finish(conn, &job, result)?,
+            FetchOutcome::NodeHandoff => {
                 ingestion::hand_off_to_browser(conn, &job)?;
             }
         }
@@ -52,49 +59,88 @@ fn work_one(conn: &mut Connection, api_port: u16, runtime: &Handle) -> rusqlite:
     Ok(true)
 }
 
-async fn fetch(value: &str, api_port: u16) -> StaticOutcome {
-    use StaticOutcome::{BrowserFallback, Finished};
+enum FetchOutcome {
+    Finished(Option<FetchResult>),
+    NodeHandoff,
+}
 
-    let Some(url) = feed_url(value, None) else {
-        return Finished(FetchResult::Blocked {
+async fn fetch(job: &ingestion::Claim, api_port: u16, browser: Option<&Path>) -> FetchOutcome {
+    use FetchOutcome::{Finished, NodeHandoff};
+
+    let Some(url) = feed_url(&job.url, None) else {
+        return Finished(Some(FetchResult::Blocked {
             title: String::new(),
-        });
+        }));
     };
-    let title = url
+    let title: String = url
         .host_str()
         .unwrap_or_default()
         .chars()
         .take(512)
         .collect();
     let Some(transport) = ResourceTransport::new(api_port) else {
-        return BrowserFallback;
+        return if browser.is_some() {
+            Finished(None)
+        } else {
+            NodeHandoff
+        };
     };
-    let (url, response) = match transport.download_document(url, DOCUMENT_LIMIT, None).await {
+    if !job.browser_only
+        && let Some(result) = fetch_static(&transport, &url, &title).await
+    {
+        return Finished(Some(result));
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(executable) = browser {
+        let result = match crate::browser_ingest::render(executable, &transport, url).await {
+            Ok(Some((url, html))) => {
+                article_result(&html, &url, &title).or(Some(FetchResult::Blocked { title }))
+            }
+            Ok(None) => Some(FetchResult::Blocked { title }),
+            Err(error) if blocked_destination(&error) => Some(FetchResult::Blocked { title }),
+            Err(_) => None,
+        };
+        return Finished(result);
+    }
+    NodeHandoff
+}
+
+fn blocked_destination(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<BlockedDestination>())
+}
+
+async fn fetch_static(
+    transport: &ResourceTransport,
+    url: &Url,
+    title: &str,
+) -> Option<FetchResult> {
+    let (url, response) = match transport
+        .download_document(url.clone(), DOCUMENT_LIMIT, None)
+        .await
+    {
         Ok(response) => response,
-        Err(error)
-            if error
-                .get_ref()
-                .is_some_and(|cause| cause.is::<BlockedDestination>()) =>
-        {
-            return Finished(FetchResult::Blocked { title });
+        Err(error) if blocked_destination(&error) => {
+            return Some(FetchResult::Blocked {
+                title: title.to_owned(),
+            });
         }
-        Err(_) => return BrowserFallback,
+        Err(_) => return None,
     };
     if !response.status.is_success() {
-        return BrowserFallback;
+        return None;
     }
-    let Some(html) = decode_html(&response.headers, &response.body) else {
-        return BrowserFallback;
-    };
-    let Ok(article) = extract_article(&html, &url) else {
-        return BrowserFallback;
-    };
-    let Some(content) = article.content else {
-        return BrowserFallback;
-    };
-    Finished(FetchResult::Ready {
+    let html = decode_html(&response.headers, &response.body)?;
+    article_result(&html, &url, title)
+}
+
+fn article_result(html: &str, url: &Url, title: &str) -> Option<FetchResult> {
+    let article = extract_article(html, url).ok()?;
+    let content = article.content?;
+    Some(FetchResult::Ready {
         title: if article.title.is_empty() {
-            title
+            title.to_owned()
         } else {
             article.title
         },
@@ -103,19 +149,19 @@ async fn fetch(value: &str, api_port: u16) -> StaticOutcome {
     })
 }
 
-fn decode_html<'a>(headers: &HeaderMap, body: &'a [u8]) -> Option<Cow<'a, str>> {
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .map(|value| value.to_str().ok()?.trim().parse::<mime::Mime>().ok());
-    let content_type = match content_type {
-        Some(Some(value))
-            if matches!(value.essence_str(), "text/html" | "application/xhtml+xml") =>
-        {
-            Some(value)
+pub fn html_type(headers: &HeaderMap) -> Option<Option<mime::Mime>> {
+    match headers.get(header::CONTENT_TYPE) {
+        Some(value) => {
+            let mime = value.to_str().ok()?.trim().parse::<mime::Mime>().ok()?;
+            matches!(mime.essence_str(), "text/html" | "application/xhtml+xml")
+                .then_some(Some(mime))
         }
-        Some(_) => return None,
-        None => None,
-    };
+        None => Some(None),
+    }
+}
+
+fn decode_html<'a>(headers: &HeaderMap, body: &'a [u8]) -> Option<Cow<'a, str>> {
+    let content_type = html_type(headers)?;
     let encoding = if let Some((encoding, _)) = Encoding::for_bom(body) {
         encoding
     } else if let Some(label) = content_type

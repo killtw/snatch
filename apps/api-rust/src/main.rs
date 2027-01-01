@@ -3,6 +3,8 @@ mod book_cleanup;
 mod book_format;
 mod book_upload;
 mod books;
+#[cfg(target_os = "linux")]
+mod browser_ingest;
 mod content;
 mod ebook_worker;
 mod email;
@@ -163,6 +165,23 @@ async fn run() -> MainResult<()> {
         )
         .into());
     }
+    let ingestion_browser = env::var_os("SNATCH_RUST_API_CHROMIUM").map(PathBuf::from);
+    if let Some(executable) = &ingestion_browser {
+        if !cfg!(target_os = "linux") || !ingestion_enabled {
+            return Err(invalid_input(
+                "SNATCH_RUST_API_CHROMIUM requires Linux and SNATCH_RUST_API_INGESTION_WORKER=true",
+            )
+            .into());
+        }
+        if !executable.is_absolute()
+            || !std::fs::metadata(executable).is_ok_and(|file| file.is_file())
+        {
+            return Err(invalid_input(
+                "SNATCH_RUST_API_CHROMIUM must be an absolute Chromium executable path",
+            )
+            .into());
+        }
+    }
     if rss_enabled && !write {
         return Err(invalid_input(
             "RSS background polling requires SNATCH_RUST_API_DATABASE_WRITE=true",
@@ -301,7 +320,12 @@ async fn run() -> MainResult<()> {
     let (stop_ingestion, ingestion_stop) = mpsc::channel();
     let ingestion_worker = ingestion_conn.map(|conn| {
         tokio::task::spawn_blocking(move || {
-            ingestion_worker::run(conn, address.port(), ingestion_stop)
+            ingestion_worker::run(
+                conn,
+                address.port(),
+                ingestion_browser.as_deref(),
+                ingestion_stop,
+            )
         })
     });
     let (stop_ebook, ebook_stop) = mpsc::channel();
