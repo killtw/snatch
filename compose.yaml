@@ -1,6 +1,17 @@
 services:
   app:
-    build: .
+    image: snatch-rust-chromium:latest
+    build:
+      context: .
+      target: rust-app-chromium
+    user: "1000:1000"
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges
+      - apparmor=snatch-rust-chromium
+      - seccomp=${SNATCH_RUST_SECCOMP_PROFILE:-./deploy/rust-chromium-seccomp.json}
+      - systempaths=unconfined
+    stop_grace_period: 1m
     ports:
       - "127.0.0.1:3000:3000"
     environment:
@@ -9,7 +20,6 @@ services:
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       AUTO_LOGIN_SINGLE_USER: ${AUTO_LOGIN_SINGLE_USER:-false}
       ALLOW_SIGNUP: ${ALLOW_SIGNUP:-false}
-      BROWSER_URL: ws://browser:3001/
       ALLOW_PRIVATE_FETCH: ${ALLOW_PRIVATE_FETCH:-false}
       INBOUND_EMAIL_DOMAIN: ${INBOUND_EMAIL_DOMAIN:-}
       CLOUDFLARE_EMAIL_WEBHOOK_SECRET: ${CLOUDFLARE_EMAIL_WEBHOOK_SECRET:-}
@@ -19,22 +29,16 @@ services:
       DATABASE_PATH: /data/snatch.db
       APP_ENCRYPTION_KEY: ${APP_ENCRYPTION_KEY:-}
       ALLOW_PRIVATE_WEBHOOKS: ${ALLOW_PRIVATE_WEBHOOKS:-false}
+      SNATCH_RUST_API_SEED_ADMIN: auto
+      SNATCH_RUST_API_RSS_WORKER: 'true'
+      SNATCH_RUST_API_OUTBOUND_WORKER: 'true'
+      SNATCH_RUST_API_AI_WORKER: 'true'
+      SNATCH_RUST_API_EBOOK_WORKER: 'true'
+      SNATCH_RUST_API_BOOK_CLEANUP: 'true'
     volumes:
       - book-data:/data
-    networks: [public, rendering]
-    depends_on:
-      browser:
-        condition: service_started
-  browser:
-    build:
-      context: .
-      target: browser
-    init: true
-    shm_size: 256mb
-    networks: [rendering]
+    networks: [public]
 networks:
   public: {}
-  rendering:
-    internal: true
 volumes:
   book-data: {}
