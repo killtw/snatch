@@ -1,7 +1,10 @@
-FROM node:24-bookworm-slim AS node-dependencies
+FROM node:24-bookworm-slim AS pnpm-base
 WORKDIR /opt/snatch
 RUN npm install -g pnpm@10.32.1
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY pnpm-lock.yaml pnpm-workspace.yaml ./
+
+FROM pnpm-base AS node-dependencies
+COPY package.json ./
 COPY apps/api/package.json apps/api/package.json
 COPY apps/web/package.json apps/web/package.json
 COPY packages/ingest/package.json packages/ingest/package.json
@@ -13,7 +16,9 @@ COPY packages packages
 RUN pnpm build
 RUN pnpm --filter @snatch/api --prod deploy --legacy /prod/api
 
-FROM node-dependencies AS reader-build
+FROM pnpm-base AS reader-build
+COPY apps/web/package.json apps/web/package.json
+RUN pnpm --filter @snatch/web install --frozen-lockfile
 COPY apps/web apps/web
 RUN pnpm --filter @snatch/web build
 
