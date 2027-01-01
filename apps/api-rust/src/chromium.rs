@@ -120,6 +120,7 @@ impl Chromium {
                 "--disable-default-apps",
                 "--disable-extensions",
                 "--disable-component-extensions-with-background-pages",
+                "--disable-features=SpareRendererForSitePerProcess",
                 "--no-proxy-server",
                 "--disable-dev-shm-usage",
             ])
