@@ -165,14 +165,16 @@ function startRust(t: TestContext, root: string, port = 0, env: Record<string, s
   return { child, closed };
 }
 
-async function startRustListener(t: TestContext, root: string, env?: Record<string, string>) {
+async function startRustListener(t: TestContext, root: string, env?: Record<string, string>, host = '127.0.0.1') {
   const { child, closed } = startRust(t, root, 0, env);
   const output = createInterface({ input: child.stdout });
   const [line] = await Promise.race([
     once(output, 'line'),
     closed.then(([code, signal]) => { throw new Error('Rust API exited before startup: ' + (code ?? signal)); }),
   ]);
-  const port = Number(String(line).match(/http:\/\/127\.0\.0\.1:(\d+)$/)?.[1]);
+  const address = new URL(String(line).split(' ').at(-1) ?? '');
+  assert.equal(address.hostname, host);
+  const port = Number(address.port);
   assert.ok(port > 0);
   return { child, closed, port };
 }
@@ -4135,6 +4137,14 @@ test('Rust reserves API and MCP paths and confines Reader files to its root', { 
   assert.equal((await getResponse(port, '/apiculture', { headers: html })).body, page);
   assert.equal((await getResponse(port, '/mcp-reader', { headers: html })).body, page);
   assert.equal((await getResponse(port, '/reader/item', { method: 'POST', headers: html })).status, 404);
+});
+
+test('Rust accepts an explicit wildcard listener and rejects invalid hosts', { skip: !rustBinary, timeout: 10_000 }, async (t) => {
+  const root = await readerRoot(t);
+  const { port } = await startRustListener(t, root, { SNATCH_RUST_API_HOST: '0.0.0.0' }, '0.0.0.0');
+  assert.equal((await getResponse(port, '/api/health')).status, 200);
+  const invalid = startRust(t, root, 0, { SNATCH_RUST_API_HOST: 'invalid' });
+  assert.deepEqual(await invalid.closed, [1, null]);
 });
 
 test('Rust exits cleanly on SIGTERM and SIGINT and fails an occupied bind', { skip: !rustBinary, timeout: 10_000 }, async (t) => {

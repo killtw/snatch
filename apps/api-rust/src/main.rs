@@ -23,6 +23,7 @@ use snatch_api::auth::{Auth, AuthConfig, DatabaseAccess, validate_credentials};
 use std::{
     env,
     io::{self, IsTerminal, Read},
+    net::Ipv4Addr,
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
 };
@@ -139,6 +140,13 @@ async fn run() -> MainResult<()> {
         }
         return Err(invalid_input("Usage: snatch-api [migrate | create-user <email>]").into());
     }
+    let host = match env::var("SNATCH_RUST_API_HOST") {
+        Ok(host) => host
+            .parse::<Ipv4Addr>()
+            .map_err(|_| invalid_input("SNATCH_RUST_API_HOST must be an IPv4 address"))?,
+        Err(env::VarError::NotPresent) => Ipv4Addr::LOCALHOST,
+        Err(error) => return Err(error.into()),
+    };
     let port = env::var("SNATCH_RUST_API_PORT")
         .unwrap_or_else(|_| "3000".into())
         .parse::<u16>()?;
@@ -232,7 +240,7 @@ async fn run() -> MainResult<()> {
 
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    let listener = TcpListener::bind((host, port)).await?;
     let address = listener.local_addr()?;
     if seed_admin {
         auth.as_ref()

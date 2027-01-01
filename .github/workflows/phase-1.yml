@@ -147,3 +147,56 @@ jobs:
           done
           curl --retry 30 --retry-all-errors --retry-delay 1 -fsS http://localhost:3000/api/auth/me > /dev/null
           docker compose exec -T app node --input-type=module < scripts/smoke.mjs
+  rust-container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: rust-app
+          tags: snatch-rust-app:ci
+          load: true
+          cache-from: type=gha,scope=rust-app-amd64
+          cache-to: type=gha,mode=max,scope=rust-app-amd64
+      - name: Verify Rust container startup and persistence
+        shell: bash
+        run: |
+          container=snatch-rust-ci
+          volume=$(docker volume create)
+          cleanup() {
+            if [ "$?" -ne 0 ]; then
+              docker logs "$container" || true
+            fi
+            docker rm -f "$container" >/dev/null 2>&1 || true
+            docker volume rm "$volume" >/dev/null
+          }
+          trap cleanup EXIT
+
+          start() {
+            docker run -d --name "$container" --publish 127.0.0.1::3000 \
+              --mount "type=volume,source=$volume,target=/data" \
+              -e SINGLE_USER_MODE=false -e ALLOW_SIGNUP=true snatch-rust-app:ci
+            base="http://$(docker port "$container" 3000/tcp)"
+            curl --retry 20 --retry-all-errors --retry-delay 1 -fsS "$base/api/health" | jq -e '.status == "ok"'
+          }
+
+          start
+          docker exec "$container" sh -ec 'test "$(id -u)" -ne 0; test -z "$(command -v node)"; for tool in pdfinfo pdftotext pdftoppm prlimit; do command -v "$tool"; done'
+          reader=$(curl -fsS -H 'Accept: text/html' "$base/reader/item")
+          grep -Fq '<title>Snatch</title>' <<< "$reader"
+          asset=$(grep -oE 'src="/assets/[^"]+\.js"' <<< "$reader" | cut -d '"' -f 2)
+          curl -fsS "$base$asset" -o /dev/null
+
+          email=reader@example.invalid
+          account=$(jq -nc --arg email "$email" --arg password "$(cat /proc/sys/kernel/random/uuid)" '{$email, $password}')
+          curl -fsS -H 'Content-Type: application/json' -d "$account" "$base/api/auth/signup" |
+            jq -e --arg email "$email" '.user.email == $email'
+          docker stop "$container"
+          test "$(docker inspect -f '{{.State.ExitCode}}' "$container")" = 0
+          docker rm "$container"
+
+          start
+          curl -fsS -H 'Content-Type: application/json' -d "$account" "$base/api/auth/login" |
+            jq -e --arg email "$email" '.user.email == $email'

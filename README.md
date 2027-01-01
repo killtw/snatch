@@ -148,6 +148,24 @@ Use an absolute path in an existing directory outside the Reader root. If you se
 
 Start the API with the same database path. The server opens an existing database and does not run migrations. Set `SNATCH_RUST_API_DATABASE_WRITE=true` for the server only if it needs to accept writes.
 
+### Run the opt-in Rust container (Phase 6b)
+
+Build the `rust-app` target and run it with a fresh volume for evaluation.
+
+```sh
+docker build --target rust-app -t snatch-rust-app .
+docker volume create snatch-rust-data
+docker run --rm --name snatch-rust -p 127.0.0.1:3000:3000 \
+  --mount type=volume,source=snatch-rust-data,target=/data \
+  -e SINGLE_USER_MODE=false -e ALLOW_SIGNUP=true snatch-rust-app
+```
+
+Open <http://127.0.0.1:3000> and sign up. The Rust runtime includes the built Reader and the PDF tools. The Docker build uses Node to compile the Reader. The default Compose entry point starts the Node API and its browser service. Isolated Chromium and the full reading-loop smoke test for the Rust container are planned for a later phase.
+
+The startup command runs `snatch-api migrate` as UID 1000, then starts the Rust API in write mode on `0.0.0.0:3000` inside the container. The host port in the example is published on loopback. Outside the container, the Rust API defaults to `127.0.0.1`. Set `SNATCH_RUST_API_HOST` to select another IPv4 listen address.
+
+The named volume keeps SQLite at `/data/snatch.db`, the same path as the Node image. Reuse the volume when you recreate the container. For a bind mount, give UID 1000 write access to the mount and SQLite file. Stop the old API and workers and back up the volume before trying the Rust image against an existing installation. Rehearse with a copy.
+
 ### Try the Rust SQLite migration runner with the Node API
 
 Run `pnpm build:rust-migrations` in Devbox with a stable Rust toolchain. Set `SNATCH_RUST_MIGRATIONS` to the absolute path of `packages/sqlite-migrations/target/release/snatch-sqlite-migrations` before starting the API or running `create-user`. The runner needs a file-backed database. The stock Compose image uses Node migrations. To opt in there, provide the executable for the container's platform and set the variable to its path inside the container.
