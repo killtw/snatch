@@ -203,6 +203,11 @@ impl Auth {
         !self.config.single_user && self.config.allow_signup
     }
 
+    #[cfg(feature = "standalone")]
+    pub fn has_admin(&self) -> rusqlite::Result<bool> {
+        admin_exists(&self.read_connection()?)
+    }
+
     pub fn authenticate(&self, headers: &HeaderMap) -> rusqlite::Result<Option<Actor>> {
         self.authenticate_using(headers, || self.read_connection())
     }

@@ -17,11 +17,17 @@ use crate::feed_fetch::{BlockedDestination, ResourceTransport, feed_url};
 
 const LEASE_MS: u64 = 90_000;
 
-pub fn run(mut conn: Connection, api_port: u16, browser: Option<&Path>, stop: Receiver<()>) {
+pub enum BrowserMode<'a> {
+    Chromium(&'a Path),
+    ExternalWorker,
+    Disabled,
+}
+
+pub fn run(mut conn: Connection, api_port: u16, browser: BrowserMode<'_>, stop: Receiver<()>) {
     let runtime = Handle::current();
     let mut delay = Duration::ZERO;
     while stop.recv_timeout(delay) == Err(RecvTimeoutError::Timeout) {
-        delay = match work_one(&mut conn, api_port, browser, &runtime) {
+        delay = match work_one(&mut conn, api_port, &browser, &runtime) {
             Ok(true) => Duration::ZERO,
             Ok(false) => Duration::from_millis(500),
             Err(_) => {
@@ -35,13 +41,13 @@ pub fn run(mut conn: Connection, api_port: u16, browser: Option<&Path>, stop: Re
 fn work_one(
     conn: &mut Connection,
     api_port: u16,
-    browser: Option<&Path>,
+    browser: &BrowserMode<'_>,
     runtime: &Handle,
 ) -> rusqlite::Result<bool> {
-    let claim = if browser.is_some() {
-        ingestion::claim
-    } else {
+    let claim = if matches!(browser, BrowserMode::ExternalWorker) {
         ingestion::claim_static
+    } else {
+        ingestion::claim
     };
     let Some(job) = claim(conn, LEASE_MS)? else {
         return Ok(false);
@@ -64,7 +70,7 @@ enum FetchOutcome {
     NodeHandoff,
 }
 
-async fn fetch(job: &ingestion::Claim, api_port: u16, browser: Option<&Path>) -> FetchOutcome {
+async fn fetch(job: &ingestion::Claim, api_port: u16, browser: &BrowserMode<'_>) -> FetchOutcome {
     use FetchOutcome::{Finished, NodeHandoff};
 
     let Some(url) = feed_url(&job.url, None) else {
@@ -79,10 +85,10 @@ async fn fetch(job: &ingestion::Claim, api_port: u16, browser: Option<&Path>) ->
         .take(512)
         .collect();
     let Some(transport) = ResourceTransport::new(api_port) else {
-        return if browser.is_some() {
-            Finished(None)
-        } else {
+        return if matches!(browser, BrowserMode::ExternalWorker) {
             NodeHandoff
+        } else {
+            Finished(None)
         };
     };
     if !job.browser_only
@@ -90,19 +96,23 @@ async fn fetch(job: &ingestion::Claim, api_port: u16, browser: Option<&Path>) ->
     {
         return Finished(Some(result));
     }
-    #[cfg(target_os = "linux")]
-    if let Some(executable) = browser {
-        let result = match crate::browser_ingest::render(executable, &transport, url).await {
-            Ok(Some((url, html))) => {
-                article_result(&html, &url, &title).or(Some(FetchResult::Blocked { title }))
-            }
-            Ok(None) => Some(FetchResult::Blocked { title }),
-            Err(error) if blocked_destination(&error) => Some(FetchResult::Blocked { title }),
-            Err(_) => None,
-        };
-        return Finished(result);
+    match browser {
+        #[cfg(target_os = "linux")]
+        BrowserMode::Chromium(executable) => Finished(
+            match crate::browser_ingest::render(executable, &transport, url).await {
+                Ok(Some((url, html))) => {
+                    article_result(&html, &url, &title).or(Some(FetchResult::Blocked { title }))
+                }
+                Ok(None) => Some(FetchResult::Blocked { title }),
+                Err(error) if blocked_destination(&error) => Some(FetchResult::Blocked { title }),
+                Err(_) => None,
+            },
+        ),
+        #[cfg(not(target_os = "linux"))]
+        BrowserMode::Chromium(_executable) => Finished(None),
+        BrowserMode::ExternalWorker => NodeHandoff,
+        BrowserMode::Disabled => Finished(Some(FetchResult::Blocked { title })),
     }
-    NodeHandoff
 }
 
 fn blocked_destination(error: &std::io::Error) -> bool {

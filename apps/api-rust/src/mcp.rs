@@ -270,7 +270,7 @@ async fn dispatch(session: &ToolSession, method: &str, params: Option<&Value>) -
             };
             Ok(
                 json!({"protocolVersion": version, "capabilities": {"tools": {"listChanged": true}},
-                      "serverInfo": {"name": "snatch", "version": env!("CARGO_PKG_VERSION")}}),
+                      "serverInfo": {"name": "snatch", "version": std::env!("CARGO_PKG_VERSION")}}),
             )
         }
         "ping" => Ok(empty),
