@@ -367,10 +367,17 @@ jobs:
             "$@" up -d --no-build --pull never
             container=$("$@" ps -q app)
             test -n "$container"
+            container=$(docker container inspect -f '{{.Id}}' "$container")
             expected=$(docker image inspect -f '{{.Id}}' "$expected_image")
-            test "$(docker inspect -f '{{.Image}}' "$container")" = "$expected"
-            writers=$(docker ps -q --filter "volume=$volume")
-            test "$writers" = "$container"
+            if [ "$(docker inspect -f '{{.Image}}' "$container")" != "$expected" ]; then
+              echo 'Compose started an unexpected app image' >&2
+              return 1
+            fi
+            writers=$(docker ps -q --no-trunc --filter "volume=$volume")
+            if [ "$writers" != "$container" ]; then
+              echo 'Expected only the app container to mount the SQLite volume' >&2
+              return 1
+            fi
             base="http://$("$@" port app 3000)/api"
             curl --retry 30 --retry-all-errors --retry-delay 1 --max-time 5 -fsS "$base/health" |
               jq -e '.status == "ok"' > /dev/null
