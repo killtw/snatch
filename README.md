@@ -11,7 +11,7 @@ Save a URL to your inbox, read the article, and move it to Later or Archive. Fil
 
 Compose starts one Rust app with isolated Chromium rendering. It binds to loopback. Put an HTTPS reverse proxy in front of it for remote access. The app stores SQLite at `/data/snatch.db` on the `book-data` volume. Use a local filesystem that supports WAL and a single app instance. Back up the whole volume with the app stopped. For online database backups, use SQLite's backup API to include committed WAL changes.
 
-At the repository root, `docker build -t snatch-rust-chromium:latest .` builds the `rust-app-chromium` image by default. Run it with `compose.yaml` on a [prepared Docker host](#prepare-the-compose-host) to apply the Chromium security options, worker settings, and persistent volume.
+At the repository root, `docker build -t snatch:latest .` builds the `rust-app-chromium` image by default. Run it with `compose.yaml` on a [prepared Docker host](#prepare-the-compose-host) to apply the Chromium security options, worker settings, and persistent volume.
 
 For an existing SQLite installation, follow [Upgrade from Node to Rust in Compose](#upgrade-from-node-to-rust-in-compose).
 
@@ -167,7 +167,7 @@ The named volume keeps SQLite at `/data/snatch.db`, the same path as the Node im
 Use Docker Engine on Ubuntu 24.04 with AppArmor and seccomp enabled. The host needs nested user namespace support, `curl`, `jq`, `sha256sum`, and `apparmor_parser`. From the repository root, build the default image and load its AppArmor profile.
 
 ```sh
-docker build -t snatch-rust-chromium .
+docker build -t snatch:latest .
 seccomp=$(mktemp)
 sh deploy/rust-chromium-seccomp.sh > "$seccomp"
 sudo apparmor_parser -a deploy/rust-chromium.apparmor
@@ -178,7 +178,7 @@ docker run --rm --name snatch-rust-chromium -p 127.0.0.1:3000:3000 \
   --security-opt "seccomp=$seccomp" \
   --security-opt systempaths=unconfined \
   --mount type=volume,source=snatch-rust-chromium-data,target=/data \
-  -e SINGLE_USER_MODE=false -e ALLOW_SIGNUP=true snatch-rust-chromium
+  -e SINGLE_USER_MODE=false -e ALLOW_SIGNUP=true snatch:latest
 rm -f "$seccomp"
 ```
 
@@ -236,11 +236,11 @@ CI restores the offline backup to a fresh volume with the archived ownership and
 
 ### Use a published Rust Chromium image
 
-The Docker workflow publishes Rust Chromium for `linux/amd64` and `linux/arm64` under `ghcr.io/killtw/snatch:rust-latest` and `ghcr.io/killtw/snatch-rust-chromium:latest`. Both repositories also receive commit and version tags. The old `snatch:latest` points to the legacy Node image. Deploy the matching Compose and sandbox configuration manually for the first upgrade. After verifying the Rust stack and its image tag, set the GitHub Actions repository variable `SNATCH_RUST_ARCANE_DEPLOY=true` to enable the existing Arcane webhook after successful publication on pushes to `main`.
+The Docker workflow publishes `ghcr.io/killtw/snatch:latest` from `main` for `linux/amd64` and `linux/arm64`. Commit tags use `sha-<short-sha>` and release tags use the version without the leading `v`. Switch existing `snatch:rust-latest` and `snatch-rust-chromium:latest` deployments to `ghcr.io/killtw/snatch:latest` to receive updates.
 
-Before upgrading an existing two-service installation, pin the previous Node and browser images and pause automatic updates until the new stack passes the checks below.
+Before the first Rust release on `latest`, pause automatic updates on two-service Node installations. Pin `ghcr.io/killtw/snatch:sha-6805a14` and `ghcr.io/killtw/snatch-browser:sha-6805a14` for rollback. The workflow tags that same Node app manifest as `ghcr.io/killtw/snatch:node-legacy` before updating `latest`. Follow [Upgrade from Node to Rust in Compose](#upgrade-from-node-to-rust-in-compose) for the first cutover. After verifying the Rust stack and image, set the GitHub Actions repository variable `SNATCH_RUST_ARCANE_DEPLOY=true` to enable the Arcane webhook after successful publication on pushes to `main`.
 
-Choose an available release tag or manifest digest and use the security profiles from the matching checkout. Create a separate `compose.rust-image.yaml` as the last override. Replace `1.2.3` below with the published version you selected, or use `ghcr.io/killtw/snatch-rust-chromium@sha256:<digest>` with the full manifest digest.
+Choose an available release tag or manifest digest and use the security profiles from the matching checkout. Create a separate `compose.rust-image.yaml` as the last override. Replace `1.2.3` below with the published version you selected, or use `ghcr.io/killtw/snatch@sha256:<digest>` with the full manifest digest.
 
 ```yaml
 services:
