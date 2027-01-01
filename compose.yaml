@@ -1,6 +1,6 @@
 services:
   app:
-    image: snatch-rust-chromium:latest
+    image: snatch:latest
     build:
       context: .
       target: rust-app-chromium

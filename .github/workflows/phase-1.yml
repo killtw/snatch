@@ -236,14 +236,14 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
-          tags: snatch-rust-chromium:ci
+          tags: snatch:ci
           load: true
           cache-from: type=gha,scope=rust-app-amd64
           cache-to: type=gha,mode=max,scope=rust-chromium-amd64
       - name: Record local Rust image sizes
         run: |
           docker image inspect --format '{{index .RepoTags 0}} ({{.Os}}/{{.Architecture}}) {{.Size}} bytes' \
-            snatch-rust-app:ci snatch-rust-chromium:ci >> "$GITHUB_STEP_SUMMARY"
+            snatch-rust-app:ci snatch:ci >> "$GITHUB_STEP_SUMMARY"
       - name: Smoke test isolated Chromium in the Rust container
         shell: bash
         timeout-minutes: 5
@@ -274,7 +274,7 @@ jobs:
             -e SNATCH_RUST_API_HOST=127.0.0.1 -e SINGLE_USER_MODE=false -e ALLOW_SIGNUP=true \
             -e ALLOW_PRIVATE_FETCH=true -e ALLOW_PRIVATE_WEBHOOKS=true -e APP_ENCRYPTION_KEY \
             -e SNATCH_RUST_API_RSS_WORKER=true -e SNATCH_RUST_API_OUTBOUND_WORKER=true \
-            -e SNATCH_RUST_API_AI_WORKER=true snatch-rust-chromium:ci
+            -e SNATCH_RUST_API_AI_WORKER=true snatch:ci
           unset APP_ENCRYPTION_KEY
           docker exec "$container" sh -ec '
             test "$(id -u)" = 1000
@@ -337,7 +337,7 @@ jobs:
           trap 'exit 143' TERM
 
           "${node_compose[@]}" build
-          docker tag snatch-rust-chromium:ci snatch-rust-chromium:latest
+          docker tag snatch:ci snatch:latest
           sh deploy/rust-chromium-seccomp.sh > "$SNATCH_RUST_SECCOMP_PROFILE"
           sudo apparmor_parser -a deploy/rust-chromium.apparmor
           profile_loaded=true
@@ -399,7 +399,7 @@ jobs:
           "${archive_run[@]}" --mount "type=volume,src=$volume,dst=/snapshot,readonly,volume-nocopy" \
             "$project-app:latest" -ec 'exec tar --create --file=- --numeric-owner -C /snapshot .' > "$state/book-data.tar"
 
-          start snatch-rust-chromium:latest "$volume" "${rust_compose[@]}"
+          start snatch:latest "$volume" "${rust_compose[@]}"
           test "$(docker ps -aq --no-trunc --filter "label=com.docker.compose.project=$project")" = "$container"
           docker exec "$container" sh -ec '
             test "$(id -u)" = 1000
