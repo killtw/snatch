@@ -64,7 +64,9 @@ Upload or drop a PDF or EPUB, or import its HTTP(S) URL. Open the book from Inbo
 
 Use Node.js 24 and pnpm 10.32.1. Run `pnpm install --frozen-lockfile`, then `pnpm typecheck`, `pnpm lint`, `pnpm test`, and `pnpm build`. Tests use isolated SQLite databases. Set `STORAGE_DIR` (default `/data`) to a writable directory for local runs. `DATABASE_PATH` defaults to `snatch.db` in that directory. The app uses `node:sqlite` on Node 24 to avoid native addon builds. Statements run synchronously, so keep transactions short and perform network work outside them.
 
-The CI workflow also builds both Compose services and saves a JavaScript-rendered article through the HTTP API. It runs `scripts/smoke.mjs` inside the disposable app container so the worker can reach its loopback fixture. The smoke test uses multi-tenant signup and private fetching.
+Ubuntu CI runs `scripts/smoke.mjs` against the native release Rust API with the built Reader and a freshly migrated temporary SQLite database. The API uses the Chromium tests' AppArmor profile and starts its Rust workers. Node runs the HTTP client and loopback fixtures. The smoke test checks Reader assets, signup and login, JavaScript-rendered article ingestion, metadata filtering, RSS, BYOK summaries, signed webhooks, and MCP.
+
+CI also builds both Compose services and runs the same smoke script inside the disposable app container so its worker can reach the loopback fixtures. Both runs enable signup, private fetching, and private webhooks for the test fixtures.
 
 For an HTTPS reverse proxy, preserve the public Host header and overwrite X-Forwarded-Proto with the scheme used by the client. The API uses it for secure cookies and origin checks.
 
@@ -160,7 +162,7 @@ docker run --rm --name snatch-rust -p 127.0.0.1:3000:3000 \
   -e SINGLE_USER_MODE=false -e ALLOW_SIGNUP=true snatch-rust-app
 ```
 
-Open <http://127.0.0.1:3000> and sign up. The Rust runtime includes the built Reader and the PDF tools. The Docker build uses Node to compile the Reader. The default Compose entry point starts the Node API and its browser service. Isolated Chromium and the full reading-loop smoke test for the Rust container are planned for a later phase.
+Open <http://127.0.0.1:3000> and sign up. The Rust runtime includes the built Reader and the PDF tools. The Docker build uses Node to compile the Reader. The default Compose entry point starts the Node API and its browser service. The Rust container CI checks startup and persistence. The full Rust HTTP smoke test, including isolated Chromium, runs directly on the Ubuntu runner.
 
 The startup command runs `snatch-api migrate` as UID 1000, then starts the Rust API in write mode on `0.0.0.0:3000` inside the container. The host port in the example is published on loopback. Outside the container, the Rust API defaults to `127.0.0.1`. Set `SNATCH_RUST_API_HOST` to select another IPv4 listen address.
 

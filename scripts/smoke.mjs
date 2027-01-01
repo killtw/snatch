@@ -3,6 +3,9 @@ import { createHmac, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 
+const port = Number(process.env.SNATCH_SMOKE_PORT ?? '3000');
+assert.ok(Number.isInteger(port) && port > 0 && port <= 65535, 'Invalid SNATCH_SMOKE_PORT');
+const serverOrigin = 'http://127.0.0.1:' + port;
 const paragraph = '這是一篇繁體中文文章，記錄了北海岸一整天的閱讀筆記。'.repeat(15);
 let received;
 const fixture = createServer(async (request, res) => {
@@ -24,18 +27,20 @@ const fixture = createServer(async (request, res) => {
   }
   if (request.url === '/feed.xml') {
     res.writeHead(200, { 'content-type': 'application/rss+xml; charset=utf-8', etag: '"1"' });
-    res.end('<rss version="2.0"><channel><title>Coast</title><link>https://example.org/</link><description>Coast reports</description><item><guid isPermaLink="false">first</guid><title>海岸潮汐</title><pubDate>Tue, 01 Apr 2025 12:00:00 GMT</pubDate><link>https://example.org/tide</link><description>清晨觀測</description></item></channel></rss>');
+    res.end('<rss version="2.0"><channel><title>Coast</title><link>' + origin + '/</link><description>Coast reports</description><item><guid isPermaLink="false">first</guid><title>海岸潮汐</title><pubDate>Tue, 01 Apr 2025 12:00:00 GMT</pubDate><link>' + origin + '/tide</link><description>清晨觀測</description></item></channel></rss>');
     return;
   }
   res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
   res.end('<title>Reading fixture</title><article></article><script>document.querySelector("article").innerHTML = ' + JSON.stringify('<h1>Reading fixture</h1><p>' + paragraph + '</p>') + '</script>');
 });
 await new Promise(resolve => fixture.listen(0, '127.0.0.1', resolve));
-const base = 'http://127.0.0.1:3000/api';
+const origin = 'http://127.0.0.1:' + fixture.address().port;
+const base = serverOrigin + '/api';
 let cookie;
 async function api(path, method = 'GET', body) {
   const response = await fetch(base + path, {
     method,
+    redirect: 'error',
     headers: { 'Content-Type': 'application/json', ...(cookie && { cookie }) },
     body: body && JSON.stringify(body),
   });
@@ -45,11 +50,25 @@ async function api(path, method = 'GET', body) {
   return content && JSON.parse(content);
 }
 try {
+  assert.deepEqual(await api('/health'), { status: 'ok' });
+  const reader = await fetch(serverOrigin + '/reader/item', { headers: { Accept: 'text/html' }, redirect: 'error' });
+  assert.equal(reader.status, 200);
+  const html = await reader.text();
+  assert.match(html, /<title>Snatch<\/title>/);
+  const assetPath = html.match(/src="(\/assets\/[^"/]+\.js)"/)?.[1];
+  assert.ok(assetPath, 'Reader HTML does not reference a built JavaScript asset');
+  const asset = await fetch(serverOrigin + assetPath, { redirect: 'error' });
+  assert.equal(asset.status, 200);
+  assert.match(asset.headers.get('Content-Type') ?? '', /javascript/);
+  await asset.body.cancel();
+
   const email = randomUUID() + '@example.invalid';
   const password = randomUUID();
   await api('/auth/signup', 'POST', {email, password});
+  cookie = undefined;
   await api('/auth/login', 'POST', {email, password});
-  const saved = await api('/items', 'POST', {url: 'http://127.0.0.1:' + fixture.address().port});
+  assert.equal((await api('/auth/me')).user?.email, email);
+  const saved = await api('/items', 'POST', {url: origin});
   let item;
   for (let i = 0; i < 90; i++) {
     item = await api('/items/' + saved.id);
@@ -64,7 +83,6 @@ try {
   assert.deepEqual(await api('/items?' + new URLSearchParams({ location: 'later', q: '北海岸' })), []);
   assert.ok(matches.some(match => match.id === item.id));
   assert.equal((await api('/items/' + item.id)).progress, 0.5);
-  const origin = 'http://127.0.0.1:' + fixture.address().port;
   const feed = await api('/feeds', 'POST', { url: origin + '/news' });
   assert.equal(feed.address, origin + '/feed.xml');
   assert.equal(feed.title, 'Coast');
@@ -100,7 +118,8 @@ try {
   assert.equal(headers['x-snatch-signature'], 'sha256=' + createHmac('sha256', target.secret).update(signed).digest('hex'));
   assert.equal(JSON.parse(received.body).id, item.id);
   const pat = await api('/tokens', 'POST', { name: 'smoke', scope: 'read_only' });
-  const response = await fetch('http://127.0.0.1:3000/mcp', {
+  const response = await fetch(serverOrigin + '/mcp', {
+    redirect: 'error',
     method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', Authorization: 'Bearer ' + pat.token },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
   });
@@ -109,7 +128,7 @@ try {
   const message = response.headers.get('Content-Type')?.includes('text/event-stream')
     ? wire.split(String.fromCharCode(10)).find(line => line.startsWith('data:'))?.slice(5) : wire;
   assert.equal(JSON.parse(message).result.tools.length, 10);
-  console.log('Passed reading, feed polling, BYOK, MCP and signed webhook delivery.');
+  console.log('Passed Reader assets, article ingestion, feed polling, BYOK, MCP and signed webhook delivery.');
 } finally {
   fixture.close();
 }
