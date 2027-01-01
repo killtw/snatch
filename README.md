@@ -231,6 +231,30 @@ docker compose -f compose.yaml up -d --no-build --pull never
 
 Ubuntu CI gives each rehearsal its own project and volume. It checks that Rust can sign in with a Node-created account and edit a Node-created item. After Rust stops, Node checks that the edit persisted.
 
+### Use a published Rust Chromium image (Phase 6i)
+
+The Docker workflow publishes `ghcr.io/killtw/snatch-rust-chromium` for `linux/amd64` and `linux/arm64`. The tags match the Node and browser images. The default branch gets `latest`, each published commit gets `sha-<commit>`, and a Git tag such as `v1.2.3` gets the version tag `1.2.3`. Use Docker Engine on an Ubuntu 24.04 host with the AppArmor, seccomp, and nested user namespace setup above. Use the native image for your host architecture.
+
+Choose an available release tag or manifest digest and use the security profiles from the matching checkout. Keep your original Node Compose file and record the Node and browser image references before switching. Create a separate `compose.rust-image.yaml` as the last override. Replace `1.2.3` below with the published version you selected, or use `ghcr.io/killtw/snatch-rust-chromium@sha256:<digest>` with the full manifest digest.
+
+```yaml
+services:
+  app:
+    image: ghcr.io/killtw/snatch-rust-chromium:1.2.3
+    build: !reset null
+```
+
+Prepare the host profiles as above and pull the Rust image before pausing traffic. Follow the same rehearsal, stop, and backup steps as for the local build. Use your original Node Compose file in place of `compose.yaml` if your installation has a different filename.
+
+```sh
+docker compose -f compose.yaml -f compose.rust.yaml -f compose.rust-image.yaml pull app
+# After stopping Node and backing up book-data:
+docker compose -f compose.yaml -f compose.rust.yaml -f compose.rust-image.yaml up -d --no-build --pull never
+curl -fsS http://127.0.0.1:3000/api/health
+```
+
+Verify login, saved items, and book access before resuming traffic. To roll back, stop Rust with the same three Compose files. Start the original Node stack with both Rust overrides omitted and the original Node and browser images. Keep the same project name, configuration, and `book-data` volume. The default Compose configuration still starts Node. The Arcane webhook still runs after a successful Node and browser publish on pushes to `main`. Keep automated deployments paused while the stack uses the Rust override.
+
 ### Try the Rust SQLite migration runner with the Node API
 
 Run `pnpm build:rust-migrations` in Devbox with a stable Rust toolchain. Set `SNATCH_RUST_MIGRATIONS` to the absolute path of `packages/sqlite-migrations/target/release/snatch-sqlite-migrations` before starting the API or running `create-user`. The runner needs a file-backed database. The stock Compose image uses Node migrations. To opt in there, provide the executable for the container's platform and set the variable to its path inside the container.
