@@ -1,10 +1,21 @@
 use std::{env, fs, path::PathBuf};
 
 fn main() {
-    pkg_config::Config::new()
-        .atleast_version("1.1.1")
-        .probe("libcrypto")
-        .expect("OpenSSL libcrypto development files are required");
+    #[cfg(feature = "openssl-src")]
+    {
+        let artifacts = openssl_src::Build::new().build();
+        println!(
+            "cargo:rustc-link-search=native={}",
+            artifacts.lib_dir().display()
+        );
+        println!("cargo:rustc-link-lib=static=crypto");
+    }
+    if !cfg!(feature = "openssl-src") {
+        pkg_config::Config::new()
+            .atleast_version("1.1.1")
+            .probe("libcrypto")
+            .expect("OpenSSL libcrypto development files are required");
+    }
 
     const MIGRATION_DIR: &str = "../../packages/sqlite-migrations/migrations";
     println!("cargo:rerun-if-changed=build.rs");
