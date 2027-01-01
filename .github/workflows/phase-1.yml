@@ -176,6 +176,11 @@ jobs:
           SNATCH_RUST_TRANSPORT="$PWD/packages/article-extractor/target/release/snatch_article.node" pnpm benchmark
       - run: pnpm --filter @snatch/web exec playwright-core install --with-deps --only-shell chromium
       - run: pnpm --filter @snatch/web test:browser
+      - name: Verify the built reader against the Rust API in Chromium
+        timeout-minutes: 2
+        env:
+          SNATCH_RUST_API_BINARY: ${{ github.workspace }}/apps/api-rust/target/release/snatch-api
+        run: pnpm --filter @snatch/web test:browser:rust
       - uses: docker/setup-buildx-action@v3
       - uses: docker/build-push-action@v6
         with:
