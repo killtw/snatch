@@ -324,3 +324,94 @@ jobs:
               sleep 1
             done
             exit 1' < scripts/smoke.mjs
+      - name: Verify the Compose cutover and rollback on one SQLite volume
+        shell: bash
+        timeout-minutes: 25
+        env:
+          SINGLE_USER_MODE: 'true'
+          ADMIN_EMAIL: reader@example.invalid
+        run: |
+          project="snatch-cutover-$(cat /proc/sys/kernel/random/uuid)"
+          volume="${project}_book-data"
+          state=$(mktemp -d)
+          export SNATCH_RUST_SECCOMP_PROFILE="$state/seccomp.json"
+          export ADMIN_PASSWORD="$(cat /proc/sys/kernel/random/uuid)"
+          export APP_ENCRYPTION_KEY="$(openssl rand -base64 32)"
+          node_compose=(docker compose --env-file /dev/null -p "$project" -f compose.yaml)
+          rust_compose=("${node_compose[@]}" -f compose.rust.yaml)
+          profile_loaded=false
+          cleanup() {
+            local status=$?
+            if [ "$status" -ne 0 ]; then
+              "${node_compose[@]}" ps -a || true
+            fi
+            "${node_compose[@]}" down --volumes --remove-orphans || status=1
+            if "$profile_loaded"; then sudo apparmor_parser -R deploy/rust-chromium.apparmor || status=1; fi
+            rm -rf -- "$state"
+            exit "$status"
+          }
+          trap cleanup EXIT
+
+          "${node_compose[@]}" build
+          docker tag snatch-rust-chromium:ci snatch-rust-chromium:latest
+          sh deploy/rust-chromium-seccomp.sh > "$SNATCH_RUST_SECCOMP_PROFILE"
+          sudo apparmor_parser -a deploy/rust-chromium.apparmor
+          profile_loaded=true
+
+          start() {
+            local expected_image=$1
+            shift
+            local writers expected
+            writers=$(docker ps -q --filter "volume=$volume")
+            test -z "$writers"
+            "$@" up -d --no-build --pull never
+            container=$("$@" ps -q app)
+            test -n "$container"
+            expected=$(docker image inspect -f '{{.Id}}' "$expected_image")
+            test "$(docker inspect -f '{{.Image}}' "$container")" = "$expected"
+            writers=$(docker ps -q --filter "volume=$volume")
+            test "$writers" = "$container"
+            base="http://$("$@" port app 3000)/api"
+            curl --retry 30 --retry-all-errors --retry-delay 1 --max-time 5 -fsS "$base/health" |
+              jq -e '.status == "ok"' > /dev/null
+          }
+
+          login() {
+            curl --max-time 10 -fsS -c "$state/session" -H 'Content-Type: application/json' \
+              -d "$account" "$base/auth/login" | jq -e --arg email "$ADMIN_EMAIL" '.user.email == $email' > /dev/null
+          }
+
+          api() {
+            curl --max-time 10 -fsS -b "$state/session" -H 'Content-Type: application/json' "$@"
+          }
+
+          account=$(jq -nc --arg email "$ADMIN_EMAIL" --arg password "$ADMIN_PASSWORD" '{$email, $password}')
+          url=http://127.0.0.1:1/compose-fixture
+          start "$project-app:latest" "${node_compose[@]}"
+          login
+          item=$(api -d "$(jq -nc --arg url "$url" '{$url}')" "$base/items" | jq -er '.id')
+          api -X PATCH -d '{"location":"later","progress":0.25}' "$base/items/$item" > /dev/null
+          "${node_compose[@]}" stop -t 60
+          test "$(docker inspect -f '{{.State.ExitCode}}' "$container")" = 0
+
+          start snatch-rust-chromium:latest "${rust_compose[@]}"
+          browser=$("${node_compose[@]}" ps -q browser)
+          test -z "$browser"
+          docker exec "$container" sh -ec '
+            test "$(id -u)" = 1000
+            test "$(cat /proc/self/attr/current)" = "snatch-rust-chromium (enforce)"
+            grep -Eq "^CapBnd:[[:space:]]+0+$" /proc/self/status
+            grep -Eq "^NoNewPrivs:[[:space:]]+1$" /proc/self/status
+            grep -Eq "^Seccomp:[[:space:]]+2$" /proc/self/status
+          '
+          login
+          api "$base/items/$item" | jq -e --arg url "$url" \
+            '.url == $url and .location == "later" and .progress == 0.25' > /dev/null
+          api -X PATCH -d '{"location":"archive","progress":0.75}' "$base/items/$item" > /dev/null
+          "${rust_compose[@]}" stop app
+          test "$(docker inspect -f '{{.State.ExitCode}}' "$container")" = 0
+
+          start "$project-app:latest" "${node_compose[@]}"
+          login
+          api "$base/items/$item" | jq -e --arg url "$url" \
+            '.url == $url and .location == "archive" and .progress == 0.75' > /dev/null
