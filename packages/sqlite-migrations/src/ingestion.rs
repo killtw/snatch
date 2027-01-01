@@ -36,6 +36,18 @@ pub enum FetchResult {
 }
 
 pub fn claim(conn: &mut Connection, lease_ms: u64) -> rusqlite::Result<Option<Claim>> {
+    claim_due(conn, lease_ms, false)
+}
+
+pub fn claim_static(conn: &mut Connection, lease_ms: u64) -> rusqlite::Result<Option<Claim>> {
+    claim_due(conn, lease_ms, true)
+}
+
+fn claim_due(
+    conn: &mut Connection,
+    lease_ms: u64,
+    static_only: bool,
+) -> rusqlite::Result<Option<Claim>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let job = tx
         .query_row(
@@ -43,8 +55,9 @@ pub fn claim(conn: &mut Connection, lease_ms: u64) -> rusqlite::Result<Option<Cl
          FROM ingestion_jobs j JOIN items i ON i.tenant_id = j.tenant_id AND i.id = j.item_id
          WHERE j.available_at <= strftime('%Y-%m-%dT%H:%M:%f000Z', 'now')
            AND (j.lease_until IS NULL OR j.lease_until <= strftime('%Y-%m-%dT%H:%M:%f000Z', 'now'))
+           AND (NOT ?1 OR j.browser_only = 0)
          ORDER BY j.available_at, j.tenant_id, j.item_id LIMIT 1",
-            [],
+            [static_only],
             |row| {
                 Ok(Claim {
                     tenant_id: row.get(0)?,
@@ -71,6 +84,17 @@ pub fn claim(conn: &mut Connection, lease_ms: u64) -> rusqlite::Result<Option<Cl
     Ok(job)
 }
 
+pub fn hand_off_to_browser(conn: &Connection, job: &Claim) -> rusqlite::Result<bool> {
+    let changed = conn.execute(
+        "UPDATE ingestion_jobs SET browser_only = 1, attempts = attempts - 1,
+           lease_token = NULL, lease_until = NULL
+         WHERE tenant_id = ?1 AND item_id = ?2 AND lease_token = ?3 AND browser_only = 0
+           AND lease_until > strftime('%Y-%m-%dT%H:%M:%f000Z', 'now')",
+        params![job.tenant_id, job.item_id, job.token],
+    )?;
+    Ok(changed == 1)
+}
+
 pub fn finish(
     conn: &mut Connection,
     job: &Claim,
@@ -81,7 +105,8 @@ pub fn finish(
         conn.execute(
             "UPDATE ingestion_jobs SET lease_token = NULL, lease_until = NULL,
                available_at = strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', ?4)
-             WHERE tenant_id = ?1 AND item_id = ?2 AND lease_token = ?3",
+             WHERE tenant_id = ?1 AND item_id = ?2 AND lease_token = ?3
+               AND lease_until > strftime('%Y-%m-%dT%H:%M:%f000Z', 'now')",
             params![job.tenant_id, job.item_id, job.token, backoff],
         )?;
         return Ok(());
@@ -89,7 +114,8 @@ pub fn finish(
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let removed = tx.execute(
-        "DELETE FROM ingestion_jobs WHERE tenant_id = ?1 AND item_id = ?2 AND lease_token = ?3",
+        "DELETE FROM ingestion_jobs WHERE tenant_id = ?1 AND item_id = ?2 AND lease_token = ?3
+           AND lease_until > strftime('%Y-%m-%dT%H:%M:%f000Z', 'now')",
         params![job.tenant_id, job.item_id, job.token],
     )?;
     if removed == 0 {

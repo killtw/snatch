@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
-    "test:browser": "node --test test/phase-two.mjs test/phase-three.mjs"
+    "test:browser": "node --test test/phase-two.mjs test/phase-three.mjs",
+    "test:browser:rust": "node --test test/rust-api.mjs"
   },
   "dependencies": {
     "dompurify": "^3.3.1",

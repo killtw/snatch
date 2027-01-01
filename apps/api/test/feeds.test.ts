@@ -16,10 +16,10 @@ import { startWorker, workOne } from '../src/worker.js';
 import { pollOne, rssConcurrency, subscribeFeed } from '../src/feeds.js';
 import type { Source } from '../src/feeds.js';
 import type { Item } from '../src/items.js';
-import { createRustRssClaim } from '../src/rss-rust.js';
+import { createRustRssClaim } from './support/rss-rust.js';
 
 const lastModified = 'Wed, 21 Oct 2015 07:28:00 GMT';
-const runner = process.env.SNATCH_RUST_RSS_WORKER;
+const runner = process.env.SNATCH_TEST_RUST_RSS_WORKER;
 
 async function pollDatabase(t: TestContext, fileBacked = Boolean(runner)) {
   const directory = fileBacked ? await mkdtemp(join(tmpdir(), 'snatch-rss-')) : undefined;

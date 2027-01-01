@@ -10,7 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createApp } from '../src/app.js';
 import { createToken, seedAdmin } from '../src/auth.js';
 import { Database, migrate } from '../src/db.js';
-import { createRustIngestionClaim } from '../src/ingestion-rust.js';
+import { createRustIngestionClaim } from './support/ingestion-rust.js';
 import type { Item } from '../src/items.js';
 import { workOne, type Ingest } from '../src/worker.js';
 
@@ -66,7 +66,7 @@ async function ids(response: Response | Promise<Response>) {
 }
 
 test('SQLite API and ingestion worker', { timeout: 15_000 }, async (t) => {
-  const runner = process.env.SNATCH_RUST_INGESTION_WORKER;
+  const runner = process.env.SNATCH_TEST_RUST_INGESTION_WORKER;
   const directory = runner && await mkdtemp(join(tmpdir(), 'snatch-api-worker-'));
   const db = new Database(directory ? join(directory, 'test.db') : ':memory:');
   t.after(async () => {

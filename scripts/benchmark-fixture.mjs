@@ -3,6 +3,8 @@ import { once } from 'node:events';
 
 export const feedCount = 120;
 export const dynamicCount = 12;
+export const concurrency = 8;
+export const readRounds = 15;
 export const rssTitle = number => 'Coastal report ' + number;
 export const marker = path => 'Benchmark body for ' + path;
 const etag = '"benchmark-v1"';

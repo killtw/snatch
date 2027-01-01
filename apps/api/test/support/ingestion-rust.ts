@@ -1,22 +1,15 @@
 import { execFile } from 'node:child_process';
 import { accessSync, constants } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import type { Database } from './db.js';
-
-export type FetchResult = { status: 'ready' | 'blocked'; title: string; html: string; markdown: string };
-export type ClaimIngestion = (leaseMs: number) => Promise<{
-  url: string;
-  browserOnly: boolean;
-  shouldFetch: boolean;
-  finish: (result: FetchResult | undefined) => Promise<void>;
-} | undefined>;
+import type { Database } from '../../src/db.js';
+import type { ClaimIngestion } from '../../src/worker.js';
 
 type ClaimResponse = { shouldFetch: boolean; job: { url: string; browserOnly: boolean } };
 
 export function createRustIngestionClaim(db: Database, runner: string): ClaimIngestion {
   const path = db.sqlite.location();
   if (!path) throw new Error('Rust ingestion requires a file-backed SQLite database');
-  if (!isAbsolute(runner)) throw new Error('SNATCH_RUST_INGESTION_WORKER must be an absolute executable path');
+  if (!isAbsolute(runner)) throw new Error('SNATCH_TEST_RUST_INGESTION_WORKER must be an absolute executable path');
   accessSync(runner, constants.X_OK);
 
   const request = (message: object) => new Promise<string>((resolve, reject) => {

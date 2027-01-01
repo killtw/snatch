@@ -1,23 +1,31 @@
 import assert from 'node:assert/strict';
-import { fork } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { execFile, fork, spawn } from 'node:child_process';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { access, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { availableParallelism, loadavg, release, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
-import { dynamicCount, feedCount, marker, rssTitle, startFixture } from './benchmark-fixture.mjs';
+import { fileURLToPath } from 'node:url';
+import { parseArgs, promisify } from 'node:util';
+import { concurrency, dynamicCount, feedCount, marker, readRounds, rssTitle, startFixture } from './benchmark-fixture.mjs';
 import { distribution, sampleIntervalMs, startSampling } from './benchmark-metrics.mjs';
 
 const idleMs = 5_000;
 const timeoutMs = 90_000;
 const pollIntervalMs = 50;
-const concurrency = 8;
-const readRounds = 15;
 const itemPage = '/items?location=feed&fields=summary&limit=100';
-const feedsOnly = process.argv.includes('--feeds-only');
-const multiHost = process.argv.includes('--rss-multi-host');
+const { values } = parseArgs({
+  options: {
+    node: { type: 'boolean' },
+    'feeds-only': { type: 'boolean', default: false },
+    'rss-multi-host': { type: 'boolean', default: false },
+  },
+});
+const { node: nodeBackend, 'feeds-only': feedsOnly, 'rss-multi-host': multiHost } = values;
 const feedDelayMs = multiHost ? 80 : 0;
 
 async function parallel(tasks, run) {
@@ -33,22 +41,65 @@ async function batches(tasks, run) {
   }
 }
 
-function startChild(name, env, children, run) {
-  const child = fork(new URL('./benchmark-service.mjs', import.meta.url), [name], {
-    env, execArgv: [], stdio: ['ignore', 'ignore', 'inherit', 'ipc'], cwd: env.TMPDIR, detached: true,
-  });
+function trackChild(name, child, children, run) {
   const exited = new Promise(resolve => {
     child.once('error', error => {
       run.abort(error);
-      resolve();
+      resolve(error);
     });
     child.once('exit', (code, signal) => {
-      run.abort(new Error(name + ' exited (' + (signal ?? code) + ')'));
-      resolve();
+      const error = new Error(name + ' exited (' + (signal ?? code) + ')');
+      run.abort(error);
+      resolve(code === 0 ? undefined : error);
     });
   });
   children.push({ name, child, exited });
   return child;
+}
+
+function startChild(name, env, children, run) {
+  return trackChild(name, fork(new URL('./benchmark-service.mjs', import.meta.url), [name], {
+    env, execArgv: [], stdio: ['ignore', 'ignore', 'inherit', 'ipc'], cwd: env.TMPDIR, detached: true,
+  }), children, run);
+}
+
+async function startRust(binary, chromium, env, children, run) {
+  const options = {
+    cwd: env.TMPDIR,
+    env: {
+      ...env,
+      SNATCH_WEB_ROOT: join(env.TMPDIR, 'web'),
+      SNATCH_RUST_API_HOST: '127.0.0.1', SNATCH_RUST_API_PORT: '0',
+      SNATCH_RUST_API_DATABASE_PATH: join(env.TMPDIR, 'snatch.db'), SNATCH_RUST_API_DATABASE_WRITE: 'true',
+      SNATCH_RUST_API_STORAGE_DIR: env.TMPDIR,
+      SINGLE_USER_MODE: 'false', ALLOW_SIGNUP: 'true',
+      ALLOW_PRIVATE_FETCH: 'true', ALLOW_PRIVATE_WEBHOOKS: 'true',
+      APP_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
+      SNATCH_RUST_API_RSS_WORKER: 'true',
+      ...(!feedsOnly && {
+        SNATCH_RUST_API_INGESTION_WORKER: 'true', SNATCH_RUST_API_CHROMIUM: chromium,
+        SNATCH_RUST_API_OUTBOUND_WORKER: 'true', SNATCH_RUST_API_AI_WORKER: 'true',
+        SNATCH_RUST_API_EBOOK_WORKER: 'true', SNATCH_RUST_API_BOOK_CLEANUP: 'true',
+      }),
+    },
+  };
+  const signal = AbortSignal.any([run.signal, AbortSignal.timeout(30_000)]);
+  await promisify(execFile)(binary, ['migrate'], { ...options, signal });
+  const app = trackChild('rust', spawn(binary, [], {
+    ...options, detached: true, stdio: ['ignore', 'pipe', 'inherit'],
+  }), children, run);
+  const lines = createInterface({ input: app.stdout, signal });
+  try {
+    for await (const line of lines) {
+      const match = /^Snatch Rust API listening on http:\/\/127\.0\.0\.1:(\d+)$/.exec(line);
+      if (match) return { app, port: Number(match[1]) };
+    }
+    signal.throwIfAborted();
+    throw new Error('Rust API did not report a listening port');
+  } finally {
+    lines.close();
+    app.stdout.resume();
+  }
 }
 
 function killGroup(pid, signal) {
@@ -60,7 +111,7 @@ function killGroup(pid, signal) {
   }
 }
 
-async function closeChild({ child, exited }, chromiumPid) {
+async function closeChild({ name, child, exited }, chromiumPid) {
   const grace = new AbortController();
   try {
     child.kill('SIGTERM');
@@ -70,10 +121,13 @@ async function closeChild({ child, exited }, chromiumPid) {
       await exited;
       throw new Error('Benchmark child needed SIGKILL');
     }
+    const error = await exited;
+    if (error) throw error;
   } finally {
     grace.abort();
     // Playwright creates a separate process group for Chromium.
     killGroup(chromiumPid, 'SIGKILL');
+    if (name === 'rust') killGroup(child.pid, 'SIGKILL');
   }
 }
 
@@ -139,7 +193,7 @@ async function runScenes({ api, db, fixture, run, pids, report }) {
     const verified = new Set();
     const result = { name, expected };
     report.scenes.push(result);
-    const stopSampling = await startSampling(...pids);
+    const stopSampling = await startSampling(pids);
     const signal = AbortSignal.any([run.signal, AbortSignal.timeout(timeoutMs)]);
     const start = performance.now();
     const check = {
@@ -295,14 +349,14 @@ async function main() {
     schemaVersion: 1,
     node: process.version, platform: process.platform, release: release(), arch: process.arch,
     parallelism: availableParallelism(), initialLoadAverage: loadavg(),
-    workload: { feedCount, dynamicCount, idleMs, concurrency, readRounds, sampleIntervalMs, pollIntervalMs, timeoutMs, multiHost, feedDelayMs },
+    workload: { feedCount, dynamicCount, idleMs, concurrency, readRounds, sampleIntervalMs, pollIntervalMs, timeoutMs, feedsOnly, multiHost, feedDelayMs },
     scenes: [],
   };
-  const rustPath = process.env.SNATCH_RUST_EXTRACTOR;
-  const feedParserPath = process.env.SNATCH_RUST_FEED_PARSER;
-  const transportPath = process.env.SNATCH_RUST_TRANSPORT;
+  const chromium = process.env.SNATCH_TEST_CHROMIUM;
   const rssLimit = process.env.SNATCH_RSS_CONCURRENCY;
-  report.extractor = rustPath === undefined ? 'typescript' : 'rust';
+  report.backend = nodeBackend ? 'node' : 'rust';
+  report.chromiumMode = nodeBackend ? 'playwright-server' : feedsOnly ? 'none' : 'isolated-per-job';
+  report.extractor = nodeBackend ? 'typescript' : 'rust';
   const children = [];
   let fixture;
   let db;
@@ -315,25 +369,46 @@ async function main() {
       NODE_ENV: 'production', PATH: process.env.PATH, HOME: profile, TMPDIR: directory,
       XDG_CONFIG_HOME: profile, XDG_CACHE_HOME: profile, XDG_DATA_HOME: profile,
     };
-    const browser = startChild('browser', { ...env, PLAYWRIGHT_BROWSERS_PATH: '0' }, children, run);
-    const [browserInfo] = await once(browser, 'message', { signal: AbortSignal.any([run.signal, AbortSignal.timeout(30_000)]) });
-    chromiumPid = browserInfo.chromiumPid;
     const databasePath = join(directory, 'snatch.db');
-    const app = startChild('app', {
-      ...env, STORAGE_DIR: directory,
-      ...(rustPath !== undefined && { SNATCH_RUST_EXTRACTOR: rustPath }),
-      ...(feedParserPath !== undefined && { SNATCH_RUST_FEED_PARSER: feedParserPath }),
-      ...(transportPath !== undefined && { SNATCH_RUST_TRANSPORT: transportPath }),
-      ...(rssLimit !== undefined && { SNATCH_RSS_CONCURRENCY: rssLimit }),
-      BROWSER_URL: browserInfo.endpoint, ALLOW_PRIVATE_FETCH: 'true',
-    }, children, run);
-    const [{ port, feedParser, transportBackend, rss, rssHostConcurrency }] = await once(app, 'message', { signal: AbortSignal.any([run.signal, AbortSignal.timeout(30_000)]) });
-    assert.equal(feedParser, feedParserPath === undefined ? 'typescript' : 'rust');
-    assert.equal(transportBackend, transportPath === undefined ? 'typescript' : 'rust');
-    report.feedParser = feedParser;
-    report.transport = transportBackend;
-    report.rssConcurrency = rss;
-    report.rssHostConcurrency = rssHostConcurrency;
+    let port;
+    let pids;
+    if (!nodeBackend) {
+      if (!feedsOnly) {
+        assert.equal(process.platform, 'linux', 'The isolated Rust browser requires Linux. Use --feeds-only on macOS');
+        assert.ok(chromium && isAbsolute(chromium), 'Set SNATCH_TEST_CHROMIUM to an absolute Chromium path');
+      }
+      const rustBinary = process.env.SNATCH_RUST_API_BINARY ??
+        fileURLToPath(new URL('../apps/api-rust/target/release/snatch-api', import.meta.url));
+      assert.ok(isAbsolute(rustBinary), 'Set SNATCH_RUST_API_BINARY to an absolute API binary path');
+      try {
+        await access(rustBinary, constants.X_OK);
+      } catch {
+        throw new Error('Run pnpm build:rust-api or set SNATCH_RUST_API_BINARY to an executable API binary');
+      }
+      const rust = await startRust(rustBinary, chromium, env, children, run);
+      port = rust.port;
+      pids = { appPid: rust.app.pid };
+      Object.assign(report, { feedParser: 'rust', transport: 'rust', rssConcurrency: 1, rssHostConcurrency: 1 });
+    } else {
+      const browser = startChild('browser', {
+        ...env, PLAYWRIGHT_BROWSERS_PATH: '0', ...(chromium !== undefined && { SNATCH_TEST_CHROMIUM: chromium }),
+      }, children, run);
+      const startup = { signal: AbortSignal.any([run.signal, AbortSignal.timeout(30_000)]) };
+      const [browserInfo] = await once(browser, 'message', startup);
+      chromiumPid = browserInfo.chromiumPid;
+      const app = startChild('app', {
+        ...env, STORAGE_DIR: directory,
+        ...(rssLimit !== undefined && { SNATCH_RSS_CONCURRENCY: rssLimit }),
+        BROWSER_URL: browserInfo.endpoint, ALLOW_PRIVATE_FETCH: 'true',
+      }, children, run);
+      const [appInfo] = await once(app, 'message', { signal: AbortSignal.any([run.signal, AbortSignal.timeout(30_000)]) });
+      port = appInfo.port;
+      pids = { appPid: app.pid, browserPid: browser.pid, chromiumPid };
+      Object.assign(report, {
+        feedParser: 'typescript', transport: 'typescript',
+        rssConcurrency: appInfo.rss, rssHostConcurrency: appInfo.rssHostConcurrency,
+      });
+    }
     const api = client('http://127.0.0.1:' + port);
     await api('/auth/signup', {
       method: 'POST', body: { email: 'benchmark@example.invalid', password: randomUUID() },
@@ -341,7 +416,7 @@ async function main() {
     });
     db = new DatabaseSync(databasePath);
     db.exec('PRAGMA busy_timeout = 1000');
-    await runScenes({ api, db, fixture, run, pids: [app.pid, browser.pid, chromiumPid], report });
+    await runScenes({ api, db, fixture, run, pids, report });
   } catch (error) {
     report.error = (run.signal.aborted ? run.signal.reason : error).message;
   } finally {

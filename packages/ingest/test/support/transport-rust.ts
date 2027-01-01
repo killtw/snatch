@@ -43,7 +43,7 @@ function incomingHeaders(pairs: Header[]): IncomingHttpHeaders {
 
 export function loadRustTransport(path: string) {
   if (!isAbsolute(path) || !path.endsWith('.node')) {
-    throw new Error('SNATCH_RUST_TRANSPORT must be an absolute path to a .node file');
+    throw new Error('SNATCH_TEST_RUST_ADDON must be an absolute path to a .node file');
   }
   const require = createRequire(import.meta.url);
   const native: RustTransportModule = require(path);

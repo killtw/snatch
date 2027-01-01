@@ -2,7 +2,9 @@ use std::{error::Error, fs, path::PathBuf, process::ExitCode};
 
 use snatch_sqlite_migrations::{Migration, migrate};
 
-fn run() -> Result<(), Box<dyn Error>> {
+type RunResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
+
+fn run() -> RunResult<()> {
     let mut args = std::env::args_os().skip(1);
     let database = PathBuf::from(
         args.next()
@@ -18,7 +20,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             let sql = fs::read_to_string(&path).map_err(|err| format!("{name}: {err}"))?;
             Ok((name.to_owned(), sql))
         })
-        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+        .collect::<RunResult<Vec<_>>>()?;
     let migrations: Vec<_> = files
         .iter()
         .map(|(name, sql)| Migration { name, sql })

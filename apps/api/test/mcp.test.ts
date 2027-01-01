@@ -12,9 +12,11 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { createApp } from '../src/app.js';
 import { createSession, createToken, revokeToken, seedAdmin, signup } from '../src/auth.js';
 import { cleanDeletedBook } from '../src/mcp-items.js';
+import { createRustBookCleanupQueue } from './support/book-cleanup-rust.js';
 import { Database, migrate } from '../src/db.js';
 
 const config = { singleUser: false, autoLogin: false, allowSignup: true };
+const cleanupRunner = process.env.SNATCH_TEST_RUST_BOOK_CLEANUP_WORKER;
 const password = 'synthetic-mcp-test-password';
 const readTools = ['get_item', 'list_feeds', 'list_items', 'list_tags', 'search_items'];
 const writeTools = ['delete_item', 'save_url', 'subscribe_feed', 'unsubscribe_feed', 'update_item'];
@@ -37,10 +39,10 @@ async function failure(client: Client, name: string, args: Args, message: RegExp
 }
 
 test('MCP Streamable HTTP against SQLite', { timeout: 15_000 }, async (t) => {
-  const db = new Database(':memory:');
+  const storage = await mkdtemp(join(tmpdir(), 'snatch-mcp-'));
+  const db = new Database(cleanupRunner ? join(storage, 'fixture.db') : ':memory:');
   t.after(() => db.end());
   await migrate(db);
-  const storage = await mkdtemp(join(tmpdir(), 'snatch-mcp-'));
   const previousStorage = process.env.STORAGE_DIR;
   process.env.STORAGE_DIR = storage;
   t.after(async () => {
@@ -267,7 +269,8 @@ test('MCP Streamable HTTP against SQLite', { timeout: 15_000 }, async (t) => {
       await failure(reader, 'get_item', { id }, /Item not found/);
       assert.equal((await success(otherWriter, 'get_item', { id })).kind, kind);
       await access(join(directoryFor(primary.tenantId), 'original'));
-      assert.equal(await cleanDeletedBook(db), true);
+      const queue = cleanupRunner ? createRustBookCleanupQueue(db, cleanupRunner) : undefined;
+      assert.equal(await cleanDeletedBook(db, queue), true);
       for (const variant of ['original', 'cover']) {
         await assert.rejects(access(join(directoryFor(primary.tenantId), variant)), { code: 'ENOENT' });
         await access(join(directoryFor(other.tenantId), variant));

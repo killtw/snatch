@@ -1,9 +1,9 @@
-import { link, lstat, mkdtemp, open, rm } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { link, lstat, mkdtemp, open, readdir, readFile, rm } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
-import type { SQLInputValue } from 'node:sqlite';
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import pg from 'pg';
-import { Database, migrate } from '../src/db.js';
 
 const columnsByTable = {
   tenants: 'tenant_id',
@@ -114,9 +114,23 @@ function sqliteValue(column: string, value: unknown): SQLInputValue {
   throw new MigrationError('Unsupported PostgreSQL value.');
 }
 
-async function copySnapshot(db: Database, source: Snapshot): Promise<Report> {
-  return db.transaction(async () => {
-    const { sqlite } = db;
+async function migrate(sqlite: DatabaseSync) {
+  const directory = new URL('../../sqlite-migrations/migrations/', import.meta.url);
+  const names = (await readdir(directory)).filter(name => /^\d+_\w+\.sql$/.test(name)).sort();
+  const scripts = await Promise.all(names.map(name => readFile(new URL(name, directory), 'utf8')));
+  sqlite.exec('BEGIN IMMEDIATE');
+  sqlite.exec('CREATE TABLE schema_migrations (name TEXT PRIMARY KEY NOT NULL)');
+  const record = sqlite.prepare('INSERT INTO schema_migrations (name) VALUES (?)');
+  for (const [i, name] of names.entries()) {
+    sqlite.exec(scripts[i]!);
+    record.run(name);
+  }
+  sqlite.exec('COMMIT');
+}
+
+async function copySnapshot(sqlite: DatabaseSync, source: Snapshot): Promise<Report> {
+  sqlite.exec('BEGIN IMMEDIATE');
+  try {
     // Keep validation triggers active, but do not enqueue work for imported items.
     const triggers = sqlite.prepare(
       "SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND name IN ('schedule_item_ai_on_insert', 'outbound_on_item_insert')",
@@ -151,8 +165,12 @@ async function copySnapshot(db: Database, source: Snapshot): Promise<Report> {
     if (integrity.length !== 1 || integrity[0]?.integrity_check !== 'ok') {
       throw new MigrationError('SQLite integrity check failed.');
     }
+    sqlite.exec('COMMIT');
     return report;
-  });
+  } catch (error) {
+    if (sqlite.isTransaction) sqlite.exec('ROLLBACK');
+    throw error;
+  }
 }
 
 async function requireFreshTarget(path: string) {
@@ -174,14 +192,15 @@ export async function migrateToSqlite(targetPath: string, withSnapshot: WithSnap
   const temporaryPath = join(staging, 'snatch.db');
   try {
     await (await open(temporaryPath, 'wx', 0o600)).close();
-    const db = new Database(temporaryPath);
+    const sqlite = new DatabaseSync(temporaryPath);
     let report: Report;
     try {
-      db.sqlite.exec('PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL');
-      await migrate(db);
-      report = await withSnapshot(source => copySnapshot(db, source));
+      sqlite.exec('PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON');
+      sqlite.function('random_uuid', () => randomUUID());
+      await migrate(sqlite);
+      report = await withSnapshot(source => copySnapshot(sqlite, source));
     } finally {
-      await db.end();
+      sqlite.close();
     }
     await requireFreshTarget(targetPath);
     // Publishing a closed rollback-journal database needs only one exclusive link.

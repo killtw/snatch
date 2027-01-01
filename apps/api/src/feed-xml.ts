@@ -1,5 +1,3 @@
-import { createRequire } from 'node:module';
-import { isAbsolute } from 'node:path';
 import { SaxesParser } from 'saxes';
 
 export const feedXmlLimit = 2 * 1024 * 1024;
@@ -25,35 +23,16 @@ type Element = {
 export type Subscription = { address: string; title: string };
 export type FeedEntry = { identity: string; url: string; title: string; content: string; base: URL; publishedAt: string | null };
 type ParsedFeed = { titleHtml: string; siteUrl: URL | undefined; entries: FeedEntry[] };
-type Link<Base> = { value: string; base?: Base };
-type FeedFields<Base> = {
+type Link = { value: string; base?: URL };
+type FeedFields = {
   titleHtml: string;
-  links: Link<Base>[];
+  links: Link[];
   entries: Array<{
-    guid: string; useGuidAsUrl: boolean; links: Link<Base>[];
-    title: string; content: string; base?: Base; dates: string[];
+    guid: string; useGuidAsUrl: boolean; links: Link[];
+    title: string; content: string; base?: URL; dates: string[];
   }>;
 };
 type Outline = { address: string; title: string; text: string };
-type NativeParser = {
-  parseFeedXml(body: Buffer): FeedFields<number> & { bases: Array<{ value: string; parent?: number }> };
-  parseOpmlXml(body: Buffer): Outline[];
-};
-
-function loadNativeParser(path: string): NativeParser {
-  if (!isAbsolute(path) || !path.endsWith('.node')) {
-    throw new Error('SNATCH_RUST_FEED_PARSER must be an absolute path to a .node file');
-  }
-  const native = createRequire(import.meta.url)(path);
-  if (typeof native.parseFeedXml !== 'function' || typeof native.parseOpmlXml !== 'function') {
-    throw new Error('Invalid Snatch Rust feed parser module');
-  }
-  return native;
-}
-
-const rustPath = process.env.SNATCH_RUST_FEED_PARSER;
-const nativeParser = rustPath === undefined ? undefined : loadNativeParser(rustPath);
-export const feedParser = nativeParser ? 'rust' : 'typescript';
 
 export function httpUrl(value: string, base?: URL): URL | undefined {
   if (!value.trim() || value.length > 8192 || value.includes('\0')) return undefined;
@@ -131,7 +110,7 @@ function decodeXml(body: Buffer): string {
   return new TextDecoder('utf-8', { fatal: true }).decode(body);
 }
 
-function feedLinks(element: Element, isAtom: boolean): Link<URL>[] {
+function feedLinks(element: Element, isAtom: boolean): Link[] {
   return elements(element, 'link')
     .filter((link) => !isAtom || !link.attrs.rel || link.attrs.rel === 'alternate')
     .map((link) => ({ value: isAtom ? link.attrs.href ?? '' : textOf(link), base: link.base }));
@@ -152,7 +131,7 @@ function publicationDate(dates: string[]): string | null {
   return null;
 }
 
-function readFeed(body: Buffer, base: URL): FeedFields<URL> {
+function readFeed(body: Buffer, base: URL): FeedFields {
   const root = xmlDocument(decodeXml(body), base);
   const isAtom = root.name === 'feed' && (root.ns === atom || root.ns === '');
   let feed: Element;
@@ -199,10 +178,10 @@ function readFeed(body: Buffer, base: URL): FeedFields<URL> {
   return { titleHtml: title ? bodyOf(title, isAtom) : '', links: feedLinks(feed, isAtom), entries };
 }
 
-function finishFeed<Base>(feed: FeedFields<Base>, base: URL, resolve: (value?: Base) => URL | undefined): ParsedFeed {
-  function alternateLink(links: Link<Base>[]) {
+export function finishFeed(feed: FeedFields, base: URL): ParsedFeed {
+  function alternateLink(links: Link[]) {
     for (const link of links) {
-      const url = httpUrl(link.value, resolve(link.base));
+      const url = httpUrl(link.value, link.base);
       if (url) return url;
     }
   }
@@ -213,7 +192,7 @@ function finishFeed<Base>(feed: FeedFields<Base>, base: URL, resolve: (value?: B
     const url = alternateLink(entry.links) ?? (entry.useGuidAsUrl ? httpUrl(guid) : undefined);
     const title = entry.title.trim().slice(0, 512);
     const content = entry.content.trim().slice(0, maxEntryContent);
-    const inherited = resolve(entry.base);
+    const inherited = entry.base;
     const contentBase = (content ? inherited ?? url : url ?? inherited) ?? base;
     const identity = guid ? 'id:' + guid : url ? 'url:' + url.href : title || content ? 'text:' + JSON.stringify([title, content]) : '';
     if (!identity || seen.has(identity)) continue;
@@ -228,14 +207,7 @@ function finishFeed<Base>(feed: FeedFields<Base>, base: URL, resolve: (value?: B
 
 export function parseFeed(body: Buffer, base: URL): ParsedFeed {
   if (body.length > feedXmlLimit) throw new Error('Feed exceeds size limit');
-  if (!nativeParser) return finishFeed(readFeed(body, base), base, (value) => value);
-  const feed = nativeParser.parseFeedXml(body);
-  const bases: URL[] = [];
-  for (const { parent, value } of feed.bases) {
-    const inherited = parent === undefined ? base : bases[parent]!;
-    bases.push(httpUrl(value, inherited) ?? inherited);
-  }
-  return finishFeed(feed, base, (index) => index === undefined ? base : bases[index]);
+  return finishFeed(readFeed(body, base), base);
 }
 
 function readOutlines(body: Buffer): Outline[] {
@@ -256,7 +228,10 @@ function readOutlines(body: Buffer): Outline[] {
 
 export function parseOpml(body: Buffer): Subscription[] {
   if (body.length > opmlXmlLimit) throw new Error('OPML exceeds size limit');
-  const outlines = nativeParser ? nativeParser.parseOpmlXml(body) : readOutlines(body);
+  return finishOpml(readOutlines(body));
+}
+
+export function finishOpml(outlines: Outline[]): Subscription[] {
   const sources = new Map<string, Subscription>();
   for (const outline of outlines) {
     const url = httpUrl(outline.address);

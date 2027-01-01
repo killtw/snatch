@@ -6,12 +6,13 @@ import type { Context } from 'hono';
 import { z } from 'zod';
 import type { ApiEnv } from './app.js';
 import { extractBook, InvalidBook, validateBook } from './book-format.js';
-import type { BookFormat, BookKind, Cover } from './book-format.js';
+import type { BookKind, Cover } from './book-format.js';
 import { BookTooLarge, streamFile, uploadLimit, withStagedBook } from './book-staging.js';
 import { bookStorage } from './book-storage.js';
-import type { BookFile, StorageAdapter } from './book-storage.js';
+import type { BookAddress, BookFile, StorageAdapter } from './book-storage.js';
 import { transaction } from './db.js';
 import type { Database } from './db.js';
+import { createNodeEbookQueue, type EbookQueue, type EbookResult } from './ebook-jobs.js';
 
 const idSchema = z.uuid().transform((id) => id.toLowerCase());
 const urlSchema = z.strictObject({
@@ -78,12 +79,12 @@ async function addBook(db: Database, storage: StorageAdapter, tenantId: string, 
 
 type BookRow = {
   id: string; kind: BookKind; title: string; filename: string; author: string | null;
-  page: number | null; cfi: string | null; pageCount: number | null; coverType: Cover['type'] | null;
+  page: number | null; cfi: string | null; pageCount: number | null; coverType: Cover['type'] | null; coverKey: string | null;
 };
 
 async function book(db: Database, tenantId: string, id: string) {
   const { rows: [row] } = await db.query<BookRow>(
-    'SELECT i.id, i.kind, i.title, b.filename, b.author, b.page, b.cfi, b.page_count AS "pageCount", b.cover_type AS "coverType" ' +
+    'SELECT i.id, i.kind, i.title, b.filename, b.author, b.page, b.cfi, b.page_count AS "pageCount", b.cover_type AS "coverType", b.cover_key AS "coverKey" ' +
     'FROM ebooks b JOIN items i ON i.tenant_id = b.tenant_id AND i.id = b.item_id WHERE b.tenant_id = $1 AND b.item_id = $2',
     [tenantId, id]);
   return row;
@@ -166,7 +167,7 @@ export function bookRoutes(db: Database, storage: StorageAdapter = bookStorage) 
     if (!parsed.success) return notFound(c);
     const row = await book(db, c.var.actor.tenantId, parsed.data);
     if (!row) return notFound(c);
-    const { coverType, ...details } = row;
+    const { coverType, coverKey: _, ...details } = row;
     return c.json({ ...details, hasCover: coverType !== null });
   });
 
@@ -187,7 +188,7 @@ export function bookRoutes(db: Database, storage: StorageAdapter = bookStorage) 
     const tenantId = c.var.actor.tenantId;
     const row = await book(db, tenantId, parsed.data);
     if (!row?.coverType) return notFound(c);
-    const file = await storage.get({ tenantId, id: row.id, variant: 'cover' });
+    const file = await storage.get({ tenantId, id: row.id, variant: 'cover', key: row.coverKey ?? undefined });
     if (!file) return notFound(c);
     return sendFile(c, file, { 'Content-Type': row.coverType });
   });
@@ -216,57 +217,40 @@ export function bookRoutes(db: Database, storage: StorageAdapter = bookStorage) 
   return routes;
 }
 
-type Job = { tenantId: string; itemId: string; attempts: number; byteLength: number } & BookFormat;
-const maxAttempts = 3;
-
-export async function extractOne(db: Database, storage: StorageAdapter = bookStorage): Promise<boolean> {
-  const token = randomUUID();
-  const job = await transaction(db, async (client) => {
-    const { rows: [candidate] } = await client.query<Job>(
-      'SELECT j.tenant_id AS "tenantId", j.item_id AS "itemId", j.attempts + 1 AS attempts, ' +
-      'i.kind, b.page_count AS "pageCount", b.byte_length AS "byteLength" FROM ebook_jobs j ' +
-      'JOIN ebooks b ON b.tenant_id = j.tenant_id AND b.item_id = j.item_id ' +
-      'JOIN items i ON i.tenant_id = j.tenant_id AND i.id = j.item_id ' +
-      'WHERE j.available_at <= now() AND (j.lease_until IS NULL OR j.lease_until <= now()) ' +
-      'ORDER BY j.available_at, j.tenant_id, j.item_id LIMIT 1');
-    if (!candidate) return;
-    await client.query(
-      "UPDATE ebook_jobs SET lease_token = $3, lease_until = strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', '+90 seconds'), " +
-      'attempts = $4 WHERE tenant_id = $1 AND item_id = $2',
-      [candidate.tenantId, candidate.itemId, token, candidate.attempts]);
-    return candidate;
-  });
+export async function extractOne(db: Database, storage: StorageAdapter = bookStorage, queue: EbookQueue = createNodeEbookQueue(db)): Promise<boolean> {
+  const job = await queue.claim();
   if (!job) return false;
 
-  const claim = [job.tenantId, job.itemId, token];
-  const result = job.attempts <= maxAttempts ? await (async () => {
+  const coverAddress: BookAddress = { tenantId: job.tenantId, id: job.itemId, variant: 'cover', key: job.token };
+  const result = job.shouldExtract ? await (async (): Promise<EbookResult | null> => {
     const file = await storage.get({ tenantId: job.tenantId, id: job.itemId, variant: 'original' });
     if (!file) return null;
-    return withStagedBook(file.stream, job.byteLength, (path, size) => {
+    const { title, author, text, cover } = await withStagedBook(file.stream, job.byteLength, (path, size) => {
       if (size !== job.byteLength) throw new InvalidBook();
       return extractBook(path, job);
     }, 30_000);
-  })().catch(() => null) : null;
-  if (!result && job.attempts < maxAttempts) {
-    await db.query(
-      "UPDATE ebook_jobs SET lease_token = NULL, lease_until = NULL, available_at = strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', $4 || ' seconds') " +
-      'WHERE tenant_id = $1 AND item_id = $2 AND lease_token = $3', [...claim, 2 ** job.attempts]);
-    return true;
-  }
-
-  await transaction(db, async (client) => {
-    const { rowCount } = await client.query('DELETE FROM ebook_jobs WHERE tenant_id = $1 AND item_id = $2 AND lease_token = $3', claim);
-    if (!rowCount) return;
-    if (result?.cover) {
-      const { bytes } = result.cover;
-      await storage.put({ tenantId: job.tenantId, id: job.itemId, variant: 'cover' }, {
+    if (cover) {
+      const { bytes } = cover;
+      await storage.put(coverAddress, {
         size: bytes.length, stream: new ReadableStream({ start(controller) { controller.enqueue(bytes); controller.close(); } }),
       });
     }
-    await client.query('UPDATE ebooks SET author = $3, cover_type = $4 WHERE tenant_id = $1 AND item_id = $2',
-      [job.tenantId, job.itemId, result?.author ?? null, result?.cover?.type ?? null]);
-    await client.query('UPDATE items SET status = $3, title = COALESCE($4, title), markdown = COALESCE($5, markdown) ' +
-      'WHERE tenant_id = $1 AND id = $2', [job.tenantId, job.itemId, result ? 'ready' : 'blocked', result?.title ?? null, result?.text ?? null]);
-  });
+    return { title, author, text, coverType: cover?.type ?? null };
+  })().catch(() => null) : null;
+  let accepted: boolean;
+  try {
+    accepted = await queue.finish(job, result);
+  } catch (error) {
+    if (result?.coverType) {
+      // A worker can commit before its acknowledgement reaches Node.
+      const { rowCount } = await db.query(
+        'SELECT 1 FROM ebooks WHERE tenant_id = $1 AND item_id = $2 AND cover_key = $3',
+        [job.tenantId, job.itemId, job.token],
+      );
+      if (!rowCount) await storage.remove(coverAddress);
+    }
+    throw error;
+  }
+  if (!accepted && result?.coverType) await storage.remove(coverAddress);
   return true;
 }

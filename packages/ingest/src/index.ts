@@ -1,5 +1,4 @@
 import { extractArticle, isHtml } from './article.js';
-import { loadRustExtractor, RustExtractionError } from './article-rust.js';
 import { render } from './browser.js';
 import { BlockedDestination, documentLimit, httpUrl, timeoutMs, transport } from './transport.js';
 import type { ReadHop } from './transport.js';
@@ -10,9 +9,6 @@ export interface IngestionResult {
   html: string;
   markdown: string;
 }
-
-const rustPath = process.env.SNATCH_RUST_EXTRACTOR;
-const extract = rustPath === undefined ? extractArticle : loadRustExtractor(rustPath);
 
 const concurrentJobs = 2;
 const queueLimit = 32;
@@ -40,12 +36,11 @@ export async function ingest(value: string, browserOnly: boolean): Promise<Inges
       try {
         const response = await transport(AbortSignal.timeout(timeoutMs), endpoint)(url, { limit: documentLimit });
         if (response.status >= 200 && response.status < 300 && isHtml(response.headers['content-type'])) {
-          const { title, content } = extract(response.body, response.url, response.headers['content-type']);
+          const { title, content } = extractArticle(response.body, response.url, response.headers['content-type']);
           if (title) blocked.title = title;
           if (content) return { status: 'ready', title: blocked.title, ...content };
         }
       } catch (error) {
-        if (error instanceof RustExtractionError) throw error;
         if (error instanceof BlockedDestination) return blocked;
       }
     }
@@ -53,16 +48,12 @@ export async function ingest(value: string, browserOnly: boolean): Promise<Inges
     const signal = AbortSignal.timeout(timeoutMs);
     const page = await render(url, endpoint, signal, transport(signal, endpoint));
     if (page) {
-      const { title, content } = extract(page.html, page.url);
+      const { title, content } = extractArticle(page.html, page.url);
       if (title) blocked.title = title;
       if (content) return { status: 'ready', title: blocked.title, ...content };
     }
     return blocked;
-  } catch (error) {
-    if (error instanceof RustExtractionError) {
-      console.error(error.message);
-      throw error;
-    }
+  } catch {
     return blocked;
   } finally {
     const resume = queue.shift();
@@ -80,5 +71,5 @@ export function fetchResource(value: string, options: { limit: number; headers?:
     ...options, headersUrl: options.headersUrl ?? url,
   });
 }
-export { validateDestination, postResource, transportBackend } from './transport.js';
+export { validateDestination, postResource } from './transport.js';
 export type { ReadHop } from './transport.js';

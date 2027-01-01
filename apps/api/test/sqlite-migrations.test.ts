@@ -1,12 +1,21 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { promisify } from 'node:util';
 import { Database, migrate } from '../src/db.js';
 
-const runner = process.env.SNATCH_RUST_MIGRATIONS;
-const skip = !runner && 'Set SNATCH_RUST_MIGRATIONS to the built Rust executable';
+const execFileAsync = promisify(execFile);
+const rustApi = process.env.SNATCH_RUST_API_BINARY;
+const skipApi = !rustApi && 'Set SNATCH_RUST_API_BINARY to the built Rust API';
+const runner = process.env.SNATCH_TEST_RUST_MIGRATIONS;
+const skipRunner = !runner && 'Set SNATCH_TEST_RUST_MIGRATIONS to the built migration fixture runner';
+
+function migrateFixture(path: string, files: string[]) {
+  return execFileAsync(runner!, [path, ...files], { env: {} });
+}
 
 async function fixture(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), 'snatch-sqlite-migrations-'));
@@ -21,11 +30,17 @@ async function fixture(t: TestContext) {
   };
 }
 
-test('both runners share the real baseline and Node can reopen a Rust database', { skip }, async t => {
+test('both runners share the real baseline and Node can reopen a Rust database', { skip: skipApi }, async t => {
   const { path } = await fixture(t);
+  await execFileAsync(rustApi!, ['migrate'], {
+    cwd: tmpdir(),
+    env: {
+      SNATCH_RUST_API_DATABASE_PATH: path,
+      SNATCH_RUST_API_DATABASE_WRITE: 'true',
+    },
+  });
   const fresh = new Database(path);
   try {
-    await migrate(fresh, runner);
     await fresh.query("INSERT INTO tenants VALUES ('reader')");
     await fresh.query("INSERT INTO sources (tenant_id, kind, address, title) VALUES ('reader', 'rss', 'https://example.test/feed', 'Fixture')");
   } finally {
@@ -35,7 +50,9 @@ test('both runners share the real baseline and Node can reopen a Rust database',
   const node = new Database(path);
   try {
     await migrate(node);
-    assert.deepEqual((await node.query('SELECT name FROM schema_migrations')).rows, [{ name: '001_baseline.sql' }]);
+    assert.deepEqual((await node.query('SELECT name FROM schema_migrations ORDER BY name')).rows, [
+      { name: '001_baseline.sql' }, { name: '002_ebook_cover_key.sql' }, { name: '003_book_cleanup_lease.sql' },
+    ]);
     assert.deepEqual((await node.query('SELECT title FROM sources')).rows, [{ title: 'Fixture' }]);
     assert.deepEqual((await node.query('PRAGMA foreign_key_check')).rows, []);
     assert.deepEqual((await node.query('PRAGMA integrity_check')).rows, [{ integrity_check: 'ok' }]);
@@ -44,7 +61,7 @@ test('both runners share the real baseline and Node can reopen a Rust database',
   }
 });
 
-test('Rust upgrades a Node database once when independent connections race', { skip }, async t => {
+test('Rust upgrades a Node database once when independent connections race', { skip: skipRunner }, async t => {
   const { path, script } = await fixture(t);
   const legacy = new Database(path);
   try {
@@ -55,17 +72,17 @@ test('Rust upgrades a Node database once when independent connections race', { s
   }
 
   const files = [
-    await script('002_upgrade.sql', 'ALTER TABLE tenants ADD COLUMN nickname TEXT;'),
-    await script('003_backfill.sql', "UPDATE tenants SET nickname = 'kept' WHERE tenant_id = 'reader';"),
+    await script('004_upgrade.sql', 'ALTER TABLE tenants ADD COLUMN nickname TEXT;'),
+    await script('005_backfill.sql', "UPDATE tenants SET nickname = 'kept' WHERE tenant_id = 'reader';"),
   ];
-  const first = new Database(path);
-  const second = new Database(path);
+  await Promise.all([migrateFixture(path, files), migrateFixture(path, files)]);
+  const upgraded = new Database(path);
   try {
-    await Promise.all([first.migrateWithRust(runner!, files), second.migrateWithRust(runner!, files)]);
-    await first.query("UPDATE tenants SET nickname = 'edited'");
-    await second.migrateWithRust(runner!, files);
+    assert.deepEqual((await upgraded.query('SELECT nickname FROM tenants')).rows, [{ nickname: 'kept' }]);
+    await upgraded.query("UPDATE tenants SET nickname = 'edited'");
+    await migrateFixture(path, files);
   } finally {
-    await Promise.all([first.end(), second.end()]);
+    await upgraded.end();
   }
 
   const node = new Database(path);
@@ -73,14 +90,14 @@ test('Rust upgrades a Node database once when independent connections race', { s
     await migrate(node);
     assert.deepEqual((await node.query('SELECT * FROM tenants')).rows, [{ tenant_id: 'reader', nickname: 'edited' }]);
     assert.deepEqual((await node.query('SELECT name FROM schema_migrations ORDER BY name')).rows, [
-      { name: '001_baseline.sql' }, { name: '002_upgrade.sql' }, { name: '003_backfill.sql' },
+      { name: '001_baseline.sql' }, { name: '002_ebook_cover_key.sql' }, { name: '003_book_cleanup_lease.sql' }, { name: '004_upgrade.sql' }, { name: '005_backfill.sql' },
     ]);
   } finally {
     await node.end();
   }
 });
 
-test('failed Rust migrations roll back schema, data, and ledger and leave Node usable', { skip }, async t => {
+test('failed Rust migrations roll back schema, data, and ledger and leave Node usable', { skip: skipRunner }, async t => {
   const { path, script } = await fixture(t);
   const db = new Database(path);
   t.after(() => db.end());
@@ -89,11 +106,12 @@ test('failed Rust migrations roll back schema, data, and ledger and leave Node u
   const patch = await script('002_patch.sql', "CREATE TABLE scratch (id INTEGER); DELETE FROM tenants;");
   const corrupt = await script('003_orphan.sql', "INSERT INTO users VALUES ('user', 'missing', 'user@example.test', 'synthetic');");
   const commit = await script('004_commit.sql', 'COMMIT;');
-  await assert.rejects(db.migrateWithRust(runner!, [patch, corrupt]), /003_orphan[.]sql:.*FOREIGN KEY/);
-  await assert.rejects(db.migrateWithRust(runner!, [patch, commit]), /004_commit[.]sql:.*not authorized/);
+  await assert.rejects(migrateFixture(path, [patch, corrupt]), { stderr: /003_orphan[.]sql:.*FOREIGN KEY/ });
+  await assert.rejects(migrateFixture(path, [patch, commit]), { stderr: /004_commit[.]sql:.*not authorized/ });
   assert.deepEqual((await db.query("SELECT name FROM sqlite_schema WHERE name = 'scratch'")).rows, []);
-  assert.deepEqual((await db.query('SELECT name FROM schema_migrations')).rows, [{ name: '001_baseline.sql' }]);
+  assert.deepEqual((await db.query('SELECT name FROM schema_migrations ORDER BY name')).rows, [
+      { name: '001_baseline.sql' }, { name: '002_ebook_cover_key.sql' }, { name: '003_book_cleanup_lease.sql' },
+    ]);
   assert.deepEqual((await db.query('SELECT * FROM tenants')).rows, [{ tenant_id: 'reader' }]);
-  await assert.rejects(migrate(db, join(tmpdir(), 'nonexistent-snatch-migration-runner')), /ENOENT/);
   await migrate(db);
 });
