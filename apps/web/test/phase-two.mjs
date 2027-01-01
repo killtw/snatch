@@ -135,6 +135,29 @@ test('saved article images send only the Reader origin', async (t) => {
   assert.deepEqual(widths, [42, 42]);
 });
 
+test('saved article images rejected with a Referer load after retrying without it', async (t) => {
+  const sources = ['https://images.example.invalid/river.svg', 'https://images.example.invalid/bridge.svg'];
+  const article = { ...baseItem, id: 'photo', kind: 'web', title: 'Photo story', url: 'https://example.org/story',
+    html: sources.map((src) => '<img src="' + src + '">').join(''),
+  };
+  const { page } = await fixture(t, undefined, { extraItems: [article] });
+  const origin = new URL(page.url()).origin;
+  const referers = new Map(sources.map((src) => [src, []]));
+  await page.route('https://images.example.invalid/*.svg', (route) => {
+    const request = route.request();
+    const referer = request.headers().referer;
+    referers.get(request.url()).push(referer);
+    if (referer) return route.fulfill({ status: 403 });
+    return route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="42" height="30"/>' });
+  });
+  await page.getByRole('button', { name: /Photo story/ }).click();
+  await page.waitForFunction(() => {
+    const images = [...document.querySelectorAll('.article-body img')];
+    return images.length === 2 && images.every((img) => img.naturalWidth === 42);
+  });
+  assert.deepEqual([...referers.values()], [[origin + '/', undefined], [origin + '/', undefined]]);
+});
+
 test('PDF upload, page resume and EPUB import, rendering and in-paragraph resume', async (t) => {
   const { page, progress, requests, upload, imported } = await fixture(t);
   await page.getByRole('complementary').getByRole('button', { name: 'Add a book' }).click();
@@ -344,9 +367,11 @@ for (const [device, width, height] of [['desktop', 1440, 900], ['mobile', 390, 8
         '<p><img src="' + site + '/images/bridge.jpg" alt="橋上步道 Bridge path"></p>',
     };
     const { page, items } = await fixture(t, { width, height }, { extraItems: [article], extraSources: [rssSource] });
-    let failures = 0;
+    const origin = new URL(page.url()).origin;
+    const referers = { 'river.jpg': [], 'bridge.jpg': [] };
     await page.route(site + '/images/*.jpg', (route) => {
-      failures++;
+      const request = route.request();
+      referers[request.url().split('/').at(-1)].push(request.headers().referer);
       return route.fulfill({ status: 404 });
     });
     await page.route(site + '/blog/river-walk/images/*.jpg', (route) => route.fulfill({ contentType: 'image/svg+xml', body: picture }));
@@ -364,14 +389,17 @@ for (const [device, width, height] of [['desktop', 1440, 900], ['mobile', 390, 8
       return route.fulfill({ status: 202, json: current });
     });
 
+    const retries = Promise.all(Object.keys(referers).map((name) => page.waitForResponse((response) =>
+      response.url() === site + '/images/' + name && !response.request().headers().referer)));
     await page.getByRole('button', { name: /河岸散步/ }).click();
     const body = page.locator('.article-body');
     const failed = body.getByRole('img', { name: '清晨河景 Morning river' });
     const toggle = page.getByRole('button', { name: 'Full Content', exact: true });
     await failed.waitFor();
+    await retries;
     await page.waitForFunction(() => Array.from(document.querySelectorAll('.article-body img'))
       .every((img) => img.complete && img.naturalWidth === 0));
-    assert.equal(failures, 2);
+    assert.deepEqual(referers, { 'river.jpg': [origin + '/', undefined], 'bridge.jpg': [origin + '/', undefined] });
     assert.ok(await toggle.isDisabled());
     assert.deepEqual(calls, []);
     finishMarkRead();
