@@ -59,7 +59,8 @@ jobs:
           sudo apparmor_parser -a "$profile"
           trap 'sudo apparmor_parser -R "$profile"' EXIT
           "$test_bin" --ignored
-          SNATCH_RUST_API_BINARY="$api_bin" pnpm --filter @snatch/api exec tsx --test +            --test-name-pattern='renders dynamic articles through isolated Chromium' test/worker.test.ts
+          SNATCH_RUST_API_BINARY="$api_bin" pnpm --filter @snatch/api exec tsx --test \
+            --test-name-pattern='renders dynamic articles through isolated Chromium' test/worker.test.ts
       - run: pnpm build:rust-migrations
       - name: Verify SQLite migrations across Rust and Node
         run: |
