@@ -233,7 +233,9 @@ Ubuntu CI gives each rehearsal its own project and volume. It checks that Rust c
 
 ### Use a published Rust Chromium image (Phase 6i)
 
-The Docker workflow publishes `ghcr.io/killtw/snatch-rust-chromium` for `linux/amd64` and `linux/arm64`. The tags match the Node and browser images. The default branch gets `latest`, each published commit gets `sha-<commit>`, and a Git tag such as `v1.2.3` gets the version tag `1.2.3`. Use Docker Engine on an Ubuntu 24.04 host with the AppArmor, seccomp, and nested user namespace setup above. Use the native image for your host architecture.
+The Docker workflow publishes `ghcr.io/killtw/snatch-rust-chromium` for `linux/amd64` and `linux/arm64`. The tags match the Node and browser images. The default branch gets `latest`, each published commit gets `sha-<short-sha>` using the first seven characters of the commit SHA, and a Git tag such as `v1.2.3` gets the version tag `1.2.3`. Use Docker Engine on an Ubuntu 24.04 host with the AppArmor, seccomp, and nested user namespace setup above. Use the native image for your host architecture.
+
+Rust publication runs independently of the Node and browser deployment. If the Rust job fails on a push to `main`, check the Arcane deploy job to see whether the Node stack was deployed.
 
 Choose an available release tag or manifest digest and use the security profiles from the matching checkout. Keep your original Node Compose file and record the Node and browser image references before switching. Create a separate `compose.rust-image.yaml` as the last override. Replace `1.2.3` below with the published version you selected, or use `ghcr.io/killtw/snatch-rust-chromium@sha256:<digest>` with the full manifest digest.
 
