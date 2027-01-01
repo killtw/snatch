@@ -343,13 +343,10 @@ async function main() {
   };
   const rustBinary = process.env.SNATCH_RUST_API_BINARY;
   const chromium = process.env.SNATCH_TEST_CHROMIUM;
-  const extractorPath = process.env.SNATCH_RUST_EXTRACTOR;
-  const feedParserPath = process.env.SNATCH_RUST_FEED_PARSER;
-  const transportPath = process.env.SNATCH_RUST_TRANSPORT;
   const rssLimit = process.env.SNATCH_RSS_CONCURRENCY;
   report.backend = rustBinary === undefined ? 'node' : 'rust';
   report.chromiumMode = rustBinary === undefined ? 'playwright-server' : 'isolated-per-job';
-  report.extractor = rustBinary === undefined && extractorPath === undefined ? 'typescript' : 'rust';
+  report.extractor = rustBinary === undefined ? 'typescript' : 'rust';
   const children = [];
   let fixture;
   let db;
@@ -382,19 +379,14 @@ async function main() {
       chromiumPid = browserInfo.chromiumPid;
       const app = startChild('app', {
         ...env, STORAGE_DIR: directory,
-        ...(extractorPath !== undefined && { SNATCH_RUST_EXTRACTOR: extractorPath }),
-        ...(feedParserPath !== undefined && { SNATCH_RUST_FEED_PARSER: feedParserPath }),
-        ...(transportPath !== undefined && { SNATCH_RUST_TRANSPORT: transportPath }),
         ...(rssLimit !== undefined && { SNATCH_RSS_CONCURRENCY: rssLimit }),
         BROWSER_URL: browserInfo.endpoint, ALLOW_PRIVATE_FETCH: 'true',
       }, children, run);
       const [appInfo] = await once(app, 'message', { signal: AbortSignal.any([run.signal, AbortSignal.timeout(30_000)]) });
-      assert.equal(appInfo.feedParser, feedParserPath === undefined ? 'typescript' : 'rust');
-      assert.equal(appInfo.transportBackend, transportPath === undefined ? 'typescript' : 'rust');
       port = appInfo.port;
       pids = { appPid: app.pid, browserPid: browser.pid, chromiumPid };
       Object.assign(report, {
-        feedParser: appInfo.feedParser, transport: appInfo.transportBackend,
+        feedParser: 'typescript', transport: 'typescript',
         rssConcurrency: appInfo.rss, rssHostConcurrency: appInfo.rssHostConcurrency,
       });
     }

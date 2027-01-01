@@ -8,7 +8,6 @@ import { Readable } from 'node:stream';
 import { checkServerIdentity } from 'node:tls';
 import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 import ipaddr from 'ipaddr.js';
-import { loadRustTransport } from './transport-rust.js';
 
 export const timeoutMs = 20_000;
 export const documentLimit = 5 * 1024 * 1024;
@@ -16,9 +15,6 @@ export const userAgent = 'Mozilla/5.0 (compatible; Snatch Reader/1.0)';
 const responseLimit = 16 * 1024 * 1024;
 const redirectLimit = 8;
 const redirectStatuses = new Set([301, 302, 303, 307, 308]);
-const rustPath = process.env.SNATCH_RUST_TRANSPORT;
-const rustTransport = rustPath === undefined ? undefined : loadRustTransport(rustPath);
-export const transportBackend = rustTransport === undefined ? 'typescript' : 'rust';
 const serviceHosts = new Set(['app', 'browser', 'postgres']);
 const globalV6 = ipaddr.IPv6.parse('2000::');
 const specialV6 = [
@@ -141,7 +137,6 @@ export async function postResource(value: string, options: { policy: Policy; hea
 
 export function transport(signal: AbortSignal, browserEndpoint: string, budget = responseLimit) {
   const targets = destinationGuard(signal, browserEndpoint, 'fetch');
-  const rustRead = rustTransport?.(budget);
   let remaining = budget;
   function consume(size: number) {
     remaining -= size;
@@ -155,9 +150,7 @@ export function transport(signal: AbortSignal, browserEndpoint: string, budget =
       const addresses = await targets(url);
       const hopOptions = options.headersUrl && options.headersUrl.href !== url.href
         ? { ...options, headers: undefined } : options;
-      const read = () => rustRead
-        ? rustRead(url, addresses, signal, hopOptions)
-        : readHop(url, addresses, signal, hopOptions, consume);
+      const read = () => readHop(url, addresses, signal, hopOptions, consume);
       const response = await (options.readHop ? options.readHop(url, signal, read) : read());
       const location = response.headers.location;
       if (!redirectStatuses.has(response.status) || !location) return response;

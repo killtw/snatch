@@ -171,18 +171,12 @@ jobs:
         working-directory: packages/article-extractor
         run: cargo test --locked
       - run: pnpm build:rust-extractor
-      - name: Verify ingest with the Rust module
+      - name: Verify the test-only Rust Node-API module
+        env:
+          SNATCH_TEST_RUST_ADDON: ${{ github.workspace }}/packages/article-extractor/target/release/snatch_article.node
         run: |
-          addon="$PWD/packages/article-extractor/target/release/snatch_article.node"
-          SNATCH_RUST_EXTRACTOR="$addon" SNATCH_RUST_TRANSPORT="$addon" pnpm --filter @snatch/ingest test
-      - name: Verify discovery, polling and OPML with the Rust module
-        run: |
-          addon="$PWD/packages/article-extractor/target/release/snatch_article.node"
-          SNATCH_RUST_FEED_PARSER="$addon" SNATCH_RUST_TRANSPORT="$addon" pnpm --filter @snatch/api exec tsx --test test/feeds.test.ts test/feed-xml.test.ts
-      - name: Verify conditional polling and Chromium with Rust transport
-        run: |
-          PLAYWRIGHT_BROWSERS_PATH=0 pnpm --filter @snatch/ingest exec playwright-core install --with-deps --only-shell chromium
-          SNATCH_RUST_TRANSPORT="$PWD/packages/article-extractor/target/release/snatch_article.node" pnpm benchmark
+          pnpm --filter @snatch/ingest test
+          pnpm --filter @snatch/api exec tsx --test test/feed-xml.test.ts
       - run: pnpm --filter @snatch/web exec playwright-core install --with-deps --only-shell chromium
       - run: pnpm --filter @snatch/web test:browser
       - name: Verify the built reader against the Rust API in Chromium

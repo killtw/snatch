@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { after, before, test } from 'node:test';
+import { after, before, describe, test } from 'node:test';
 import { brotliCompressSync, deflateSync, gzipSync } from 'node:zlib';
-import { fetchResource, transportBackend } from '../src/index.js';
+import { fetchResource } from '../src/index.js';
 import { transport } from '../src/transport.js';
+import { loadRustTransport } from './support/transport-rust.js';
 
 const endpoint = 'ws://127.0.0.1:1/';
 const payload = Buffer.from('Synthetic fixture payload. '.repeat(8));
@@ -56,7 +57,6 @@ after(async () => {
 const url = (path: string) => new URL(path, origin);
 
 test('scopes validators to the exact checked URL and preserves a bodyless 304', async () => {
-  assert.equal(transportBackend, process.env.SNATCH_RUST_TRANSPORT === undefined ? 'typescript' : 'rust');
   requests.length = 0;
   const response = await fetchResource(url('/redirect').href, {
     limit: 256, headersUrl: url('/feed'), headers: { 'If-None-Match': '"fixture"' },
@@ -72,36 +72,59 @@ test('scopes validators to the exact checked URL and preserves a bodyless 304', 
   assert.deepEqual(requests, ['/cross-origin:']);
 });
 
-test('decodes supported encodings and enforces both wire and decoded limits', async () => {
-  const read = transport(AbortSignal.timeout(3000), endpoint);
-  for (const encoding of encodings.keys()) {
-    const response = await read(url('/' + encoding), { limit: payload.length });
-    assert.deepEqual(response.body, payload);
-  }
-  assert.equal((await read(url('/gzip'), { limit: 256, method: 'HEAD' })).body.length, 0);
-  await assert.rejects(read(url('/gzip'), { limit: payload.length - 1 }), { message: 'Response too large' });
-  await assert.rejects(read(url('/encoded'), { limit: 40 }), { message: 'Encoded response too large' });
+const addon = process.env.SNATCH_TEST_RUST_ADDON;
+describe('TypeScript HTTP transport', () => verifyHop((signal, budget) => transport(signal, endpoint, budget)));
+describe('Rust Node-API HTTP transport', { skip: addon === undefined }, () => {
+  const createHop = loadRustTransport(addon!);
+  verifyHop((signal, budget = 16 * 1024 * 1024) => {
+    const read = createHop(budget);
+    return (url, options) => read(url, [url.hostname], signal, options);
+  });
+
+  test('forwards a validator and reads a bodyless 304', async () => {
+    requests.length = 0;
+    const response = await createHop(256)(url('/feed'), ['127.0.0.1'], AbortSignal.timeout(1000), {
+      limit: 256, headers: { 'If-None-Match': '"fixture"' },
+    });
+    assert.equal(response.status, 304);
+    assert.equal(response.body.length, 0);
+    assert.equal(response.headers.etag, '"fixture"');
+    assert.deepEqual(requests, ['/feed:"fixture"']);
+  });
 });
 
-test('shares decoded bytes across concurrent reads and keeps the budget exhausted', async () => {
-  const read = transport(AbortSignal.timeout(3000), endpoint, 8);
-  const responses = await Promise.allSettled(Array.from({ length: 3 }, () => read(url('/bytes'), { limit: 8 })));
-  assert.equal(responses.filter((result) => result.status === 'fulfilled').length, 2);
-  const rejected = responses.find((result) => result.status === 'rejected');
-  assert.match(rejected?.reason.message ?? '', /Ingestion transfer limit exceeded/);
-  await assert.rejects(read(url('/bytes'), { limit: 8 }), { message: 'Ingestion transfer limit exceeded' });
-});
+function verifyHop(createReader: (signal: AbortSignal, budget?: number) => ReturnType<typeof transport>) {
+  test('decodes supported encodings and enforces both wire and decoded limits', async () => {
+    const read = createReader(AbortSignal.timeout(3000));
+    for (const encoding of encodings.keys()) {
+      const response = await read(url('/' + encoding), { limit: payload.length });
+      assert.deepEqual(response.body, payload);
+    }
+    assert.equal((await read(url('/gzip'), { limit: 256, method: 'HEAD' })).body.length, 0);
+    await assert.rejects(read(url('/gzip'), { limit: payload.length - 1 }), { message: 'Response too large' });
+    await assert.rejects(read(url('/encoded'), { limit: 40 }), { message: 'Encoded response too large' });
+  });
 
-test('abort and deadline close the socket while waiting for headers or body', { timeout: 5000 }, async () => {
-  for (const path of ['/slow-headers', '/slow']) {
-    const ready = once(server, 'fixture-request');
-    const controller = new AbortController();
-    const signal = path === '/slow' ? AbortSignal.timeout(500) : controller.signal;
-    const read = transport(signal, endpoint);
-    const result = assert.rejects(read(url(path), { limit: 256 }), () => signal.aborted);
-    await ready;
-    if (path === '/slow-headers') controller.abort();
-    await result;
-    await closed;
-  }
-});
+  test('shares decoded bytes across concurrent reads and keeps the budget exhausted', async () => {
+    const read = createReader(AbortSignal.timeout(3000), 8);
+    const responses = await Promise.allSettled(Array.from({ length: 3 }, () => read(url('/bytes'), { limit: 8 })));
+    assert.equal(responses.filter((result) => result.status === 'fulfilled').length, 2);
+    const rejected = responses.find((result) => result.status === 'rejected');
+    assert.match(rejected?.reason.message ?? '', /Ingestion transfer limit exceeded/);
+    await assert.rejects(read(url('/bytes'), { limit: 8 }), { message: 'Ingestion transfer limit exceeded' });
+  });
+
+  test('abort and deadline close the socket while waiting for headers or body', { timeout: 5000 }, async () => {
+    for (const path of ['/slow-headers', '/slow']) {
+      const ready = once(server, 'fixture-request');
+      const controller = new AbortController();
+      const signal = path === '/slow' ? AbortSignal.timeout(500) : controller.signal;
+      const read = createReader(signal);
+      const result = assert.rejects(read(url(path), { limit: 256 }), () => signal.aborted);
+      await ready;
+      if (path === '/slow-headers') controller.abort();
+      await result;
+      await closed;
+    }
+  });
+}

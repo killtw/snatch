@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import type { RequestListener } from 'node:http';
-import { after, before, test } from 'node:test';
+import { after, before, describe, test } from 'node:test';
 import { gzipSync } from 'node:zlib';
-import { ingest } from '../src/index.js';
+import { fetchResource, ingest } from '../src/index.js';
+import { documentLimit } from '../src/transport.js';
+import { loadRustExtractor } from './support/article-rust.js';
 
 const paragraph = 'The observatory publishes practical guidance for readers, including notes about its telescope, the seasonal sky, and how to make the most of a clear night. ';
 const article = (title: string, extra = '') => '<!doctype html><title>' + title + '</title><main><article><p>'
@@ -132,6 +134,11 @@ test('extracts gzip HTML, resolves relative image and link URLs, and removes act
   const result = await ingest(origin + '/redirect', false);
   assert.equal(result.status, 'ready');
   assert.equal(result.title, 'Observatory guide');
+  verifyGuide(result);
+  assert(!requests.some(({ path }) => path === '/telescope.png'));
+});
+
+function verifyGuide(result: { html: string; markdown: string }) {
   assert(result.html.includes('href="' + origin + '/schedule"'));
   assert(result.html.includes('src="' + origin + '/telescope.png"'));
   assert(result.html.includes('referrerpolicy="no-referrer"'));
@@ -140,8 +147,7 @@ test('extracts gzip HTML, resolves relative image and link URLs, and removes act
   assert(result.markdown.includes('![Telescope](' + origin + '/telescope.png)'));
   assert.match(result.markdown, /&lt;span&gt;literal text&lt;\/span&gt;|\\<span>literal text\\<\/span>/);
   assert.doesNotMatch(result.markdown, /javascript:|<script|(?<!\\)<span>/);
-  assert(!requests.some(({ path }) => path === '/telescope.png'));
-});
+}
 
 test('keeps metadata after a short page and refuses a decompressed body over the limit', async () => {
   configure(true);
@@ -156,6 +162,11 @@ test('preserves Chinese title, body, images, table cells and literal code', asyn
   const result = await ingest(origin + '/stories/coast', false);
   assert.equal(result.status, 'ready');
   assert.equal(result.title, chineseTitle);
+  verifyCoast(result);
+  assert.deepEqual(requests.map(({ path }) => path), ['/stories/coast']);
+});
+
+function verifyCoast(result: { html: string; markdown: string }) {
   for (const output of [result.html, result.markdown]) {
     for (const value of [chineseText, origin + '/map#coast', origin + '/coast.png', '攝氏二十度', '觀測值']) {
       assert(output.includes(value));
@@ -165,8 +176,7 @@ test('preserves Chinese title, body, images, table cells and literal code', asyn
   assert.match(result.html, /<table[ >]/);
   assert.match(result.html, /<pre><code>/);
   assert.match(result.markdown, /~~~~\n~~~\n<record>\n  觀測值\n~~~~/);
-  assert.deepEqual(requests.map(({ path }) => path), ['/stories/coast']);
-});
+}
 
 test('honors an HTTP charset on a legacy XHTML response', async () => {
   configure(true);
@@ -194,4 +204,33 @@ test('renders short pages with Chromium and retrieves redirects and scripts thro
       : ['/browser-redirect', '/dynamic', '/browser-redirect', '/dynamic', '/script-redirect', '/script.js'];
     assert.deepEqual(requests.map(({ path }) => path), expected);
   }
+});
+
+const addon = process.env.SNATCH_TEST_RUST_ADDON;
+describe('Rust Node-API article extractor', { skip: addon === undefined }, () => {
+  const extract = loadRustExtractor(addon!);
+  async function extractFixture(path: string) {
+    configure(true);
+    const response = await fetchResource(origin + path, { limit: documentLimit });
+    return extract(response.body, response.url, response.headers['content-type']);
+  }
+
+  test('extracts safe HTML and Markdown using the final URL', async () => {
+    const result = await extractFixture('/redirect');
+    assert.equal(result.title, 'Observatory guide');
+    assert(result.content);
+    verifyGuide(result.content);
+  });
+
+  test('preserves Chinese content and honors a legacy HTTP charset', async () => {
+    const result = await extractFixture('/stories/coast');
+    assert.equal(result.title, chineseTitle);
+    assert(result.content);
+    verifyCoast(result.content);
+    assert.equal((await extractFixture('/legacy')).title, 'Café observatory');
+  });
+
+  test('keeps the title without extracting a short page', async () => {
+    assert.deepEqual(await extractFixture('/short'), { title: 'Metadata title' });
+  });
 });

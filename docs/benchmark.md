@@ -158,24 +158,11 @@ docker image inspect snatch-benchmark-app snatch-benchmark-browser \
 
 GitHub Actions 在建置後用 `docker image inspect` 將映像 tag、平台與 `.Size` 寫入 job summary。`verify` job 記錄 Node 的 `snatch-app:latest` 和 `snatch-browser:latest`。`rust-container` job 記錄 Rust 的 `snatch-rust-app:ci` 和 `snatch-rust-chromium:ci`。
 
-## Phase 1 Rust 正文擷取
+## Phase 1 Rust 正文擷取（歷史紀錄）
 
-在 Devbox shell 內執行下列指令。macOS 需要 Command Line Tools，Linux 需要 C linker。`pnpm build:rust-extractor` 會用鎖定的 Rust 工具鏈建置本機平台的 release Node-API 模組。
+Phase 1 在 Node API 行程內比較 TypeScript 與 Rust Node-API 擷取器。當時兩版都由 Node 解碼 HTTP 位元組，Rust 接收解碼後的 HTML 與最終 URL。Rust 擷取的 CPU 與 RSS 計入 `app` 和 `combined`。
 
-```sh
-pnpm build:rust-extractor
-pnpm --filter @snatch/ingest build
-pnpm --filter @snatch/api build
-addon="$PWD/packages/article-extractor/target/release/snatch_article.node"
-for round in 1 2 3 4 5; do
-  env -u SNATCH_RUST_EXTRACTOR node scripts/benchmark.mjs > "benchmark-typescript-$round.json" || break
-  SNATCH_RUST_EXTRACTOR="$addon" node scripts/benchmark.mjs > "benchmark-rust-$round.json" || break
-done
-```
-
-API 啟動時讀取 `SNATCH_RUST_EXTRACTOR`。設定值須為可信任的 `.node` 絕對路徑。解除設定並重啟 API 即可回到 TypeScript。模組載入失敗會中止啟動，執行失敗會記錄錯誤並交由既有工作重試機制處理。若靜態頁的擷取結果只有標題，ingest 仍會嘗試 Chromium，渲染後的 HTML 也交給已選定的擷取器。`sanitizeContent` 的呼叫者繼續使用 TypeScript。
-
-`packages/article-extractor` 的 `extract_article(&str, &Url)` 接收解碼後的 HTML 和最終 URL。預設可當 Rust library 使用，`node` feature 提供 Node-API 入口。HTTP 位元組仍由 ingest 根據 BOM、HTTP charset、HTML meta charset 或預設編碼解碼。benchmark 的 JSON 會標示 `extractor`，Rust 在 App 行程內執行，CPU 與 RSS 都計入 `app` 和 `combined`。
+Phase 6w 移除三個執行時 addon 開關。現行 benchmark 以完整的 Node API 和原生 Rust API 為比較對象，重跑方式見「Phase 6d 原生 Rust API 比對」。以下保留當時以 addon 分別替換元件的量測結果。
 
 ### 輸出差異
 
@@ -208,27 +195,9 @@ Rust 在合成批次全文場景的 App CPU 少 64%，總時間少 6.5%。額外
 
 Rust 閒置 App RSS 中位數比 260 MiB 預算高 1.8 MiB，兩版範圍重疊。Rust 其餘列入預算的中位數均在上限內。並行讀取的 API P95 範圍重疊。未驗證真實文章分布、Linux release 建置及 Docker 映像大小。本機 macOS 的 release 模組為 3,504,384 bytes。
 
-## Phase 2a Rust RSS、Atom 與 OPML 解析
+## Phase 2a Rust RSS、Atom 與 OPML 解析（歷史紀錄）
 
-API 預設使用 TypeScript。若要在 feed discovery、polling 與 OPML 匯入使用 Rust，執行 `pnpm build:rust-extractor`，再以可信任的 `snatch_article.node` 絕對路徑設定 `SNATCH_RUST_FEED_PARSER`。解除設定並重啟 API 即可切回 TypeScript。設定有誤時 API 會中止啟動。單筆 XML 解析失敗會走既有的 discovery、polling 或匯入錯誤處理。`SNATCH_RUST_EXTRACTOR` 獨立控制正文擷取。
-
-Rust library 的 `feed_xml::parse_feed` 與 `feed_xml::parse_opml` 接收原始位元組並回傳有順序的候選欄位。Node.js 共用層保留 WHATWG URL 正規化、`Date.parse`、UTF-16 截斷、identity 與去重規則。兩版的測試涵蓋 namespace、`xml:base`、XML 編碼、內容與日期優先序、結構及大小上限。XML 語法錯誤的內部訊息由各 parser 提供。HTTP 錯誤狀態與回應文字沿用既有 API。
-
-在 Devbox shell 內重跑 Phase 0 的 feed 場景。`--feeds-only` 保留原本的閒置、首次抓取與 304 場景及其順序。
-
-```sh
-pnpm build:rust-extractor
-pnpm --filter @snatch/ingest build
-pnpm --filter @snatch/api build
-addon="$PWD/packages/article-extractor/target/release/snatch_article.node"
-unset SNATCH_RUST_EXTRACTOR SNATCH_RUST_FEED_PARSER
-for round in 1 2 3 4 5; do
-  node scripts/benchmark.mjs --feeds-only > "benchmark-feed-typescript-$round.json" || break
-  SNATCH_RUST_FEED_PARSER="$addon" node scripts/benchmark.mjs --feeds-only > "benchmark-feed-rust-$round.json" || break
-done
-```
-
-JSON 的 `feedParser` 由 API 子行程回報。每輪使用新的合成 SQLite 資料。首次抓取驗證 OPML 匯入、120 次 200 與讀回的項目。304 場景驗證 120 次條件請求、完成重排及項目 ID 維持一致。收到 304 時，polling 會直接使用既有資料。
+Phase 2a 在 Node API 行程內比較兩個 XML parser。Rust library 接收原始位元組並回傳有順序的候選欄位。當時 Node.js 共用層負責 WHATWG URL 正規化、`Date.parse`、UTF-16 截斷、identity 與去重。首次抓取場景驗證 OPML 匯入、120 次 200 與讀回的項目。304 場景驗證 120 次條件請求、完成重排及項目 ID 維持一致。
 
 在 Mac16,10（arm64，10 個邏輯核心，Darwin 27.2.0）使用 Node.js 24.24.0、Playwright 1.66.0 與 Rust 1.101.0 release 交錯執行兩版各五輪。每輪開始時的 1 分鐘 load average 介於 2.05 至 2.98。十輪共驗證 1,200 次首次抓取與 1,200 次 304，失敗數為 0。
 
@@ -242,23 +211,9 @@ JSON 的 `feedParser` 由 API 子行程回報。每輪使用新的合成 SQLite 
 
 首次抓取的總時間範圍重疊，未測得端到端加速。這些場景量到整個 worker，包含閒置退避、loopback HTTP、SQLite 與約 50 ms 的完成觀測間隔。304 路徑沒有執行 XML parser。未分離量測 parser CPU，也未驗證真實 feed 大小分布。
 
-## Phase 2b 單跳 HTTP 傳輸
+## Phase 2b 單跳 HTTP 傳輸（歷史紀錄）
 
-預設使用 TypeScript。執行 `pnpm build:rust-extractor` 後，將 `SNATCH_RUST_TRANSPORT` 設為可信任的 `snatch_article.node` 絕對路徑，再啟動 API。若模組無法載入，API 會中止啟動。解除設定並重啟 API 即可切回 TypeScript。此設定獨立於正文擷取器與 feed parser。
-
-Rust 處理正文擷取、feed discovery、polling 與 Chromium 攔截中的單跳 HTTP/1.1 GET 和 HEAD。TypeScript 每跳驗證 URL 與 DNS 位址，並決定可轉送的標頭。Rust 只連線至通過驗證的 IP，使用原始主機名設定 HTTP Host 和 TLS SNI，並以 Node 的預設信任根驗證 TLS。單一渲染工作中的並行請求共用已解壓位元組預算。Webhook POST 由 TypeScript 處理。
-
-先依「重跑」一節安裝 Chromium 並建置 ingest 與 API。在 Devbox shell 內執行下列命令，僅切換傳輸實作。
-
-```sh
-pnpm build:rust-extractor
-addon="$PWD/packages/article-extractor/target/release/snatch_article.node"
-unset SNATCH_RUST_EXTRACTOR SNATCH_RUST_FEED_PARSER SNATCH_RUST_TRANSPORT
-node scripts/benchmark.mjs > benchmark-transport-ts.json
-SNATCH_RUST_TRANSPORT="$addon" node scripts/benchmark.mjs > benchmark-transport-rust.json
-```
-
-JSON 的 `transport` 由 API 子行程回報。確認兩份報告的 `ok` 為 `true`。`feeds-304` 驗證條件標頭及既有項目，`dynamic-pages` 驗證 Chromium 取得腳本後存入的正文。每版各跑一輪可驗證行為。若要比較效能，請交錯重跑至少五輪並剖析瓶頸。
+Phase 2b 在 Node API 行程內比較兩個單跳 HTTP 傳輸實作。Rust addon 處理正文擷取、feed discovery、polling 與 Chromium 攔截中的單跳 HTTP/1.1 GET 和 HEAD。TypeScript 每跳驗證 URL 與 DNS 位址，並決定可轉送的標頭。Rust 只連線至通過驗證的 IP，使用原始主機名設定 HTTP Host 和 TLS SNI，並以 Node 的預設信任根驗證 TLS。單一渲染工作中的並行請求共用已解壓位元組預算。Webhook POST 由 TypeScript 處理。
 
 ## Phase 2c RSS 並行抓取
 
@@ -266,14 +221,9 @@ API 啟動時讀取 `SNATCH_RSS_CONCURRENCY`，預設為 4，可設為 1 至 8 �
 
 worker 會跳過已達上限的訂閱主機，並保留既有交易領取與租約。網路請求在交易結束後執行。若多筆工作在重新導向後等待同一目的主機，等待期間仍會占用全域輪詢名額，且計入原有的 HTTP 逾時。關機時 worker 停止領取，等在途工作寫回後才關閉 SQLite。
 
-依「重跑」一節安裝 Chromium，在 Devbox shell 內建置並交錯執行兩種並行設定。兩種設定使用相同的 release Rust 傳輸模組與 TypeScript feed parser。
+依「重跑」一節安裝 Chromium 並建置 Node API，再在 Devbox shell 內交錯執行兩種並行設定。現行兩組都使用 TypeScript feed parser 和 HTTP 傳輸。
 
 ```sh
-pnpm build:rust-extractor
-pnpm --filter @snatch/ingest build
-pnpm --filter @snatch/api build
-export SNATCH_RUST_TRANSPORT="$PWD/packages/article-extractor/target/release/snatch_article.node"
-unset SNATCH_RUST_EXTRACTOR SNATCH_RUST_FEED_PARSER
 for round in 1 2 3 4 5; do
   SNATCH_RSS_CONCURRENCY=1 node scripts/benchmark.mjs --feeds-only --rss-multi-host > "benchmark-rss-serial-$round.json" || break
   SNATCH_RSS_CONCURRENCY=4 node scripts/benchmark.mjs --feeds-only --rss-multi-host > "benchmark-rss-parallel-$round.json" || break
@@ -282,7 +232,7 @@ done
 
 `--rss-multi-host` 將 120 筆訂閱平均分配到三個名稱，依序使用 `127.0.0.1`、`localhost` 和 `[::1]`。fixture 只監聽 loopback，每個回應延後 80 ms。`peakFeedRequests` 由 HTTP fixture 記錄全域與每主機的在途請求峰值。runner 核對每路徑只請求一次、HTTP 狀態、重排時間與讀回的項目。兩個 RSS 場景各驗證 120 筆完成。量測包括 worker 退避、HTTP、解析、SQLite 與完成觀測。
 
-在 Mac16,10（arm64，10 個邏輯核心，Darwin 27.2.0）使用 Node.js 24.24.0、Playwright 1.66.0 與 Rust 1.101.0 release，交錯執行各五輪。每輪起始的 1 分鐘 load average 為 2.63 至 3.75。十輪共驗證 1,200 次 200 與 1,200 次 304，失敗數為 0。兩個場景每輪皆達到表列的 HTTP 峰值。
+歷史量測的兩組都使用 Rust addon 傳輸及 TypeScript feed parser。在 Mac16,10（arm64，10 個邏輯核心，Darwin 27.2.0）使用 Node.js 24.24.0、Playwright 1.66.0 與 Rust 1.101.0 release，交錯執行各五輪。每輪起始的 1 分鐘 load average 為 2.63 至 3.75。十輪共驗證 1,200 次 200 與 1,200 次 304，失敗數為 0。兩個場景每輪皆達到表列的 HTTP 峰值。
 
 | 指標 | 序列 1 的中位數（範圍） | 並行 4 的中位數（範圍） |
 | --- | ---: | ---: |

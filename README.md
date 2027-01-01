@@ -282,9 +282,13 @@ The Node API, Rust API, and offline PostgreSQL importer use the SQL files in `pa
 
 ### Test worker interoperability
 
+The Node fallback uses TypeScript for article extraction, RSS, Atom and OPML parsing, and HTTP transport. Remove the retired addon settings `SNATCH_RUST_EXTRACTOR`, `SNATCH_RUST_FEED_PARSER`, and `SNATCH_RUST_TRANSPORT` from your Node configuration. The Rust API uses its native Rust implementations.
+
 The Node API uses its own background workers. See [Try the Rust HTTP API](#try-the-rust-http-api-phase-4e) for the Rust API worker settings.
 
 The worker interoperability tests use CLI adapters under `apps/api/test/support`. In Devbox, run `pnpm build:rust-migrations` and `pnpm --filter @snatch/ingest build`. Use the `SNATCH_TEST_RUST_*_WORKER` variables and test commands in the [Core reader workflow](.github/workflows/phase-1.yml) to run the CLI-backed tests against temporary SQLite databases.
+
+For Node-API parity tests, run `pnpm build:rust-extractor` and set `SNATCH_TEST_RUST_ADDON` to the absolute path to the trusted build output at `packages/article-extractor/target/release/snatch_article.node`. Run the ingest and feed XML tests listed in the [Core reader workflow](.github/workflows/phase-1.yml) with that setting.
 
 ## AI
 
