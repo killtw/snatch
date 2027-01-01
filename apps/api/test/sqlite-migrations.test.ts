@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { promisify } from 'node:util';
 import { Database, migrate } from '../src/db.js';
@@ -30,8 +31,19 @@ async function fixture(t: TestContext) {
   };
 }
 
-test('both runners share the real baseline and Node can reopen a Rust database', { skip: skipApi }, async t => {
+async function verifyNodeReopen(t: TestContext, legacy: boolean) {
   const { path } = await fixture(t);
+  if (legacy) {
+    const baseline = await readFile(new URL('../../../packages/sqlite-migrations/migrations/001_baseline.sql', import.meta.url), 'utf8');
+    const db = new DatabaseSync(path);
+    try {
+      db.exec(baseline);
+      db.exec(`CREATE TABLE schema_migrations (name TEXT PRIMARY KEY NOT NULL);
+        INSERT INTO schema_migrations VALUES ('001_baseline.sql');`);
+    } finally {
+      db.close();
+    }
+  }
   await execFileAsync(rustApi!, ['migrate'], {
     cwd: tmpdir(),
     env: {
@@ -59,7 +71,10 @@ test('both runners share the real baseline and Node can reopen a Rust database',
   } finally {
     await node.end();
   }
-});
+}
+
+test('both runners share the real baseline and Node can reopen a Rust database', { skip: skipApi }, t => verifyNodeReopen(t, false));
+test('Node can reopen a legacy database upgraded by Rust', { skip: skipApi }, t => verifyNodeReopen(t, true));
 
 test('Rust upgrades a Node database once when independent connections race', { skip: skipRunner }, async t => {
   const { path, script } = await fixture(t);
