@@ -1,9 +1,12 @@
 import { execFile } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 
 const exec = promisify(execFile);
 export const sampleIntervalMs = 50;
+const linux = process.platform === 'linux';
+const tickMs = linux ? 1000 / Number((await exec('getconf', ['CLK_TCK'])).stdout) : undefined;
 
 export function distribution(values) {
   const sorted = values.toSorted((a, b) => a - b);
@@ -32,32 +35,55 @@ async function snapshot() {
   return rows;
 }
 
-export async function startSampling(appPid, browserPid, chromiumPid) {
+async function processCpu(pid, row) {
+  if (!linux) return row.cpu;
+  try {
+    const stat = await readFile('/proc/' + pid + '/stat', 'utf8');
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    return (Number(fields[11]) + Number(fields[12])) * tickMs;
+  } catch (error) {
+    if (error.code !== 'ENOENT' && error.code !== 'ESRCH') throw error;
+    return undefined;
+  }
+}
+
+export async function startSampling({ appPid, browserPid, chromiumPid }) {
   const cancel = new AbortController();
   const prior = new Map();
   const cpu = { app: 0, chromium: 0, playwright: 0 };
   const rss = { app: 0, chromium: 0, playwright: 0, combined: 0 };
   let samples = 0;
+  const roots = new Map([[appPid, 'app']]);
+  if (browserPid !== undefined) roots.set(browserPid, 'playwright');
+  if (chromiumPid !== undefined) roots.set(chromiumPid, 'chromium');
 
   async function sample() {
     const rows = await snapshot();
     const totals = { app: 0, chromium: 0, playwright: 0 };
+    const tracked = [];
     for (const [pid, row] of rows) {
       let ancestor = pid;
-      while (ancestor > 1 && ![appPid, browserPid, chromiumPid].includes(ancestor)) {
+      while (ancestor > 1 && !roots.has(ancestor)) {
         ancestor = rows.get(ancestor)?.parent;
       }
-      const group = ancestor === appPid ? 'app' : ancestor === chromiumPid ? 'chromium' :
-        ancestor === browserPid ? 'playwright' : undefined;
+      const group = ancestor === appPid && browserPid === undefined && pid !== appPid ? 'chromium' : roots.get(ancestor);
       if (!group) continue;
       totals[group] += row.rss;
-      if (samples > 0) cpu[group] += Math.max(0, row.cpu - (prior.get(pid) ?? 0));
+      tracked.push({ pid, group, row });
     }
-    if (![appPid, browserPid, chromiumPid].every(pid => rows.has(pid))) {
+    if (![...roots.keys()].every(pid => rows.has(pid))) {
       throw new Error('A benchmark service exited while sampling');
     }
+    const times = await Promise.all(tracked.map(({ pid, row }) => processCpu(pid, row)));
+    for (const [index, { pid, group }] of tracked.entries()) {
+      const elapsed = times[index];
+      if (elapsed === undefined) continue;
+      if (samples > 0) cpu[group] += Math.max(0, elapsed - (prior.get(pid) ?? 0));
+    }
     prior.clear();
-    for (const [pid, row] of rows) prior.set(pid, row.cpu);
+    for (const [index, { pid }] of tracked.entries()) {
+      if (times[index] !== undefined) prior.set(pid, times[index]);
+    }
     for (const group of Object.keys(totals)) rss[group] = Math.max(rss[group], totals[group]);
     rss.combined = Math.max(rss.combined, totals.app + totals.chromium + totals.playwright);
     samples++;
@@ -77,6 +103,11 @@ export async function startSampling(appPid, browserPid, chromiumPid) {
     await background;
     if (samplingError) throw samplingError;
     await sample();
-    return { samples, cpuMs: { ...cpu, combined: cpu.app + cpu.chromium + cpu.playwright }, peakRssBytes: rss };
+    const combined = cpu.app + cpu.chromium + cpu.playwright;
+    if (!browserPid) {
+      cpu.playwright = null;
+      rss.playwright = null;
+    }
+    return { samples, cpuMs: { ...cpu, combined }, peakRssBytes: rss };
   };
 }

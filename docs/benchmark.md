@@ -37,7 +37,30 @@ runner 在 loopback 隨機連接埠啟動 HTTP fixture、API 和 Playwright Chro
 - `cpuMs` 是每個行程樹的 CPU 毫秒估計值。`peakRssBytes` 是每次取樣的最大 RSS，單位為 bytes。`app` 是 API 與 worker，`chromium` 是 Chromium 行程樹，`playwright` 是 Playwright server。`combined` 的 RSS 先加總同一份 `ps` 快照中的三組行程，再取最大值。`samples` 為取樣次數。
 - `expected`、`completed`、`failed` 與 `successRate` 用場景的工作單位計數。未完成驗證的工作會算進 `failed`，成功率介於 0 和 1。
 
-取樣約每隔 50 ms，另在場景前後各取一份快照。短命行程或取樣間的 RSS 尖峰可能漏測。Linux `ps` 的 CPU 時間通常以秒為解析度。RSS 加總會重複計入共用頁面。runner、fixture 和取樣工具自身的資源不列入合計。
+取樣約每隔 50 ms，並在場景前後各取一份快照。Linux 從 `/proc/<pid>/stat` 讀取 user 與 system CPU ticks，依 `getconf CLK_TCK` 換算成毫秒。macOS 使用 `ps` 的 CPU 時間。短命行程和取樣間的 RSS 尖峰可能漏測。RSS 加總會重複計入共用頁面。計量範圍排除 runner、fixture 和取樣工具。
+
+## Phase 6d 原生 Rust API 比對
+
+在 GitHub Actions 的 `Core reader` workflow 選擇同一次執行，下載 `snatch-api-benchmark` artifact。`runner.json` 記錄 commit SHA、runner image、Chromium 和 Rust 工具鏈版本。`node-1.json` 到 `node-5.json` 與 `rust-1.json` 到 `rust-5.json` 包含每輪的 `backend`、`chromiumMode`、起始負載和各場景數據。基準失敗時，workflow 仍上傳已產生的報告。
+
+Ubuntu runner 重用 #75 的 release API 執行檔、完整 Chromium 和 AppArmor profile。依序執行 Node、Rust，再重複四次。每輪啟動同一組 loopback fixtures，並建立獨立的暫存 SQLite 和合成帳號。Node 以 production 模式執行既有的 TypeScript 正文擷取、feed parser 和傳輸。Node RSS 預設使用全域 4、每主機 2 個並行名額，Rust RSS 使用序列輪詢。兩版各自的排程和退避時間包含在佇列延遲內。
+
+兩版使用同一個 Chromium executable。Node 預先啟動 Playwright server，整輪共用 Chromium。Rust 每個動態擷取工作透過 `unshare` 啟動隔離 Chromium，啟動與關閉成本包含在場景內。Rust 的 `app` 只計 API 主行程及其中的 worker threads，`chromium` 計入快照中仍屬於 API 的子行程，包括 `unshare` 和瀏覽器，`playwright` 為 `null`。已離開該行程樹或在快照間結束的 Chromium 子行程可能漏計，尤其是 Rust 的短命行程。`combined` 仍是可觀測行程的 CPU 與同步取樣 RSS。
+
+在有 #75 隔離設定的 Linux runner 上重跑時，先依「重跑」一節建置 Node API，再使用已建置的 release Rust API 與完整 Chromium。將範例路徑換成 AppArmor profile 指定的 API 路徑和 Playwright 安裝的 Chromium 路徑。
+
+```sh
+api_bin=/absolute/path/to/snatch-chromium-api-test-bin
+chromium=/absolute/path/to/chrome
+for round in 1 2 3 4 5; do
+  env -i PATH="$PATH" SNATCH_TEST_CHROMIUM="$chromium" \
+    node scripts/benchmark.mjs > "node-$round.json" || break
+  env -i PATH="$PATH" SNATCH_TEST_CHROMIUM="$chromium" SNATCH_RUST_API_BINARY="$api_bin" \
+    node scripts/benchmark.mjs > "rust-$round.json" || break
+done
+```
+
+先確認十份報告的 `ok` 為 `true`，且六個場景的 `successRate` 皆為 1。逐場景比較各版五輪的中位數和最小至最大值，以 `combined` 檢查含瀏覽器的資源開銷。這組結果比較同一 runner 上各 API 的部署方式，也包含 RSS 並行度與瀏覽器生命週期的差異。歷史 macOS 數字與預算來自另一個環境。GitHub hosted runner 的負載和資源取樣會變動，workflow 以正確性為通過條件。
 
 ## Node.js 基準結果
 

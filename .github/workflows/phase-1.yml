@@ -30,9 +30,9 @@ jobs:
           pnpm build:rust-api
           SNATCH_RUST_API_BINARY="$PWD/apps/api-rust/target/release/snatch-api" \
             pnpm --filter @snatch/api exec tsx --test test/http.test.ts
-      - name: Verify isolated Chromium and run the native Rust HTTP smoke test
+      - name: Verify isolated Chromium, smoke test Rust and benchmark both APIs
         shell: bash
-        timeout-minutes: 15
+        timeout-minutes: 20
         run: |
           test "$(uname -s)" = Linux
           PLAYWRIGHT_BROWSERS_PATH=0 pnpm --filter @snatch/ingest exec playwright-core install --with-deps --no-shell chromium
@@ -101,6 +101,27 @@ jobs:
             [[ "$port" =~ ^[0-9]+$ ]] || { echo 'Rust API did not start in time' >&2; exit 1; }
             env -i PATH="$PATH" SNATCH_SMOKE_PORT="$port" timeout 150s node scripts/smoke.mjs
           )
+          results="$RUNNER_TEMP/snatch-api-benchmark"
+          mkdir "$results"
+          jq -n --arg sha "$GITHUB_SHA" --arg image "${ImageVersion:-unknown}" --arg chromium "$("$SNATCH_TEST_CHROMIUM" --version)" \
+            --arg rustc "$(rustc --version)" '{sha: $sha, image: $image, chromium: $chromium, rustc: $rustc}' > "$results/runner.json"
+          for round in {1..5}; do
+            status=0
+            env -i PATH="$PATH" TMPDIR="$RUNNER_TEMP" SNATCH_TEST_CHROMIUM="$SNATCH_TEST_CHROMIUM" \
+              node scripts/benchmark.mjs > "$results/node-$round.json" || status=1
+            env -i PATH="$PATH" TMPDIR="$RUNNER_TEMP" SNATCH_TEST_CHROMIUM="$SNATCH_TEST_CHROMIUM" \
+              SNATCH_RUST_API_BINARY="$api_bin" node scripts/benchmark.mjs > "$results/rust-$round.json" || status=1
+            if [ "$status" -ne 0 ]; then
+              jq -c '{backend, ok, error, cleanupErrors}' "$results/"{node,rust}"-$round.json"
+              exit "$status"
+            fi
+          done
+      - name: Upload API benchmarks
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: snatch-api-benchmark
+          path: ${{ runner.temp }}/snatch-api-benchmark/
       - run: pnpm build:rust-migrations
       - name: Verify SQLite migrations across Rust and Node
         run: |

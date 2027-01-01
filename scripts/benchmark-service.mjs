@@ -26,6 +26,7 @@ if (service === 'browser') {
   const { chromium } = require('playwright-core');
   const server = await chromium.launchServer({
     host: '127.0.0.1', port: 0, timeout: 20_000, env: process.env,
+    executablePath: process.env.SNATCH_TEST_CHROMIUM,
     args: [
       '--proxy-server=http://127.0.0.1:9',
       '--proxy-bypass-list=<-loopback>',
