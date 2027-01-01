@@ -1,7 +1,8 @@
 use std::{
+    borrow::Borrow,
     io,
     path::{Path, PathBuf},
-    sync::LazyLock,
+    sync::{Arc, LazyLock, Mutex},
 };
 
 use axum::http::{HeaderMap, header};
@@ -19,6 +20,7 @@ use crate::password;
 pub const SESSION_COOKIE: &str = "snatch_session";
 pub const SESSION_LIFETIME: u32 = 30 * 24 * 60 * 60;
 const TOKEN_PREFIX: &str = "snatch_";
+const READER_IDLE_LIMIT: usize = 8;
 static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:[a-z0-9_'+-]+\.)*[a-z0-9_'+-]*[a-z0-9_+-]@(?:[a-z0-9][a-z0-9-]*\.)+[a-z]{2,}$")
         .unwrap()
@@ -152,6 +154,7 @@ pub struct Auth {
     path: PathBuf,
     config: AuthConfig,
     access: DatabaseAccess,
+    reader_idle: Arc<Mutex<Vec<Connection>>>,
 }
 
 impl Auth {
@@ -186,6 +189,7 @@ impl Auth {
             path,
             config,
             access,
+            reader_idle: Arc::default(),
         })
     }
 
@@ -198,12 +202,20 @@ impl Auth {
     }
 
     pub fn authenticate(&self, headers: &HeaderMap) -> rusqlite::Result<Option<Actor>> {
+        self.authenticate_using(headers, || self.read_connection())
+    }
+
+    pub fn authenticate_using<C: Borrow<Connection>>(
+        &self,
+        headers: &HeaderMap,
+        connect: impl FnOnce() -> rusqlite::Result<C>,
+    ) -> rusqlite::Result<Option<Actor>> {
         let mut authorization = headers.get_all(header::AUTHORIZATION).iter();
         if let Some(value) = authorization.next() {
             let token = value.to_str().ok().and_then(bearer_token);
             return match (token, authorization.next()) {
-                (Some(token), None) => self
-                    .read_connection()?
+                (Some(token), None) => connect()?
+                    .borrow()
                     .query_row(
                         TOKEN_ACTOR,
                         params![token_hash(token), self.config.single_user],
@@ -224,7 +236,8 @@ impl Auth {
         if session.is_none() && !fallback {
             return Ok(None);
         }
-        let conn = self.read_connection()?;
+        let conn = connect()?;
+        let conn = conn.borrow();
         if let Some(session) = session
             && let Some(member) = conn
                 .query_row(
@@ -427,6 +440,23 @@ impl Auth {
 
     pub fn read_connection(&self) -> rusqlite::Result<Connection> {
         open_read_only_database(&self.path)
+    }
+
+    pub fn with_reader_connection<T>(
+        &self,
+        read: impl FnOnce(&Connection) -> T,
+    ) -> rusqlite::Result<T> {
+        let idle = self.reader_idle.lock().unwrap().pop();
+        let conn = match idle {
+            Some(conn) => conn,
+            None => self.read_connection()?,
+        };
+        let result = read(&conn);
+        let mut idle = self.reader_idle.lock().unwrap();
+        if idle.len() < READER_IDLE_LIMIT {
+            idle.push(conn);
+        }
+        Ok(result)
     }
 }
 

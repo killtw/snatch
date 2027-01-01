@@ -1102,43 +1102,39 @@ async fn book_request(
 async fn item_read(auth: Auth, route: ItemRead, request: Request) -> Response {
     let (parts, _) = request.into_parts();
     tokio::task::spawn_blocking(move || {
-        let actor = match auth.authenticate(&parts.headers) {
-            Ok(Some(actor)) => actor,
-            Ok(None) => return api_error(StatusCode::UNAUTHORIZED, "Authentication required"),
-            Err(_) => return internal_error(),
-        };
-        let tenant_id = actor.tenant_id();
-        let result = match route {
-            ItemRead::List => {
-                let Some(query) = ItemQuery::parse(parts.uri.query().unwrap_or_default()) else {
-                    return api_error(StatusCode::BAD_REQUEST, "Invalid item filters");
-                };
-                auth.read_connection()
-                    .and_then(|conn| items::list(&conn, tenant_id, query))
-                    .map(serde_json::Value::Array)
-            }
-            ItemRead::Detail(id) => {
-                let Some(id) = parse_id(&id) else {
-                    return api_error(StatusCode::NOT_FOUND, "Item not found");
-                };
-                match auth
-                    .read_connection()
-                    .and_then(|conn| items::get(&conn, tenant_id, &id))
-                {
-                    Ok(Some(item)) => Ok(item),
-                    Ok(None) => return api_error(StatusCode::NOT_FOUND, "Item not found"),
-                    Err(error) => Err(error),
+        auth.with_reader_connection(|conn| {
+            let actor = match auth.authenticate_using(&parts.headers, || Ok(conn)) {
+                Ok(Some(actor)) => actor,
+                Ok(None) => return api_error(StatusCode::UNAUTHORIZED, "Authentication required"),
+                Err(_) => return internal_error(),
+            };
+            let tenant_id = actor.tenant_id();
+            let result = match route {
+                ItemRead::List => {
+                    let Some(query) = ItemQuery::parse(parts.uri.query().unwrap_or_default())
+                    else {
+                        return api_error(StatusCode::BAD_REQUEST, "Invalid item filters");
+                    };
+                    items::list(conn, tenant_id, query).map(serde_json::Value::Array)
                 }
+                ItemRead::Detail(id) => {
+                    let Some(id) = parse_id(&id) else {
+                        return api_error(StatusCode::NOT_FOUND, "Item not found");
+                    };
+                    match items::get(conn, tenant_id, &id) {
+                        Ok(Some(item)) => Ok(item),
+                        Ok(None) => return api_error(StatusCode::NOT_FOUND, "Item not found"),
+                        Err(error) => Err(error),
+                    }
+                }
+                ItemRead::Tags => items::tags(conn, tenant_id, -1, 0).map(serde_json::Value::Array),
+            };
+            match result {
+                Ok(value) => Json(value).into_response(),
+                Err(_) => internal_error(),
             }
-            ItemRead::Tags => auth
-                .read_connection()
-                .and_then(|conn| items::tags(&conn, tenant_id, -1, 0))
-                .map(serde_json::Value::Array),
-        };
-        match result {
-            Ok(value) => Json(value).into_response(),
-            Err(_) => internal_error(),
-        }
+        })
+        .unwrap_or_else(|_| internal_error())
     })
     .await
     .unwrap_or_else(|_| internal_error())

@@ -434,8 +434,10 @@ test('Rust and Node agree on tenant-scoped Reader queries and writes', { skip: !
   const reader = await signup(db, { email: 'reader@example.test', password: 'synthetic test password' });
   const other = await signup(db, { email: 'other@example.test', password: 'synthetic test password' });
   assert.ok(reader && other);
-  const member = { Cookie: 'snatch_session=' + await createSession(db, reader) };
-  const read = { Authorization: 'Bearer ' + (await createToken(db, reader.tenantId, 'reader', 'read_only')).token };
+  const session = await createSession(db, reader);
+  const member = { Cookie: 'snatch_session=' + session };
+  const readToken = await createToken(db, reader.tenantId, 'reader', 'read_only');
+  const read = { Authorization: 'Bearer ' + readToken.token };
   const readerWrite = { Authorization: 'Bearer ' + (await createToken(db, reader.tenantId, 'writer', 'read_write')).token };
   const write = { Authorization: 'Bearer ' + (await createToken(db, other.tenantId, 'other', 'read_write')).token };
   const id = (n: number) => 'abcdef00-0000-4000-8000-' + String(n).padStart(12, '0');
@@ -791,6 +793,15 @@ test('Rust and Node agree on tenant-scoped Reader queries and writes', { skip: !
     await db.query('UPDATE items SET html = $3, markdown = $4 WHERE tenant_id = $1 AND id = $2',
       [reader.tenantId, web, webItem.html, webItem.markdown]);
   }
+
+  const summaryPath = '/items?location=feed&fields=summary';
+  assert.deepEqual(ids(await compare(summaryPath, 200, read)), [rss, finished]);
+  assert.equal((await compare(webPath, 200, member)).title, webItem.title);
+  await revokeToken(db, reader.tenantId, readToken.id);
+  await revokeSession(db, session);
+  await compare(summaryPath, 401, read);
+  await compare(webPath, 401, member);
+  assert.deepEqual(ids(await compare(summaryPath, 200, write)), [foreign]);
 });
 
 test('Rust and Node share tenant-scoped book details and reading progress', { skip: !rustBinary, timeout: 15_000 }, async (t) => {
