@@ -445,7 +445,10 @@ for (const [device, width, height] of [['desktop', 1440, 900], ['mobile', 390, 8
       await page.getByText(/清晨的河岸/).waitFor();
       assert.ok(await page.locator('.reading-scroll').evaluate((el) => el.scrollWidth <= el.clientWidth));
       await capture(mode + '-reader');
-      if (device === 'mobile' && mode === 'light') await button('Back to list').click();
+      if (device === 'mobile' && mode === 'light') {
+        await button('Back to list').click();
+        await page.locator('h1:focus').waitFor();
+      }
     }
     await page.getByText(/清晨的河岸/).waitFor();
     assert.equal(await toggle.getAttribute('aria-pressed'), 'false');
