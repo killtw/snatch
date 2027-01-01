@@ -343,7 +343,7 @@ pub(crate) fn trim_text(value: &str) -> &str {
 
 pub fn list(conn: &Connection, tenant_id: &str, query: ItemQuery) -> rusqlite::Result<Vec<Value>> {
     let projection = query.projection.sql();
-    let mut stmt = conn.prepare(&format!(
+    let mut stmt = conn.prepare_cached(&format!(
         "SELECT {METADATA}, {projection} FROM items
          WHERE tenant_id = ?1 AND (?2 IS NULL OR CASE WHEN ?2 = 'inbox'
            THEN location IN ('inbox', 'feed') AND NOT is_read ELSE location = ?2 END)
@@ -549,14 +549,11 @@ pub fn mark_all_read(
 }
 
 pub fn get(conn: &Connection, tenant_id: &str, id: &str) -> rusqlite::Result<Option<Value>> {
-    conn.query_row(
-        &format!(
-            "SELECT {METADATA}, {CONTENT}, {FULL_CONTENT}
+    conn.prepare_cached(&format!(
+        "SELECT {METADATA}, {CONTENT}, {FULL_CONTENT}
                   FROM items WHERE tenant_id = ?1 AND id = ?2"
-        ),
-        params![tenant_id, id],
-        detail_item,
-    )
+    ))?
+    .query_row(params![tenant_id, id], detail_item)
     .optional()
 }
 
