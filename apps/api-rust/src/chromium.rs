@@ -114,13 +114,13 @@ impl Chromium {
             .args([
                 "--headless",
                 "--remote-debugging-pipe",
+                "--no-startup-window",
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--no-proxy-server",
                 "--disable-dev-shm-usage",
             ])
             .arg(profile_arg)
-            .arg("about:blank")
             .env_clear()
             .env("HOME", profile)
             .env("XDG_RUNTIME_DIR", profile)
