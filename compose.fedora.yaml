@@ -1,0 +1,10 @@
+services:
+  app:
+    security_opt: !override
+      - no-new-privileges
+      - seccomp=${SNATCH_RUST_SECCOMP_PROFILE:-./deploy/rust-chromium-seccomp.json}
+      - systempaths=unconfined
+    entrypoint: [/usr/bin/setpriv, --selinux-label, "system_u:system_r:snatch_rust_t:s0", /usr/local/bin/snatch-rust-start]
+    tmpfs:
+      - /sys/kernel/security:ro,noexec,nosuid,nodev,mode=000
+      - /sys/firmware:ro,noexec,nosuid,nodev,mode=000

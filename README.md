@@ -190,7 +190,11 @@ To turn off in-process rendering, stop the container and use `rust-app` with the
 
 ### Prepare the Compose host
 
-Use Docker Engine on Ubuntu 24.04 with AppArmor and seccomp enabled, Docker Compose 2.24.4 or later, and the host tools and nested user namespace support listed in [Run the Rust container with isolated Chromium](#run-the-rust-container-with-isolated-chromium-phase-6f).
+Use Docker Compose 2.24.4 or later. Choose the instructions for [Ubuntu with AppArmor](#ubuntu-with-apparmor) or [Fedora with SELinux](#fedora-with-selinux).
+
+#### Ubuntu with AppArmor
+
+Use Docker Engine on Ubuntu 24.04 with AppArmor and seccomp enabled, and the host tools and nested user namespace support listed in [Run the Rust container with isolated Chromium](#run-the-rust-container-with-isolated-chromium-phase-6f).
 
 From the repository root, generate the seccomp file at a persistent path and load the AppArmor profile on the Docker host.
 
@@ -201,6 +205,29 @@ sudo apparmor_parser -r deploy/rust-chromium.apparmor
 ```
 
 The default Compose file uses `deploy/rust-chromium-seccomp.json`. If you generate the file elsewhere, export `SNATCH_RUST_SECCOMP_PROFILE` in each shell that runs Compose. Load the AppArmor profile again after each host reboot unless the host loads it at boot.
+
+#### Fedora with SELinux
+
+Tested on Fedora Asahi Remix 44 with Docker Engine, SELinux in enforcing mode, seccomp and nested user namespaces. Install `container-selinux`, `policycoreutils`, `curl`, `jq` and `coreutils`. From the repository root on each Docker host, generate the seccomp profile and install the persistent SELinux module. Repeat these steps when the profiles change.
+
+```sh
+getenforce  # Expect Enforcing
+sh deploy/rust-chromium-seccomp.sh > deploy/rust-chromium-seccomp.json
+sudo semodule -i deploy/snatch_rust.cil
+docker compose -f compose.yaml -f compose.fedora.yaml config --quiet
+```
+
+The Fedora override replaces the AppArmor option and starts the Rust app and its children in the `snatch_rust_t` domain. Chromium needs `systempaths=unconfined` to mount its private `/proc`. Keep the SELinux policy, seccomp filter and read-only mounts over `/sys/kernel/security` and `/sys/firmware` together.
+
+For a fresh installation, build and start the app. For an existing installation, follow the [upgrade steps](#upgrade-from-node-to-rust-in-compose) first. Include `-f compose.yaml -f compose.fedora.yaml` on every Rust Compose command, before any [published image override](#use-a-published-rust-chromium-image).
+
+```sh
+docker compose -f compose.yaml -f compose.fedora.yaml up -d --build app
+docker compose -f compose.yaml -f compose.fedora.yaml exec -T app cat /proc/1/attr/current
+curl -fsS http://127.0.0.1:3000/api/health
+```
+
+Check that PID 1 reports `system_u:system_r:snatch_rust_t:s0` and the health endpoint returns HTTP 200. Save a page that needs JavaScript to verify Chromium rendering.
 
 ### Upgrade from Node to Rust in Compose
 
