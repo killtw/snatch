@@ -445,7 +445,11 @@ impl Auth {
         write: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
     ) -> AuthResult<T> {
         // Queue HTTP enqueues before SQLite's single writer lock to avoid busy backoff.
-        let _guard = self.item_ingestion_write.lock().unwrap();
+        // The mutex holds no data. Each request opens a fresh connection after a panic.
+        let _guard = self
+            .item_ingestion_write
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut conn = self.write_connection()?;
         Ok(write(&mut conn)?)
     }
