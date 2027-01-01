@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
-import { migrateToSqlite } from '../scripts/migrate-pg-to-sqlite.js';
-import { Database } from '../src/db.js';
+import { migrateToSqlite } from '../src/migrate-pg-to-sqlite.js';
 
 type WithSnapshot = Parameters<typeof migrateToSqlite>[1];
 type Snapshot = Parameters<Parameters<WithSnapshot>[0]>[0];
@@ -75,9 +75,14 @@ test('copies retained values and history without queuing new work, then restores
   assert.deepEqual(await readdir(dir), ['target.db']);
   assert.equal((await stat(target)).mode & 0o077, 0);
 
-  const db = new Database(target);
-  t.after(() => db.end());
-  const { sqlite } = db;
+  const sqlite = new DatabaseSync(target);
+  t.after(() => sqlite.close());
+  sqlite.function('random_uuid', () => randomUUID());
+  const migrations = await readdir(new URL('../../sqlite-migrations/migrations/', import.meta.url));
+  assert.deepEqual(
+    sqlite.prepare('SELECT name FROM schema_migrations ORDER BY name').all().map(row => row.name),
+    migrations.filter(name => name.endsWith('.sql')).sort(),
+  );
   const article = sqlite.prepare('SELECT id, source_id, is_read, tags, progress, created_at, published_at, full_markdown FROM items WHERE id = ?').get(itemId);
   assert.deepEqual({ ...article }, {
     id: itemId, source_id: sourceId, is_read: 0, tags: item.tags, progress: 0.25,

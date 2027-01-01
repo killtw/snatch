@@ -16,6 +16,14 @@ COPY packages packages
 RUN pnpm build
 RUN pnpm --filter @snatch/api --prod deploy --legacy /prod/api
 
+FROM pnpm-base AS offline-importer
+COPY packages/offline-importer/package.json packages/offline-importer/package.json
+RUN pnpm --filter @snatch/offline-importer install --frozen-lockfile
+COPY packages/offline-importer/tsconfig.json packages/offline-importer/tsconfig.json
+COPY packages/offline-importer/src packages/offline-importer/src
+COPY packages/sqlite-migrations/migrations packages/sqlite-migrations/migrations
+CMD ["pnpm", "--filter", "@snatch/offline-importer", "run", "import"]
+
 FROM pnpm-base AS reader-build
 COPY apps/web/package.json apps/web/package.json
 RUN pnpm --filter @snatch/web install --frozen-lockfile

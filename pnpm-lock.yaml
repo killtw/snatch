@@ -42,15 +42,9 @@ importers:
       '@types/node':
         specifier: ^24.0.0
         version: 24.19.5
-      '@types/pg':
-        specifier: ^8.15.0
-        version: 8.23.1
       '@types/yauzl':
         specifier: 2.10.3
         version: 2.10.3
-      pg:
-        specifier: ^8.16.0
-        version: 8.23.1
       tsx:
         specifier: ^4.20.0
         version: 4.23.16
@@ -131,6 +125,24 @@ importers:
       '@types/turndown':
         specifier: 5.0.6
         version: 5.0.6
+      tsx:
+        specifier: ^4.20.0
+        version: 4.23.16
+      typescript:
+        specifier: ^5.9.0
+        version: 5.9.3
+
+  packages/offline-importer:
+    devDependencies:
+      '@types/node':
+        specifier: ^24.0.0
+        version: 24.19.5
+      '@types/pg':
+        specifier: ^8.15.0
+        version: 8.23.1
+      pg:
+        specifier: ^8.16.0
+        version: 8.23.1
       tsx:
         specifier: ^4.20.0
         version: 4.23.16
