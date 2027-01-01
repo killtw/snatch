@@ -1,14 +1,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { closeSync, mkdirSync, openSync, realpathSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
-
-const execFileAsync = promisify(execFile);
 
 const flags = new Set(['singleton', 'is_read', 'browser_only', 'auto_inbox', 'title_is_custom',
   'fetch_full_content', 'auto_summarize', 'auto_tag', 'automatic', 'enabled']);
@@ -100,20 +95,6 @@ export class Database {
     });
   }
 
-  migrateWithRust(runner: string, files: readonly string[]) {
-    if (this.owner.getStore()?.active) throw new Error('Nested transaction');
-    return this.enqueue(async () => {
-      const path = this.sqlite.location();
-      if (!path) throw new Error('Rust migrations require a file-backed SQLite database');
-      try {
-        await execFileAsync(runner, [path, ...files], { env: {} });
-      } catch (error) {
-        const failure = error as NodeJS.ErrnoException & { stderr?: string };
-        throw new Error('Rust SQLite migration failed: ' + (failure.stderr?.trim() || failure.code || failure.message), { cause: error });
-      }
-    });
-  }
-
   end() {
     return this.enqueue(() => this.sqlite.close());
   }
@@ -123,12 +104,10 @@ export function transaction<T>(db: Database, run: (client: Database) => Promise<
   return db.transaction(run);
 }
 
-export async function migrate(db: Database, rustRunner?: string) {
+export async function migrate(db: Database) {
   const directory = new URL('../../../packages/sqlite-migrations/migrations/', import.meta.url);
   const names = (await readdir(directory)).filter(name => /^\d+_\w+\.sql$/.test(name)).sort();
-  const files = names.map(name => fileURLToPath(new URL(name, directory)));
-  if (rustRunner) return db.migrateWithRust(rustRunner, files);
-  const scripts = await Promise.all(files.map(file => readFile(file, 'utf8')));
+  const scripts = await Promise.all(names.map(name => readFile(new URL(name, directory), 'utf8')));
   await transaction(db, async client => {
     await client.query('CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY NOT NULL)');
     const { rows } = await client.query<{ name: string }>('SELECT name FROM schema_migrations');

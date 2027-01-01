@@ -54,7 +54,7 @@ async function main() {
     if (process.env.SNATCH_RUST_AI_WORKER) {
       aiQueue = createRustAiQueue(db, process.env.SNATCH_RUST_AI_WORKER);
     }
-    await migrate(db, process.env.SNATCH_RUST_MIGRATIONS);
+    await migrate(db);
     if (config.singleUser) await seedAdmin(db, { email: process.env.ADMIN_EMAIL, password: process.env.ADMIN_PASSWORD });
   } catch (error) {
     await db.end();

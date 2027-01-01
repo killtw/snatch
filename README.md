@@ -274,17 +274,17 @@ curl -fsS http://127.0.0.1:3000/api/health
 
 Verify login, saved items, and book access before resuming traffic. To roll back, stop Rust with the same two Compose files and follow [Roll back to Node](#roll-back-to-node). The Arcane webhook still runs after a successful Node and browser publish on pushes to `main`. Keep automated deployments paused on stacks you switch to Rust.
 
-### Try the Rust SQLite migration runner with the Node API
+### SQLite migrations
 
-Run `pnpm build:rust-migrations` in Devbox with a stable Rust toolchain. Set `SNATCH_RUST_MIGRATIONS` to the absolute path of `packages/sqlite-migrations/target/release/snatch-sqlite-migrations` before starting the API or running `create-user`. The runner needs a file-backed database. The image built by `compose.node.yaml` uses Node migrations. To opt in there, provide the executable for the container's platform and set the variable to its path inside the container.
+The Node API and Node `create-user` apply migrations with Node SQLite. For the Rust API, run `snatch-api migrate` before starting the server.
 
-Both runners and the offline PostgreSQL importer use the SQL files in `packages/sqlite-migrations/migrations` and share `schema_migrations` for SQLite. Rust applies all pending files on a dedicated connection in one write transaction. A runner error stops startup. Unset `SNATCH_RUST_MIGRATIONS` and restart to use the default Node runner with the same database. SQL migrations must leave transaction control to the runner.
+The Node API, Rust API, and offline PostgreSQL importer use the SQL files in `packages/sqlite-migrations/migrations` and record applied migrations in `schema_migrations`. SQL migrations must leave transaction control to the runner.
 
 ### Try the Rust article ingestion worker
 
 Run `pnpm build:rust-migrations` in Devbox. This also builds `packages/sqlite-migrations/target/release/snatch-ingestion-worker`. Set `SNATCH_RUST_INGESTION_WORKER` to its absolute path before starting the API with a file-backed database. For Compose, provide an executable built for the container's platform and use its path inside the container.
 
-Rust claims jobs and records retries or results in SQLite. Node fetches articles outside the transaction and launches the Rust worker only when a job appears due. You can select the migrations runner separately. To switch back to Node, unset `SNATCH_RUST_INGESTION_WORKER` and restart with the same database. Abandoned jobs become eligible again when their leases expire.
+Rust claims jobs and records retries or results in SQLite. Node fetches articles outside the transaction and launches the Rust worker only when a job appears due. To switch back to Node, unset `SNATCH_RUST_INGESTION_WORKER` and restart with the same database. Abandoned jobs become eligible again when their leases expire.
 
 ### Try the Rust RSS polling worker
 
