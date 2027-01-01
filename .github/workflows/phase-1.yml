@@ -237,38 +237,29 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
-          tags: snatch-rust-chromium:ci
+          target: rust-app
+          tags: snatch-rust-app:ci
           load: true
-          cache-from: type=gha,scope=rust-chromium-amd64
-          cache-to: type=gha,mode=max,scope=rust-chromium-amd64
+          cache-from: type=gha,scope=rust-app-amd64
+          cache-to: type=gha,mode=max,scope=rust-app-amd64
       - name: Verify Rust container startup and persistence
         shell: bash
         run: |
           container=snatch-rust-ci
           volume=$(docker volume create)
-          seccomp=$(mktemp)
-          profile_loaded=false
           cleanup() {
             if [ "$?" -ne 0 ]; then
               docker logs "$container" || true
             fi
             docker rm -f "$container" >/dev/null 2>&1 || true
             docker volume rm "$volume" >/dev/null
-            if "$profile_loaded"; then sudo apparmor_parser -R deploy/rust-chromium.apparmor; fi
-            rm -f "$seccomp"
           }
           trap cleanup EXIT
-          sh deploy/rust-chromium-seccomp.sh > "$seccomp"
-          sudo apparmor_parser -a deploy/rust-chromium.apparmor
-          profile_loaded=true
 
           start() {
             docker run -d --name "$container" --publish 127.0.0.1::3000 \
-              --cap-drop ALL --security-opt no-new-privileges \
-              --security-opt apparmor=snatch-rust-chromium --security-opt "seccomp=$seccomp" \
-              --security-opt systempaths=unconfined \
               --mount "type=volume,source=$volume,target=/data" \
-              -e SINGLE_USER_MODE=false -e ALLOW_SIGNUP=true snatch-rust-chromium:ci
+              -e SINGLE_USER_MODE=false -e ALLOW_SIGNUP=true snatch-rust-app:ci
             base="http://$(docker port "$container" 3000/tcp)"
             curl --retry 20 --retry-all-errors --retry-delay 1 -fsS "$base/api/health" | jq -e '.status == "ok"'
           }
@@ -291,10 +282,17 @@ jobs:
           start
           curl -fsS -H 'Content-Type: application/json' -d "$account" "$base/api/auth/login" |
             jq -e --arg email "$email" '.user.email == $email'
-      - name: Record local Rust Chromium image size
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          tags: snatch-rust-chromium:ci
+          load: true
+          cache-from: type=gha,scope=rust-app-amd64
+          cache-to: type=gha,mode=max,scope=rust-chromium-amd64
+      - name: Record local Rust image sizes
         run: |
           docker image inspect --format '{{index .RepoTags 0}} ({{.Os}}/{{.Architecture}}) {{.Size}} bytes' \
-            snatch-rust-chromium:ci >> "$GITHUB_STEP_SUMMARY"
+            snatch-rust-app:ci snatch-rust-chromium:ci >> "$GITHUB_STEP_SUMMARY"
       - name: Smoke test isolated Chromium in the Rust container
         shell: bash
         timeout-minutes: 5

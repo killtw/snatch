@@ -74,7 +74,7 @@ Ubuntu CI runs `scripts/smoke.mjs` against the native release Rust API with the 
 
 CI also builds the Node app and browser images, starts them with `compose.node.yaml`, and runs the same smoke script inside the Node app container so its worker can reach the loopback fixtures. Both runs enable signup, private fetching, and private webhooks for the test fixtures.
 
-The Ubuntu Docker job builds the default image without a target, checks SQLite persistence across container restarts, and runs the same smoke script with isolated Chromium.
+The Ubuntu Docker job checks SQLite persistence across restarts of the lightweight Rust image. It also builds the default image without a target and runs the same smoke script with isolated Chromium.
 
 For an HTTPS reverse proxy, preserve the public Host header and overwrite X-Forwarded-Proto with the scheme used by the client. The API uses it for secure cookies and origin checks.
 
