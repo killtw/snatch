@@ -51,6 +51,7 @@ runner 在 loopback 隨機連接埠啟動 HTTP fixture 和 API。Node 基準另�
 - `queueCompletion` 記錄開始送出單筆工作請求至首次觀測到 SQLite 已完成的時間。兩個 RSS 場景從匯入或重排操作開始。這段時間包含排隊與實際執行，也有約 50 ms 的輪詢間隔。閒置和純讀取沒有佇列樣本。
 - `api` 包含指定 API 操作從送出請求到解析 JSON 的時間。全文及動態頁的詳情驗證請求只納入 `wallMs`。P50、P95 採最近排名法，無樣本時為 `null`。
 - `cpuMs` 是每個行程樹的 CPU 毫秒估計值。`peakRssBytes` 是每次取樣的最大 RSS，單位為 bytes。`app` 是 API 與 worker，`chromium` 是 Chromium 行程樹，`playwright` 是 Playwright server。`combined` 的 RSS 先加總同一份 `ps` 快照中的三組行程，再取最大值。`samples` 為取樣次數。
+- Rust 報告的 `combinedPeak` 記錄合計 RSS 首次達到峰值時的取樣序號（從 1 起算）和行程樹。`processes` 每筆含 `rssBytes` 與父行程在陣列中的索引 `parent`（從 0 起算），API 根節點的 `parent` 為 `null`。
 - `expected`、`completed`、`failed` 與 `successRate` 用場景的工作單位計數。未完成驗證的工作會算進 `failed`，成功率介於 0 和 1。
 
 取樣約每隔 50 ms，並在場景前後各取一份快照。Linux 從 `/proc/<pid>/stat` 讀取 user 與 system CPU ticks，依 `getconf CLK_TCK` 換算成毫秒。macOS 使用 `ps` 的 CPU 時間。短命行程和取樣間的 RSS 尖峰可能漏測。RSS 加總會重複計入共用頁面。計量範圍排除 runner、fixture 和取樣工具。

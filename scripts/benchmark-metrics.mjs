@@ -52,6 +52,7 @@ export async function startSampling({ appPid }) {
   const prior = new Map();
   const cpu = { app: 0, chromium: 0 };
   const rss = { app: 0, chromium: 0, playwright: null, combined: 0 };
+  let combinedPeak;
   let samples = 0;
 
   async function sample() {
@@ -82,7 +83,19 @@ export async function startSampling({ appPid }) {
       if (times[index] !== undefined) prior.set(pid, times[index]);
     }
     for (const group of Object.keys(totals)) rss[group] = Math.max(rss[group], totals[group]);
-    rss.combined = Math.max(rss.combined, totals.app + totals.chromium);
+    const combined = totals.app + totals.chromium;
+    if (combined > rss.combined) {
+      rss.combined = combined;
+      // Use snapshot-local indexes so the report needs no process IDs or command lines.
+      const indexes = new Map(tracked.map(({ pid }, index) => [pid, index]));
+      combinedPeak = {
+        sample: samples + 1,
+        processes: tracked.map(({ pid, row }) => ({
+          parent: pid === appPid ? null : indexes.get(row.parent),
+          rssBytes: row.rss,
+        })),
+      };
+    }
     samples++;
   }
 
@@ -100,6 +113,6 @@ export async function startSampling({ appPid }) {
     await background;
     if (samplingError) throw samplingError;
     await sample();
-    return { samples, cpuMs: { ...cpu, playwright: null, combined: cpu.app + cpu.chromium }, peakRssBytes: rss };
+    return { samples, cpuMs: { ...cpu, playwright: null, combined: cpu.app + cpu.chromium }, peakRssBytes: rss, combinedPeak };
   };
 }
