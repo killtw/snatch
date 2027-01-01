@@ -6,7 +6,7 @@ publish = false
 default-run = "snatch-api"
 
 [features]
-standalone = ["rustix/process", "rustix/termios"]
+standalone = ["openssl-src", "rustix/process", "rustix/termios"]
 
 [[bin]]
 name = "snatch"
