@@ -66,18 +66,25 @@ export default {
       message.setReject('Message exceeds Snatch size limit');
       return;
     }
-    const result = await fetch(url, {
-      method: 'POST',
-      redirect: 'error',
-      signal: AbortSignal.timeout(15_000),
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Webhook-Secret': env.CLOUDFLARE_EMAIL_WEBHOOK_SECRET,
-      },
-      body,
-    }).catch(() => null);
-    if (result?.ok) return;
-    if (result && [400, 404, 413].includes(result.status)) {
+    let result;
+    try {
+      result = await fetch(url, {
+        method: 'POST',
+        redirect: 'error',
+        signal: AbortSignal.timeout(15_000),
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Webhook-Secret': env.CLOUDFLARE_EMAIL_WEBHOOK_SECRET,
+        },
+        body,
+      });
+    } catch (error) {
+      console.error('Snatch email webhook fetch failed', error instanceof TypeError ? 'TypeError' : 'Error');
+      throw new Error('Snatch email delivery failed');
+    }
+    if (result.ok) return;
+    console.error('Snatch email webhook returned HTTP status', result.status);
+    if ([400, 404, 413].includes(result.status)) {
       message.setReject('Snatch could not accept this email');
       return;
     }

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import worker from './index.js';
 
@@ -40,6 +41,12 @@ function message(body = mime, rawSize = Buffer.byteLength(body)) {
   });
 }
 
+test('uses a Worker compatibility date that supports redirect errors', () => {
+  const config = readFileSync(new URL('./wrangler.toml', import.meta.url), 'utf8');
+  const date = config.match(/^compatibility_date\s*=\s*"(\d{4}-\d{2}-\d{2})"/m)?.[1];
+  assert.ok(date >= '2026-12-22');
+});
+
 test('forwards the SMTP recipient and decoded body without attachments', async (t) => {
   const fetch = t.mock.method(globalThis, 'fetch', async () => new Response());
   const email = message();
@@ -71,14 +78,47 @@ test('rejects oversized raw mail and JSON before sending a request', async (t) =
   assert.equal(fetch.mock.callCount(), 0);
 });
 
-test('rejects an unknown alias and signals a temporary HTTP failure', async (t) => {
-  let status = 404;
-  t.mock.method(globalThis, 'fetch', async () => new Response(null, { status }));
-  const unknown = message();
-  await worker.email(unknown, env);
-  assert.match(unknown.rejected, /could not accept/);
+test('rejects permanent HTTP failures and throws for other failures, logging only status', async (t) => {
+  let status;
+  const log = t.mock.method(console, 'error', () => {});
+  t.mock.method(globalThis, 'fetch', async () => new Response('Private email body fixture', {
+    status,
+    statusText: 'Private recipient fixture',
+  }));
+  for (status of [400, 404, 413]) {
+    const rejected = message();
+    await worker.email(rejected, env);
+    assert.equal(rejected.rejected, 'Snatch could not accept this email');
+  }
   status = 503;
   const unavailable = message();
-  await assert.rejects(worker.email(unavailable, env), /delivery failed/);
+  await assert.rejects(worker.email(unavailable, env), { message: 'Snatch email delivery failed' });
   assert.equal(unavailable.rejected, undefined);
+  assert.deepEqual(log.mock.calls.map(({ arguments: args }) => args), [400, 404, 413, 503].map(
+    (code) => ['Snatch email webhook returned HTTP status', code],
+  ));
+});
+
+test('throws a generic delivery error and safely logs synchronous and asynchronous fetch failures', async (t) => {
+  const log = t.mock.method(console, 'error', () => {});
+  const syncError = new TypeError('Private email body fixture');
+  syncError.name = 'Private recipient fixture';
+  const asyncError = new Error('Private attachment fixture');
+  asyncError.name = 'Private webhook header fixture';
+  let fetch = () => { throw syncError; };
+  t.mock.method(globalThis, 'fetch', () => fetch());
+
+  const synchronous = message();
+  await assert.rejects(worker.email(synchronous, env), { message: 'Snatch email delivery failed' });
+  assert.equal(synchronous.rejected, undefined);
+
+  fetch = async () => { throw asyncError; };
+  const asynchronous = message();
+  await assert.rejects(worker.email(asynchronous, env), { message: 'Snatch email delivery failed' });
+  assert.equal(asynchronous.rejected, undefined);
+
+  assert.deepEqual(log.mock.calls.map(({ arguments: args }) => args), [
+    ['Snatch email webhook fetch failed', 'TypeError'],
+    ['Snatch email webhook fetch failed', 'Error'],
+  ]);
 });
