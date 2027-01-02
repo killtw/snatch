@@ -230,6 +230,7 @@ test('desktop source settings, OPML, alias rotation, incoming items and newslett
   assert.equal(await page.getByRole('link', { name: 'Confirm subscription' }).getAttribute('href'), 'https://example.invalid/confirm');
   items.push({ ...newsletter, id: 'later-news', title: 'New ready item' });
   await page.getByRole('button', { name: /New ready item/ }).waitFor({ timeout: 8000 });
+  assert.doesNotMatch(await page.getByRole('button', { name: /Newsletter example/ }).textContent(), /Unread/);
   await page.getByRole('button', { name: 'Manage sources' }).click();
   feed = dialog.locator('form.source-settings').filter({ hasText: 'https://example.invalid/feed.xml' });
   await feed.getByRole('button', { name: 'Unsubscribe' }).click();
@@ -247,7 +248,7 @@ test('mobile navigation opens a specific source and the reader', async (t) => {
   await page.getByRole('heading', { name: 'Newsletter source' }).waitFor();
 });
 
-test('Inbox opening preserves unread items, explicit triage removes them, and sorting persists', async (t) => {
+test('Inbox auto-reads newsletters but not books, and sorting persists', async (t) => {
   const { page, patches, listQueries } = await fixture(t);
   const list = page.getByRole('region', { name: 'Reading list' });
   const reader = page.getByRole('main', { name: 'Reader' });
@@ -274,14 +275,9 @@ test('Inbox opening preserves unread items, explicit triage removes them, and so
   await reader.getByRole('button', { name: 'Mark read', exact: true }).waitFor();
   await list.getByRole('button', { name: /Newsletter example/ }).click();
   await reader.getByRole('heading', { name: 'Newsletter example' }).waitFor();
-  await reader.getByRole('button', { name: 'Mark read', exact: true }).waitFor();
-  assert.deepEqual(patches, []);
-  assert.match(await list.getByRole('button', { name: /Newsletter example/ }).textContent(), /Unread/);
+  await reader.getByRole('button', { name: 'Mark unread', exact: true }).waitFor();
+  assert.doesNotMatch(await list.getByRole('button', { name: /Newsletter example/ }).textContent(), /Unread/);
   assert.match(await list.getByRole('button', { name: /PDF Test Book/ }).textContent(), /Unread/);
-
-  await reader.getByRole('button', { name: 'Mark read', exact: true }).click();
-  await list.getByRole('button', { name: /Newsletter example/ }).waitFor({ state: 'detached' });
-  await page.getByText('Marked as read.', { exact: true }).waitFor();
   assert.deepEqual(patches, [{ id: 'email', isRead: true }]);
   await nav.getByRole('button', { name: 'Feed', exact: true }).click();
   await list.getByRole('button', { name: /Newsletter example/ }).click();
@@ -293,6 +289,7 @@ test('Inbox opening preserves unread items, explicit triage removes them, and so
   assert.equal(listQueries.at(-1).get('sort'), 'title');
   await nav.getByRole('button', { name: 'Inbox' }).click();
   await list.getByRole('button', { name: /PDF Test Book/ }).click();
+  assert.equal(await list.getByRole('button', { name: /Newsletter example/ }).count(), 0);
   await reader.getByRole('button', { name: 'Archive' }).click();
   await list.getByRole('button', { name: /PDF Test Book/ }).waitFor({ state: 'detached' });
   assert.deepEqual(patches.at(-1), { id: 'pdf', location: 'archive' });
@@ -615,8 +612,8 @@ test('opening RSS marks it read once and keeps the Inbox reader open', async (t)
   assert.deepEqual(patches, [{ id: 'rss-article', isRead: true }, { id: 'rss-article', isRead: false }, { id: 'rss-article', isRead: true }]);
 });
 
-test('Inbox keeps auto-read rows in order across navigation and polling until leaving the list', async (t) => {
-  const second = { ...rssArticle, id: 'second', title: '另一篇 RSS' };
+test('Inbox keeps auto-read RSS and newsletter rows in order across navigation and polling until leaving the list', async (t) => {
+  const second = { ...newsletter, id: 'second', title: '另一封電子報', location: 'inbox' };
   const { page, items } = await fixture(t, { width: 1440, height: 900 }, {
     extraItems: [second, rssArticle], extraSources: [rssSource],
   });
@@ -638,7 +635,7 @@ test('Inbox keeps auto-read rows in order across navigation and polling until le
   await page.setViewportSize({ width: 1440, height: 900 });
   assert.equal(await first.getAttribute('aria-current'), 'true');
   assert.match(await rows.nth(0).textContent(), /RSS article/);
-  assert.match(await rows.nth(1).textContent(), /另一篇 RSS/);
+  assert.match(await rows.nth(1).textContent(), /另一封電子報/);
   assert.equal(await rows.getByText('Unread', { exact: true }).count(), 3);
 
   await nav.getByRole('button', { name: 'Feed', exact: true }).click();
@@ -727,11 +724,12 @@ test('search sends a literal substring and displays title, URL and book author m
   }
 });
 
-test('Feed and RSS source bulk read honor their scopes, refresh unread badges, and hide during search', async (t) => {
+test('Feed and source bulk read honor their scopes, refresh unread badges, and hide during search', async (t) => {
   const { promise, resolve } = Promise.withResolvers();
   t.after(resolve);
   const { page, markAll } = await fixture(t, undefined, {
-    extraItems: [rssArticle, { ...rssArticle, id: 'kept', title: 'RSS saved for later', location: 'later' },
+    extraItems: [rssArticle, { ...newsletter, id: 'mail', title: 'Inbox newsletter', location: 'inbox' },
+      { ...rssArticle, id: 'kept', title: 'RSS saved for later', location: 'later' },
       { ...rssArticle, id: 'archived', title: 'RSS archived', location: 'archive' }],
     extraSources: [rssSource], beforeMarkAll: () => promise,
   });
@@ -768,8 +766,12 @@ test('Feed and RSS source bulk read honor their scopes, refresh unread badges, a
   assert.deepEqual(markAll, [{ location: 'feed' }, { sourceId: 'rss' }]);
 
   await nav.getByRole('button', { name: 'Newsletter source' }).click();
-  await list.getByRole('button', { name: /Newsletter example/ }).waitFor();
-  assert.equal(await bulk.count(), 0);
+  await list.getByRole('button', { name: /Inbox newsletter/ }).getByText('Unread', { exact: true }).waitFor();
+  assert.ok(await bulk.isVisible());
+  await bulk.click();
+  await unread.first().waitFor({ state: 'detached' });
+  assert.equal(await bulk.isDisabled(), true);
+  assert.deepEqual(markAll.at(-1), { sourceId: 'email' });
   await nav.getByRole('button', { name: 'Archive', exact: true }).click();
   await list.getByRole('button', { name: /RSS archived/ }).getByText('Unread', { exact: true }).waitFor();
   assert.equal(await bulk.count(), 0);
@@ -952,6 +954,7 @@ test('Kami is the whole workspace default and themes persist across desktop and 
   await page.locator('.workspace.theme-kami-dark').waitFor();
   assert.equal(await background(reader), 'rgb(43, 39, 35)');
   await page.reload();
+  await nav.getByRole('button', { name: 'Feed', exact: true }).click();
   await list.getByRole('button', { name: /Newsletter example/ }).click();
   assert.equal(await background(nav), 'rgb(25, 23, 21)');
   assert.equal(await background(list), 'rgb(34, 31, 28)');
@@ -961,12 +964,13 @@ test('Kami is the whole workspace default and themes persist across desktop and 
   assert.equal(await background(nav), 'rgb(53, 65, 55)');
   assert.equal(await background(list), 'rgb(41, 51, 44)');
   assert.equal(await background(toolbar), 'rgb(41, 51, 44)');
-  await reader.getByRole('button', { name: 'Mark read', exact: true }).click();
-  const notice = page.getByText('Marked as read.', { exact: true });
+  await reader.getByRole('button', { name: 'Mark unread', exact: true }).click();
+  const notice = page.getByText('Marked as unread.', { exact: true });
   await notice.waitFor();
   assert.equal(await background(notice.locator('..')), 'rgb(32, 39, 34)');
   await page.getByRole('button', { name: 'Dismiss message' }).click();
 
+  await nav.getByRole('button', { name: 'Inbox' }).click();
   await list.getByRole('button', { name: /EPUB Test Book/ }).click();
   await chapterRoot.locator('head style').waitFor({ state: 'attached' });
   assert.equal(await background(chapterRoot), 'rgb(32, 39, 34)');

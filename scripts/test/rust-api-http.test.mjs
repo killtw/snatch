@@ -217,6 +217,44 @@ test('Rust requires explicit SQLite and worker storage configuration outside Rea
   run([], { ...env, ...writable, SNATCH_RUST_API_EBOOK_WORKER: 'true', SNATCH_RUST_API_STORAGE_DIR: storage }, 1);
 });
 
+test('Rust marks only unread non-archived items of the selected newsletter source as read', async t => {
+  const { storage, run, start } = await fixture(t);
+  const path = join(storage, 'newsletters.db');
+  const env = { ...writable, SNATCH_RUST_API_DATABASE_PATH: path, AUTO_LOGIN_SINGLE_USER: 'true' };
+  run(['migrate'], env, 0);
+  const db = new DatabaseSync(path);
+  t.after(() => db.close());
+  db.function('random_uuid', () => randomUUID());
+  db.exec(
+    "INSERT INTO tenants VALUES ('reader');" +
+    "INSERT INTO users VALUES ('user', 'reader', 'reader@example.test', 'unused');" +
+    "INSERT INTO tenant_members VALUES ('reader', 'user');" +
+    "INSERT INTO single_user_admin (tenant_id, user_id) VALUES ('reader', 'user');",
+  );
+  const sourceId = randomUUID();
+  const other = randomUUID();
+  const source = db.prepare("INSERT INTO sources (tenant_id, id, kind, address, title) VALUES ('reader', ?, 'email', ?, ?)");
+  source.run(sourceId, 'daily@example.test', 'Daily');
+  source.run(other, 'weekly@example.test', 'Weekly');
+  const item = db.prepare(
+    "INSERT INTO items (tenant_id, id, kind, source_id, url, title, location, is_read) VALUES ('reader', ?, 'email', ?, '', ?, ?, ?)",
+  );
+  item.run(randomUUID(), sourceId, 'Inbox', 'inbox', 0);
+  item.run(randomUUID(), sourceId, 'Feed', 'feed', 0);
+  item.run(randomUUID(), sourceId, 'Read', 'feed', 1);
+  item.run(randomUUID(), sourceId, 'Archived', 'archive', 0);
+  item.run(randomUUID(), other, 'Other', 'feed', 0);
+
+  const { port } = await start(env);
+  const mark = () => getResponse(port, '/api/items/mark-all-read', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sourceId }),
+  });
+  assert.deepEqual(json(await mark(), 200), { updatedCount: 2 });
+  const unread = db.prepare('SELECT title FROM items WHERE NOT is_read ORDER BY title').all();
+  assert.deepEqual(unread.map(row => row.title), ['Archived', 'Other']);
+  assert.deepEqual(json(await mark(), 200), { updatedCount: 0 });
+});
+
 test('Rust isolates Reader items across tenants and enforces session and bearer permissions', { timeout: 20_000 }, async (t) => {
   const { storage, run, start } = await fixture(t);
   const path = join(storage, 'test.db');
