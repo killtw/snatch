@@ -9,9 +9,9 @@ const paper = { ...baseItem, id: 'pdf', kind: 'pdf', title: 'PDF Test Book', aut
 const novel = { ...baseItem, id: 'epub', kind: 'epub', title: 'EPUB Test Book', author: 'Test Author', sourceId: null };
 const newsletter = { ...baseItem, id: 'email', kind: 'email', title: 'Newsletter example', sourceId: 'email', location: 'feed', html: '<table><tbody><tr><td>Newsletter layout</td></tr></tbody></table><img src="https://example.invalid/newsletter.png"><a href="https://example.invalid/confirm">Confirm subscription</a>' };
 const rssArticle = { ...baseItem, id: 'rss-article', kind: 'rss', title: 'RSS article', sourceId: 'rss', location: 'feed' };
-const rssSource = { id: 'rss', kind: 'rss', address: 'https://example.invalid/feed.xml', title: 'RSS source', autoInbox: false };
+const rssSource = { id: 'rss', kind: 'rss', address: 'https://example.invalid/feed.xml', title: 'RSS source', autoInbox: false, fetchFullContent: false };
 
-async function fixture(t, viewport, { extraItems = [], extraSources = [], beforeMarkAll, ai = false } = {}) {
+async function fixture(t, viewport, { extraItems = [], extraSources = [], beforeMarkAll, beforeSourceWrite, ai = false } = {}) {
   const server = await createServer({
     configFile: false, envDir: false, cacheDir: 'node_modules/.vite-phase-two',
     optimizeDeps: { include: ['pdfjs-dist', 'foliate-js/epubcfi.js', 'foliate-js/epub.js', 'foliate-js/vendor/zip.js'] },
@@ -25,7 +25,7 @@ async function fixture(t, viewport, { extraItems = [], extraSources = [], before
   const base = server.resolvedUrls.local[0];
   const items = [paper, novel, newsletter, ...extraItems].map((item) => ({ ...item }));
   const progress = new Map();
-  const sources = [{ id: 'email', kind: 'email', address: 'reader@example.invalid', title: 'Newsletter source', autoInbox: false }, ...extraSources];
+  const sources = [{ id: 'email', kind: 'email', address: 'letters@example.invalid', title: 'Newsletter source', autoInbox: false }, ...extraSources].map((entry) => ({ ...entry }));
   let alias = 'reader@example.invalid';
   let upload;
   let imported;
@@ -35,12 +35,13 @@ async function fixture(t, viewport, { extraItems = [], extraSources = [], before
   const patches = [];
   const markAll = [];
   const listQueries = [];
+  const sourceWrites = [];
   page.on('request', (request) => {
     requests.push(request.url());
     if (request.resourceType() === 'font') fonts.push(request.url());
   });
   await page.route('https://example.invalid/**', (route) => route.fulfill({ status: 204 }));
-  await page.route('**/api/**', (route) => {
+  await page.route('**/api/**', async (route) => {
     const req = route.request();
     const { pathname: path, searchParams: query } = new URL(req.url());
     const json = (value) => route.fulfill({ json: value });
@@ -82,23 +83,35 @@ async function fixture(t, viewport, { extraItems = [], extraSources = [], before
     }
     if (path === '/api/feeds' && req.method() === 'GET') return json(sources);
     if (path === '/api/feeds' && req.method() === 'POST') {
-      const { url, title } = req.postDataJSON();
-      const source = { id: 'rss', kind: 'rss', address: url, title, autoInbox: false };
+      const body = req.postDataJSON();
+      const change = { path, method: req.method(), body };
+      sourceWrites.push(change);
+      const error = await beforeSourceWrite?.(change);
+      if (error) return route.fulfill({ status: 422, json: { error } });
+      const source = { ...rssSource, id: 'new-rss', address: new URL('/feed.xml', body.url).href, title: 'Discovered RSS' };
       sources.push(source);
       return json(source);
     }
     if (path === '/api/feeds/opml' && req.method() === 'POST') {
       opml = req.postData();
+      sources.push({ ...rssSource, id: 'opml-rss', title: 'Imported RSS', address: 'https://opml.example.invalid/feed.xml' });
       return json({ imported: 1 });
     }
     if (path === '/api/feeds/opml') return route.fulfill({ body: '<opml version="2.0"/>', headers: { 'content-type': 'application/xml', 'content-disposition': 'attachment; filename="snatch.opml"' } });
-    if (path === '/api/feeds/rss' && req.method() === 'PATCH') {
-      Object.assign(sources.find((s) => s.id === 'rss'), req.postDataJSON());
-      return json(sources.find((s) => s.id === 'rss'));
-    }
-    if (path === '/api/feeds/rss' && req.method() === 'DELETE') {
-      sources.splice(sources.findIndex((s) => s.id === 'rss'), 1);
-      return route.fulfill({ status: 204 });
+    if (path.startsWith('/api/feeds/')) {
+      const body = req.method() === 'PATCH' ? req.postDataJSON() : null;
+      const change = { path, method: req.method(), body };
+      sourceWrites.push(change);
+      const error = await beforeSourceWrite?.(change);
+      if (error) return route.fulfill({ status: 500, json: { error } });
+      const index = sources.findIndex((entry) => entry.id === path.split('/').at(-1));
+      if (index < 0) return route.fulfill({ status: 404, json: { error: 'Unknown source' } });
+      if (req.method() === 'PATCH') return json(Object.assign(sources[index], body));
+      if (req.method() === 'DELETE') {
+        items.filter((entry) => entry.sourceId === sources[index].id).forEach((entry) => { entry.sourceId = null; });
+        sources.splice(index, 1);
+        return route.fulfill({ status: 204 });
+      }
     }
     if (path === '/api/email/alias') return json({ address: alias });
     if (path === '/api/email/alias/regenerate') { alias = 'updated@example.invalid'; return json({ address: alias }); }
@@ -112,7 +125,7 @@ async function fixture(t, viewport, { extraItems = [], extraSources = [], before
     return route.fulfill({ status: 404 });
   });
   await page.goto(base);
-  return { page, items, sources, progress, requests, fonts, patches, markAll, listQueries, upload: () => upload, imported: () => imported, opml: () => opml };
+  return { page, items, sources, progress, requests, fonts, patches, markAll, listQueries, sourceWrites, upload: () => upload, imported: () => imported, opml: () => opml };
 }
 
 test('saved article images send only the Reader origin', async (t) => {
@@ -199,31 +212,145 @@ test('PDF upload, page resume and EPUB import, rendering and in-paragraph resume
   await frame.waitForFunction(() => Math.abs(scrollY - 1820) < 40);
 });
 
-test('desktop source settings, OPML, alias rotation, incoming items and newsletter layout', async (t) => {
-  const { page, sources, items, opml } = await fixture(t);
-  await page.getByRole('button', { name: 'Manage sources' }).click();
+test('Sources discovery, title-only retry, OPML, and newsletter address', async (t) => {
+  const url = 'https://example.invalid/website';
+  let finishDiscovery;
+  const discovery = new Promise((resolve) => { finishDiscovery = resolve; });
+  let titleAttempts = 0;
+  const { page, sources, sourceWrites, opml } = await fixture(t, undefined, { beforeSourceWrite: async ({ method, body }) => {
+    if (method === 'POST' && body.url !== url) return 'No feed found';
+    if (method === 'POST') await discovery;
+    if (method === 'PATCH' && ++titleAttempts === 1) return 'Title could not be saved';
+  } });
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  const nav = page.getByRole('complementary', { name: 'Library navigation' });
   const dialog = page.getByRole('dialog');
-  await dialog.getByLabel('RSS address').fill('https://example.invalid/feed.xml');
-  await dialog.getByLabel('Title (optional)').fill('RSS example');
+  await nav.getByRole('button', { name: 'Add a source' }).click();
+  await dialog.getByRole('button', { name: 'Newsletters' }).click();
+  const clipboard = () => page.evaluate(() => navigator.clipboard.readText());
+  assert.equal(await dialog.getByRole('textbox', { name: 'Inbound email address' }).inputValue(), 'reader@example.invalid');
+  await dialog.getByRole('button', { name: 'Copy address' }).click();
+  await dialog.getByRole('button', { name: 'Copied', exact: true }).waitFor();
+  assert.equal(await clipboard(), 'reader@example.invalid');
+  assert.equal(await dialog.getByText('Regenerate address').count(), 0);
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'hidden' });
+
+  await nav.getByRole('button', { name: 'Manage sources' }).click();
+  const manage = page.getByRole('main', { name: 'Sources' });
+  await manage.getByRole('button', { name: 'Add', exact: true }).click();
+  await dialog.getByLabel('Website or RSS URL').fill('https://example.invalid/missing');
   await dialog.getByRole('button', { name: 'Subscribe' }).click();
-  let feed = dialog.locator('form.source-settings').filter({ hasText: 'https://example.invalid/feed.xml' });
-  await feed.getByLabel('Send new items to Inbox').check();
-  await feed.getByLabel('Source title').fill('Renamed feed');
-  await feed.getByRole('button', { name: 'Save settings' }).click();
-  await dialog.getByRole('button', { name: 'Regenerate address' }).click();
-  await dialog.getByRole('button', { name: 'Regenerate', exact: true }).click();
-  await dialog.locator('input[value="updated@example.invalid"]').waitFor();
-  assert.deepEqual(sources[1], { id: 'rss', kind: 'rss', address: 'https://example.invalid/feed.xml', title: 'Renamed feed', autoInbox: true, fetchFullContent: false });
+  await dialog.getByRole('alert').filter({ hasText: 'No feed found' }).waitFor();
+  await dialog.getByLabel('Website or RSS URL').fill(url);
+  await dialog.getByLabel('Title (optional)').fill('Custom RSS');
+  await dialog.getByRole('button', { name: 'Subscribe' }).click();
+  await dialog.getByRole('status').filter({ hasText: 'Finding and subscribing' }).waitFor();
+  finishDiscovery();
+  await dialog.getByRole('alert').filter({ hasText: 'Feed subscribed' }).waitFor();
+  assert.equal(await dialog.getByRole('button', { name: 'Subscribe' }).count(), 0);
+  assert.equal(sources.find(({ id }) => id === 'new-rss').title, 'Discovered RSS');
+  await dialog.getByRole('button', { name: 'Retry title' }).click();
+  await manage.getByRole('button', { name: /Custom RSS example.invalid/ }).waitFor();
+  assert.deepEqual(sourceWrites, [
+    { path: '/api/feeds', method: 'POST', body: { url: 'https://example.invalid/missing' } },
+    { path: '/api/feeds', method: 'POST', body: { url } },
+    { path: '/api/feeds/new-rss', method: 'PATCH', body: { title: 'Custom RSS' } },
+    { path: '/api/feeds/new-rss', method: 'PATCH', body: { title: 'Custom RSS' } },
+  ]);
+  await page.getByRole('button', { name: 'Open', exact: true }).click();
+  const list = page.getByRole('region', { name: 'Reading list' });
+  await list.getByRole('heading', { name: 'Custom RSS' }).waitFor();
+  await nav.getByRole('button', { name: 'Manage sources' }).click();
+
   const file = '<opml version="2.0"><body/></opml>';
-  const importing = page.waitForResponse((response) => response.url().endsWith('/feeds/opml') && response.request().method() === 'POST');
-  await dialog.locator('input[type=file]').setInputFiles({ name: 'feeds.opml', mimeType: 'text/xml', buffer: Buffer.from(file) });
-  await importing;
+  await manage.getByRole('button', { name: 'Sources actions' }).click();
+  const choosing = page.waitForEvent('filechooser');
+  await manage.getByRole('menuitem', { name: 'Import OPML' }).click();
+  await (await choosing).setFiles({ name: 'feeds.opml', mimeType: 'text/xml', buffer: Buffer.from(file) });
+  await page.getByRole('status').filter({ hasText: 'Imported 1 feed.' }).waitFor();
+  await manage.getByRole('tab', { name: 'RSS 2', exact: true }).waitFor();
   assert.equal(opml(), file);
   const download = page.waitForEvent('download');
-  await dialog.getByRole('link', { name: 'Export OPML' }).click();
-  assert.match((await download).suggestedFilename(), /[.]opml$/);
-  await dialog.getByRole('button', { name: 'Close dialog' }).click();
-  await page.getByRole('button', { name: 'Newsletter source' }).click();
+  await manage.getByRole('button', { name: 'Sources actions' }).click();
+  await manage.getByRole('menuitem', { name: 'Export OPML' }).click();
+  assert.ok((await download).suggestedFilename().endsWith('.opml'));
+
+  await manage.getByRole('tab', { name: 'Newsletters 1', exact: true }).click();
+  const address = manage.getByRole('textbox', { name: 'Inbound email address' });
+  assert.equal(await address.inputValue(), 'reader@example.invalid');
+  await manage.getByRole('button', { name: 'Copy address' }).click();
+  await manage.getByRole('button', { name: 'Copied', exact: true }).waitFor();
+  assert.equal(await clipboard(), 'reader@example.invalid');
+  await manage.getByRole('button', { name: 'Newsletter actions' }).click();
+  await manage.getByRole('menuitem', { name: 'Regenerate address' }).click();
+  await dialog.getByText(/current address will stop accepting mail/).waitFor();
+  await dialog.getByRole('button', { name: 'Regenerate address', exact: true }).click();
+  await manage.locator('input[value="updated@example.invalid"]').waitFor();
+  await nav.getByText('Newsletters', { exact: true }).click();
+  assert.equal(await nav.getByRole('button', { name: 'Newsletter source', exact: true }).count(), 0);
+  await nav.getByRole('button', { name: 'Copy newsletter address' }).click();
+  await page.getByText('Address copied.', { exact: true }).waitFor();
+  assert.equal(await clipboard(), 'updated@example.invalid');
+});
+
+test('Sources menus share actions and keep saved articles when unsubscribing', async (t) => {
+  const { page, items, sourceWrites, markAll } = await fixture(t, undefined, { extraSources: [rssSource], extraItems: [rssArticle] });
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  const nav = page.getByRole('complementary', { name: 'Library navigation' });
+  const menu = page.getByRole('menu');
+  const dialog = page.getByRole('dialog');
+  await nav.getByRole('button', { name: 'RSS source', exact: true }).click({ button: 'right' });
+  await menu.getByRole('menuitem', { name: 'Copy URL' }).click();
+  await page.getByText('RSS URL copied.').waitFor();
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), rssSource.address);
+  await nav.getByRole('button', { name: 'RSS source', exact: true }).click();
+  const list = page.getByRole('region', { name: 'Reading list' });
+  const trigger = list.getByRole('button', { name: 'Actions for RSS source' });
+  await list.getByRole('button', { name: 'RSS article', exact: true }).waitFor();
+  await trigger.press('Enter');
+  await page.waitForFunction(() => document.activeElement?.textContent === 'Rename');
+  await page.keyboard.press('ArrowDown');
+  await page.waitForFunction(() => document.activeElement?.textContent === 'Auto-inbox');
+  await page.keyboard.press('Escape');
+  await menu.waitFor({ state: 'hidden' });
+  await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Actions for RSS source');
+  await trigger.click();
+  await menu.getByRole('menuitemcheckbox', { name: 'Full content' }).click();
+  assert.equal(await menu.getByRole('menuitemcheckbox', { name: 'Full content' }).getAttribute('aria-checked'), 'true');
+  await menu.getByRole('menuitem', { name: 'Mark all read' }).click();
+  await page.getByText('1 item marked as read.').waitFor();
+  assert.deepEqual(markAll, [{ sourceId: 'rss' }]);
+  await trigger.click();
+  await menu.getByRole('menuitem', { name: 'Rename' }).click();
+  const manage = page.getByRole('main', { name: 'Sources' });
+  const title = manage.getByRole('textbox', { name: 'Source title' });
+  await title.fill('Reading list rename');
+  await title.press('Enter');
+  await manage.getByRole('button', { name: /Reading list rename example.invalid/ }).waitFor();
+  const actions = manage.getByRole('button', { name: 'Actions for Reading list rename' });
+  await actions.click();
+  await menu.getByRole('menuitem', { name: 'Unsubscribe' }).click();
+  await dialog.getByText(/Your saved articles will be kept/).waitFor();
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await actions.click();
+  await menu.getByRole('menuitem', { name: 'Unsubscribe' }).click();
+  await dialog.getByRole('button', { name: 'Unsubscribe', exact: true }).click();
+  await manage.getByRole('tab', { name: 'RSS 0', exact: true }).waitFor();
+  assert.deepEqual(sourceWrites, [
+    { path: '/api/feeds/rss', method: 'PATCH', body: { fetchFullContent: true } },
+    { path: '/api/feeds/rss', method: 'PATCH', body: { title: 'Reading list rename' } },
+    { path: '/api/feeds/rss', method: 'DELETE', body: null },
+  ]);
+  await manage.getByRole('button', { name: 'Back to reading' }).click();
+  await list.getByRole('heading', { name: 'Feed', exact: true }).waitFor();
+  await list.getByRole('button', { name: 'RSS article' }).waitFor();
+  assert.ok(items.some(({ id }) => id === rssArticle.id));
+});
+
+test('incoming newsletters preserve their layout and surface new items as they arrive', async (t) => {
+  const { page, items } = await fixture(t);
+  await page.getByRole('button', { name: 'Newsletter source', exact: true }).click();
   await page.getByRole('button', { name: /Newsletter example/ }).click();
   assert.equal(await page.getByText('Newsletter layout').locator('xpath=ancestor::table').evaluate((table) => getComputedStyle(table).display), 'table');
   assert.equal(await page.locator('.newsletter img').getAttribute('referrerpolicy'), 'no-referrer');
@@ -231,17 +358,43 @@ test('desktop source settings, OPML, alias rotation, incoming items and newslett
   items.push({ ...newsletter, id: 'later-news', title: 'New ready item' });
   await page.getByRole('button', { name: /New ready item/ }).waitFor({ timeout: 8000 });
   assert.doesNotMatch(await page.getByRole('button', { name: /Newsletter example/ }).textContent(), /Unread/);
-  await page.getByRole('button', { name: 'Manage sources' }).click();
-  feed = dialog.locator('form.source-settings').filter({ hasText: 'https://example.invalid/feed.xml' });
-  await feed.getByRole('button', { name: 'Unsubscribe' }).click();
-  await dialog.getByRole('button', { name: 'Confirm unsubscribe' }).click();
-  await feed.waitFor({ state: 'detached' });
+});
+
+test('Back to reading restores source filters, selection and both scroll positions', async (t) => {
+  const feature = { ...rssArticle, id: 'feature', title: 'Selected feature', isRead: true, markdown: 'Long-form reading text. '.repeat(2000) };
+  const stories = Array.from({ length: 30 }, (_, i) => ({ ...rssArticle, id: 'story-' + i, title: 'Feature ' + i, isRead: true }));
+  const { page } = await fixture(t, { width: 1440, height: 900 }, { extraSources: [rssSource], extraItems: [feature, ...stories] });
+  const nav = page.getByRole('complementary', { name: 'Library navigation' });
+  const list = page.getByRole('region', { name: 'Reading list' });
+  const reader = page.getByRole('main', { name: 'Reader' });
+  await nav.getByRole('button', { name: 'RSS source', exact: true }).click();
+  const search = nav.getByRole('searchbox', { name: 'Search this source' });
+  await search.fill('feature');
+  await list.getByRole('heading', { name: 'Search results' }).waitFor();
+  const selected = list.getByRole('button', { name: 'Selected feature' });
+  await selected.click();
+  await reader.getByRole('heading', { name: 'Selected feature' }).waitFor();
+  const rows = list.getByRole('list');
+  const article = reader.getByLabel('Article content');
+  const positions = await Promise.all([rows, article].map((pane) => pane.evaluate((el) => { el.scrollTop = 640; return el.scrollTop; })));
+  assert.ok(positions.every((position) => position > 0));
+  const manage = nav.getByRole('button', { name: 'Manage sources' });
+  await manage.click();
+  await page.getByRole('heading', { name: 'Sources', level: 1 }).waitFor();
+  assert.equal(await list.count(), 0);
+  assert.equal(await reader.count(), 0);
+  await page.keyboard.press('e');
+  await page.getByRole('button', { name: 'Back to reading' }).click();
+  assert.equal(await search.inputValue(), 'feature');
+  assert.equal(await selected.getAttribute('aria-current'), 'true');
+  assert.deepEqual(await Promise.all([rows, article].map((pane) => pane.evaluate((el) => el.scrollTop))), positions);
+  await page.waitForFunction(() => document.activeElement?.textContent === 'Manage sources');
 });
 
 test('mobile navigation opens a specific source and the reader', async (t) => {
   const { page } = await fixture(t, { width: 390, height: 844 });
   await page.getByRole('button', { name: 'Open navigation' }).click();
-  await page.getByRole('button', { name: 'Newsletter source' }).click();
+  await page.getByRole('button', { name: 'Newsletter source', exact: true }).click();
   await page.getByRole('button', { name: /Newsletter example/ }).click();
   await page.getByRole('heading', { name: 'Newsletter example' }).waitFor();
   await page.getByRole('button', { name: 'Back to list' }).click();
@@ -283,7 +436,7 @@ test('Inbox auto-reads newsletters but not books, and sorting persists', async (
   await list.getByRole('button', { name: /Newsletter example/ }).click();
   await reader.getByRole('button', { name: 'Mark unread', exact: true }).waitFor();
   assert.equal(listQueries.at(-1).get('sort'), 'title');
-  await nav.getByRole('button', { name: 'Newsletter source' }).click();
+  await nav.getByRole('button', { name: 'Newsletter source', exact: true }).click();
   await list.getByRole('button', { name: /Newsletter example/ }).waitFor();
   assert.equal(listQueries.at(-1).get('sourceId'), 'email');
   assert.equal(listQueries.at(-1).get('sort'), 'title');
@@ -547,23 +700,101 @@ for (const [device, width, height] of [['desktop', 1440, 900], ['mobile', 390, 8
     assert.equal((await request).method(), 'POST');
   });
 
-  test('RSS Full Content settings apply only to RSS sources on ' + device, async (t) => {
-    const { page, sources } = await fixture(t, { width, height }, { extraSources: [{ ...rssSource, fetchFullContent: false }] });
-    await page.evaluate(() => localStorage.setItem('snatch:reader', JSON.stringify({ theme: 'Kami Dark' })));
-    await page.reload();
-    if (device === 'mobile') await page.getByRole('button', { name: 'Open navigation' }).press('Enter');
+  test('Sources filters and independent writes on ' + device, async (t) => {
+    let release;
+    let rejected = false;
+    const delayed = new Promise((resolve) => { release = resolve; });
+    const { page, requests, sourceWrites } = await fixture(t, { width, height }, {
+      extraSources: [rssSource, { ...rssSource, id: 'notes', title: '島嶼閱讀筆記', address: 'https://notes.example.invalid/blog/atom', autoInbox: true },
+        { ...rssSource, id: 'journal', title: 'The Weekend Journal', address: 'https://journal.example.invalid/feed', fetchFullContent: true }],
+      beforeSourceWrite: async ({ path, body }) => {
+        if (path === '/api/feeds/rss' && body.autoInbox && !rejected) {
+          rejected = true;
+          await delayed;
+          return 'Unable to save the change';
+        }
+      },
+    });
+    const navButton = page.getByRole('button', { name: 'Open navigation' });
+    if (device === 'mobile') await navButton.press('Enter');
     await page.getByRole('button', { name: 'Manage sources' }).click();
-    const dialog = page.getByRole('dialog');
-    const toggle = dialog.getByLabel('Full content');
-    assert.equal(await toggle.isChecked(), false);
-    await toggle.check();
-    const feed = dialog.locator('form.source-settings').filter({ has: page.getByLabel('Full content') });
-    await feed.getByRole('button', { name: 'Save settings' }).click();
-    await dialog.locator('input[name=fetchFullContent][checked]').waitFor();
-    assert.equal(sources[1].fetchFullContent, true);
-    assert.equal(sources[1].autoInbox, false);
-    await feed.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+    const manage = page.getByRole('main', { name: 'Sources' });
+    const row = (title) => manage.getByRole('listitem').filter({ has: page.getByText(title, { exact: true }) });
+    const search = manage.getByRole('searchbox');
+    const all = manage.getByRole('tab', { name: 'All 4' });
+    await all.waitFor();
+    assert.equal(await page.getByRole('region', { name: 'Reading list' }).count(), 0);
+    if (device === 'mobile') {
+      await navButton.click();
+      await page.keyboard.press('Escape');
+      await navButton.waitFor();
+      await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Open navigation');
+    }
+    await search.fill('/blog/atom');
+    await row('島嶼閱讀筆記').waitFor();
+    assert.equal(await manage.getByRole('listitem').count(), 1);
+    await search.fill('weekend');
+    await row('The Weekend Journal').waitFor();
+    assert.equal(await manage.getByRole('listitem').count(), 1);
+    await search.clear();
+    const filters = manage.getByRole('group', { name: 'Filter sources' });
+    await filters.getByRole('button', { name: 'Full content' }).click();
+    assert.equal(await manage.getByRole('listitem').count(), 1);
+    await row('The Weekend Journal').waitFor();
+    await filters.getByRole('button', { name: 'Full content' }).click();
+    await filters.getByRole('button', { name: 'Auto-inbox' }).click();
+    assert.equal(await manage.getByRole('listitem').count(), 1);
+    await row('島嶼閱讀筆記').waitFor();
+    await filters.getByRole('button', { name: 'Auto-inbox' }).click();
+    await all.press('End');
+    await manage.getByRole('tab', { name: 'Newsletters 1', selected: true }).waitFor();
+    assert.equal(await row('Newsletter source').getByRole('switch', { name: 'Full content' }).count(), 0);
+    await all.click();
+
+    const getCount = (path) => requests.filter((url) => new URL(url).pathname === path).length;
+    const feedGets = getCount('/api/feeds');
+    const tagsGets = getCount('/api/tags');
+    const auto = row('RSS source').getByRole('switch', { name: 'Auto-inbox' });
+    await auto.click();
+    await row('RSS source').getByRole('status').filter({ hasText: 'Saving...' }).waitFor();
+    assert.equal(await auto.isChecked(), true);
+    const full = row('島嶼閱讀筆記').getByRole('switch', { name: 'Full content' });
+    const fullResponse = page.waitForResponse('**/api/feeds/notes');
+    await full.click();
+    await fullResponse;
+    assert.equal(await full.isChecked(), true);
+    release();
+    await row('RSS source').getByRole('alert').filter({ hasText: 'Unable to save the change' }).waitFor();
+    assert.equal(await auto.isChecked(), false);
+    const retry = page.waitForResponse('**/api/feeds/rss');
+    await row('RSS source').getByRole('button', { name: 'Retry', exact: true }).click();
+    await retry;
+    assert.equal(await auto.isChecked(), true);
+    assert.deepEqual(sourceWrites, [
+      { path: '/api/feeds/rss', method: 'PATCH', body: { autoInbox: true } },
+      { path: '/api/feeds/notes', method: 'PATCH', body: { fetchFullContent: true } },
+      { path: '/api/feeds/rss', method: 'PATCH', body: { autoInbox: true } },
+    ]);
+
+    await row('RSS source').getByRole('button', { name: 'Rename RSS source', exact: true }).click();
+    const title = manage.getByRole('textbox', { name: 'Source title' });
+    await title.fill('Discarded name');
+    await title.press('Escape');
+    await row('RSS source').waitFor();
+    assert.equal(sourceWrites.length, 3);
+    await row('RSS source').getByRole('button', { name: 'Rename RSS source', exact: true }).click();
+    await title.fill('RSS reading group');
+    const rename = page.waitForResponse('**/api/feeds/rss');
+    await search.focus();
+    await rename;
+    await row('RSS reading group').waitFor();
+    assert.deepEqual(sourceWrites.at(-1), { path: '/api/feeds/rss', method: 'PATCH', body: { title: 'RSS reading group' } });
+    assert.equal(getCount('/api/feeds'), feedGets);
+    assert.equal(getCount('/api/tags'), tagsGets);
+    assert.equal(await manage.evaluate((el) => el.clientWidth === el.scrollWidth), true);
     if (process.env.SNATCH_SCREENSHOTS) await page.screenshot({ path: process.env.SNATCH_SCREENSHOTS + '/' + device + '-sources.png' });
+    await manage.getByRole('button', { name: /RSS reading group example.invalid/ }).click();
+    await page.getByRole('region', { name: 'Reading list' }).getByRole('heading', { name: 'RSS reading group' }).waitFor();
   });
 }
 
@@ -765,7 +996,7 @@ test('Feed and source bulk read honor their scopes, refresh unread badges, and h
   assert.equal(await bulk.isDisabled(), true);
   assert.deepEqual(markAll, [{ location: 'feed' }, { sourceId: 'rss' }]);
 
-  await nav.getByRole('button', { name: 'Newsletter source' }).click();
+  await nav.getByRole('button', { name: 'Newsletter source', exact: true }).click();
   await list.getByRole('button', { name: /Inbox newsletter/ }).getByText('Unread', { exact: true }).waitFor();
   assert.ok(await bulk.isVisible());
   await bulk.click();

@@ -14,7 +14,7 @@ const paths = {
   right: 'M5 12h14 M12 5l7 7-7 7',
   up: 'M6 15l6-6 6 6',
   down: 'M6 9l6 6 6-6',
-  more: 'M4 12h.01 M12 12h.01 M20 12h.01',
+  more: 'M4 12h1 M11.5 12h1 M19 12h1',
   menu: 'M4 6h16 M4 12h16 M4 18h16',
   external: 'M13 4h7v7 M20 4l-9 9 M10 5H5v14h14v-5',
   read: 'M4 12l5 5L20 6',
@@ -23,6 +23,8 @@ const paths = {
   close: 'M6 6l12 12 M18 6 6 18',
   book: 'M12 6C9 3 5 3 2 4v15c4-1 7 0 10 2 3-2 6-3 10-2V4c-3-1-7-1-10 2z M12 6v15',
   mail: 'M3 5h18v14H3z M3 6l9 7 9-7',
+  copy: 'M8 8h12v12H8z M16 8V4H4v12h4',
+  edit: 'M4 20l5-1 11-11-4-4L5 15z M14 6l4 4',
   settings: 'M3 6h18 M3 12h18 M3 18h18 M8 3v6 M16 9v6 M10 15v6',
 };
 

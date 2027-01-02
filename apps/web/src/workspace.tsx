@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type FormEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type FormEvent, type MouseEvent } from 'react';
 import { api, ApiError, isBook, itemLabel, itemPath, webUrl, write, type EmailAlias, type Item, type ItemMetadata, type Location, type Source, type Triage } from './api';
 import { Reader } from './reader';
 import { readPreferences, savePreferences, type Preferences } from './reading-preferences';
-import { SourceDialog } from './source-dialog';
+import { aliasPath, sourceName, useSourceLibrary } from './source-library';
+import { AddSourceDialog, SourceActions, SourceConfirmDialog, SourcesPage, type SourceConfirmation } from './sources';
 import { TagEditor, useArticleAi } from './ai-panel';
 import { SettingsDialog, loadAiConfig, type AiConfig } from './settings-dialog';
 import { Brand, ErrorMessage, FormDialog, Icon } from './ui';
@@ -19,7 +20,7 @@ type MarkAllReadScope = { location: 'feed' } | { sourceId: string };
 type Panel = 'list' | 'reader';
 type ReadFilter = 'all' | 'unread';
 type ItemDialog = 'save' | 'paste' | 'tags';
-type Dialog = ItemDialog | 'sources' | 'book' | 'settings';
+type Dialog = ItemDialog | 'add-source' | 'book' | 'settings' | SourceConfirmation;
 type Result<T> = { data: T } | { error: string };
 const sorts = { newest: 'Newest first', oldest: 'Oldest first', title: 'Title A-Z' } as const;
 type ItemSort = keyof typeof sorts;
@@ -126,10 +127,14 @@ function useResource<T>(path: string | null, version: number, interval: number, 
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [path, version, interval, scope, merge]);
-  const update = useCallback((change: (value: T) => T) => {
+  const update = useCallback((change: (value: T) => T, initial?: T) => {
     modifiedPath.current = path;
-    setResult((current) => current?.path === path && current.scope === scope && 'data' in current.value
-      ? { path, scope, value: { data: change(current.value.data) } } : current);
+    setResult((current) => {
+      if (path === null) return current;
+      if (current?.path === path && current.scope === scope && 'data' in current.value)
+        return { path, scope, value: { data: change(current.value.data) } };
+      return initial === undefined ? current : { path, scope, value: { data: change(initial) } };
+    });
   }, [path, scope]);
   return [result?.path === path && result.scope === scope ? result.value : undefined, update] as const;
 }
@@ -156,6 +161,10 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   const [panel, setPanel] = useState<Panel>('list');
   const [id, setId] = useState<string>();
   const [dialog, setDialog] = useState<Dialog>();
+  const [managing, setManaging] = useState(false);
+  const [renameId, setRenameId] = useState<string>();
+  const [sourcesPageKey, setSourcesPageKey] = useState(0);
+  const [aliasVersion, setAliasVersion] = useState(0);
   const [detailVersion, setDetailVersion] = useState(0);
   const [version, setVersion] = useState(0);
   const [tagsVersion, setTagsVersion] = useState(0);
@@ -164,6 +173,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [noticeSourceId, setNoticeSourceId] = useState<string>();
   const [shortcuts, setShortcuts] = useState(true);
   const [pendingPoll, setPendingPoll] = useState(false);
   const [singlePane, setSinglePane] = useState(() => window.matchMedia(singlePaneQuery).matches);
@@ -178,6 +188,10 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   const listHeading = useRef<HTMLHeadingElement>(null);
   const navToggle = useRef<HTMLButtonElement>(null);
   const navClose = useRef<HTMLButtonElement>(null);
+  const manageButton = useRef<HTMLButtonElement>(null);
+  const sourcesNavToggle = useRef<HTMLButtonElement>(null);
+  const contextButtons = useRef(new Map<string, HTMLButtonElement>());
+  const previousFocus = useRef<HTMLElement | null>(null);
   const offset = pageOffsets[pageOffsets.length - 1];
   const inbox = !query && !filter.tag && !filter.sourceId && filter.location === 'inbox';
   const listScope = useMemo(() => ({}), [filter, sort, query, version, pageOffsets]);
@@ -198,9 +212,10 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
     !singlePane || panel === 'list' ? pendingPoll ? 2200 : 5000 : 0, ended, inbox ? listScope : undefined, inbox ? mergeRows : undefined);
   const [detail, updateDetail] = useResource<Item>(id ? itemPath(id) : null, version + detailVersion, pendingPoll ? 2200 : 0, ended);
   const [tagList] = useResource<string[]>('/tags', version + tagsVersion, 0, ended);
-  const [sourceList] = useResource<Source[]>('/feeds', version, 0, ended);
-  const [alias] = useResource<EmailAlias>(dialog === 'sources' ? '/email/alias' : null, version, 0, ended);
-  const sources = data(sourceList) ?? [];
+  const { sources: savedSources, visibleSources: sources, loading: sourcesLoading, error: sourceError, changes: sourceChanges, reload: reloadSources, updateSources } = useSourceLibrary(ended);
+  const [aliasResource, updateAlias] = useResource<EmailAlias>(aliasPath, aliasVersion, 0, ended);
+  const alias = data(aliasResource);
+  const aliasError = aliasResource && 'error' in aliasResource ? aliasResource.error : undefined;
   const items = data(list)?.slice(0, pageSize);
   const unreadCount = items?.filter((entry) => !entry.isRead).length ?? 0;
   const isVisible = (entry: ItemMetadata) => readFilter === 'all' || !entry.isRead;
@@ -290,10 +305,11 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
 
   function closeDrawer() {
     setDrawerOpen(false);
-    requestAnimationFrame(() => navToggle.current?.focus());
+    requestAnimationFrame(() => (managing ? sourcesNavToggle : navToggle).current?.focus());
   }
 
   function browse(next: Filter) {
+    setManaging(false);
     setFilter(next);
     setReadFilter('all');
     setSearch('');
@@ -325,11 +341,75 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
     requestAnimationFrame(() => searchToggle.current?.focus());
   }
 
+  function viewSources(edit?: string) {
+    if (!managing && document.activeElement instanceof HTMLElement) previousFocus.current = document.activeElement;
+    if (edit && managing) setSourcesPageKey((key) => key + 1);
+    setManaging(true);
+    setRenameId(edit);
+    setDrawerOpen(false);
+  }
+
+  function renameSource(id: string) {
+    if (managing && !drawerOpen) setRenameId(id);
+    else viewSources(id);
+  }
+
+  function backToReading() {
+    setManaging(false);
+    setRenameId(undefined);
+    requestAnimationFrame(() => {
+      if (drawerLayout && singlePane && panel === 'reader') {
+        document.querySelector<HTMLElement>('.reader h1')?.focus({ preventScroll: true });
+      } else (drawerLayout ? navToggle.current : previousFocus.current ?? manageButton.current)?.focus({ preventScroll: true });
+    });
+  }
+
+  function reloadAlias() { setAliasVersion((value) => value + 1); }
+
+  function handleError(cause: unknown) {
+    if (cause instanceof ApiError && cause.status === 401) ended();
+    else setError((cause as Error).message);
+  }
+
+  function sourceNotice(message: string, sourceId?: string) {
+    setError('');
+    setNotice(message);
+    setNoticeSourceId(sourceId);
+  }
+
+  async function copyAddress(address: string, message = 'Address copied.') {
+    await navigator.clipboard.writeText(address);
+    if (message) sourceNotice(message);
+  }
+
+  function copySourceAddress(address: string, message?: string) {
+    if (drawerOpen) closeDrawer();
+    void copyAddress(address, message).catch(handleError);
+  }
+
+  function sourceContext(event: MouseEvent, entry: Source) {
+    if (singlePane) return;
+    event.preventDefault();
+    const trigger = contextButtons.current.get(entry.id);
+    if (trigger?.getAttribute('aria-expanded') !== 'true') trigger?.click();
+  }
+
+  function registerSource(entry: Source) {
+    updateSources((sources) => [...sources.filter(({ id }) => id !== entry.id), entry]);
+  }
+
+  function finishSubscription(sourceId: string) {
+    setDrawerOpen(false);
+    closeDialog();
+    sourceNotice('Subscribed to RSS feed.', sourceId);
+  }
+
   const run = useCallback(async (action: () => Promise<void>, refreshAll = true) => {
     if (busy) return;
     setBusy(true);
     setError('');
     setNotice('');
+    setNoticeSourceId(undefined);
     try {
       await action();
       if (refreshAll) refresh();
@@ -379,7 +459,9 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
       const { updatedCount } = await write<{ updatedCount: number }>('/items/mark-all-read', 'POST', scope);
       const count = updatedCount === 1 ? '1 item' : updatedCount + ' items';
       setNotice(updatedCount === 0 ? 'No unread items.' : count + ' marked as read.');
-    });
+      setListVersion((value) => value + 1);
+      if (item && !item.isRead) setDetailVersion((value) => value + 1);
+    }, false);
   }
 
   function fetchFullContent(browserOnly: boolean) {
@@ -419,7 +501,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
         closeDrawer();
         return;
       }
-      if (!shortcuts || dialog || event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ||
+      if (!shortcuts || dialog || managing || event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ||
         (target instanceof HTMLElement && (target.isContentEditable || !!target.closest('input, textarea, select')))) return;
       if (event.key === '/') {
         event.preventDefault();
@@ -488,6 +570,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   function fileDrag(event: DragEvent<HTMLElement>) {
     if (!event.dataTransfer.types.includes('Files')) return;
     event.preventDefault();
+    if (managing) return;
     event.dataTransfer.dropEffect = busy ? 'none' : 'copy';
     if (event.type === 'dragenter' && !dialog && !busy) {
       dragDepth.current += 1;
@@ -533,6 +616,13 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
     {shortcuts && <kbd aria-hidden="true">/</kbd>}
   </label>;
   const sourceById = new Map(sources.map((source) => [source.id, source]));
+  const sourceActions = {
+    changes: sourceChanges,
+    rename: renameSource,
+    markRead: (sourceId: string) => { if (drawerOpen) closeDrawer(); markAllRead({ sourceId }); },
+    unsubscribe: (entry: Source) => showDialog({ kind: 'unsubscribe', entry }),
+    copy: copySourceAddress,
+  };
   const rows = datedRows(visibleItems ?? [], !query && sort !== 'title');
 
   return <div className={'workspace ' + themeClass + (drawerOpen ? ' nav-open' : '')} data-panel={panel} onDragEnter={fileDrag} onDragOver={fileDrag} onDragLeave={fileDrag} onDrop={fileDrag}>
@@ -545,21 +635,32 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
           <button ref={navClose} className="icon-button drawer-only" aria-label="Back to list" onClick={closeDrawer}><Icon name="close" /></button>
         </div>
       </div>
-      {!drawerLayout && searchBox}
+      {!drawerLayout && <div hidden={managing}>{searchBox}</div>}
       <nav>
-        {sections.slice(0, 3).map(({ id, name }) => <button key={id} className="nav-item" aria-current={!query && filter.location === id ? 'page' : undefined} onClick={() => browse({ location: id })}><Icon name={id} size="small" />{name}
+        {sections.slice(0, 3).map(({ id, name }) => <button key={id} className="nav-item" aria-current={!managing && !query && filter.location === id ? 'page' : undefined} onClick={() => browse({ location: id })}><Icon name={id} size="small" />{name}
           {inbox && id === 'inbox' && offset === 0 && data(list)?.length === items?.length && unreadCount > 0 && <span className="nav-count" aria-hidden="true">{unreadCount}</span>}
         </button>)}
-        <h2 className="eyebrow">Sources</h2>
-        <button className="nav-item" aria-current={!query && filter.location === 'feed' ? 'page' : undefined} onClick={() => browse({ location: 'feed' })}><Icon name="feed" size="small" />Feed</button>
-        {sourceGroups.map(({ kind, name, icon }) => <details className="source-group" key={kind} open>
-          <summary className="nav-item"><Icon name="down" size="small" />{name}</summary>
-          {sources.filter((entry) => entry.kind === kind).map((entry) => <button key={entry.id} className="nav-item source-nav" aria-current={!query && filter.sourceId === entry.id ? 'page' : undefined} onClick={() => browse({ sourceId: entry.id })}><Icon name={icon} size="small" /><span>{entry.title || entry.address}</span></button>)}
-        </details>)}
-        <button className="nav-item manage-sources" onClick={() => showDialog('sources')}><Icon name="settings" size="small" />Manage sources</button>
-        {sourceList && 'error' in sourceList && <button className="nav-item" onClick={refresh}>Retry loading sources</button>}
+        <div className="sidebar-sources-heading"><h2 className="eyebrow">Sources</h2>
+          <button className="icon-button" aria-label="Add a source" title="Add a source" onClick={() => showDialog('add-source')}><Icon name="plus" size="small" /></button>
+        </div>
+        <button className="nav-item" aria-current={!managing && !query && filter.location === 'feed' ? 'page' : undefined} onClick={() => browse({ location: 'feed' })}><Icon name="feed" size="small" />Feed</button>
+        {sourceGroups.map(({ kind, name, icon }) => <div className="source-group-wrap" key={kind}>
+          <details className="source-group" open>
+            <summary className="nav-item"><Icon name="down" size="small" />{name}</summary>
+            {sources.filter((entry) => entry.kind === kind).map((entry) => <div className="source-nav-row" key={entry.id} onContextMenu={(event) => sourceContext(event, entry)}>
+              <button className="nav-item source-nav" aria-current={!managing && !query && filter.sourceId === entry.id ? 'page' : undefined} onClick={() => browse({ sourceId: entry.id })}><Icon name={icon} size="small" /><span>{sourceName(entry)}</span></button>
+              <SourceActions entry={entry} {...sourceActions} disabled={busy} triggerRef={(element) => {
+                if (element) contextButtons.current.set(entry.id, element);
+                else contextButtons.current.delete(entry.id);
+              }} />
+            </div>)}
+          </details>
+          {kind === 'email' && alias?.address && <button type="button" className="icon-button sidebar-copy-address" title="Copy newsletter address" aria-label="Copy newsletter address" onClick={() => copySourceAddress(alias.address!)}><Icon name="copy" size="small" /></button>}
+        </div>)}
+        <button ref={manageButton} className="nav-item manage-sources" aria-current={managing ? 'page' : undefined} onClick={() => viewSources()}><Icon name="settings" size="small" />Manage sources</button>
+        {sourceError && <button className="nav-item" onClick={reloadSources}>Retry loading sources</button>}
         <h2 className="eyebrow">Tags</h2>
-        {data(tagList)?.map((tag) => <button key={tag} className="nav-item" aria-current={!query && filter.tag === tag ? 'page' : undefined} onClick={() => browse({ tag })}><Icon name="tag" size="small" /><span>{tag}</span></button>)}
+        {data(tagList)?.map((tag) => <button key={tag} className="nav-item" aria-current={!managing && !query && filter.tag === tag ? 'page' : undefined} onClick={() => browse({ tag })}><Icon name="tag" size="small" /><span>{tag}</span></button>)}
         {data(tagList)?.length === 0 && <p className="no-tags">No tags yet</p>}
         {tagList && 'error' in tagList && <button className="nav-item" onClick={refresh}>Retry loading tags</button>}
       </nav>
@@ -579,12 +680,13 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
       </div>
     </aside>
     {drawerOpen && <div className="nav-scrim" aria-hidden="true" onClick={closeDrawer} />}
-    <div className="workspace-content" inert={drawerOpen}>
+    <div className="workspace-content" hidden={managing} inert={drawerOpen || managing}>
       <section className="item-list" aria-label="Reading list">
         <div className="list-heading">
           <div className="list-controls">
             <button ref={navToggle} className="icon-button drawer-only" aria-label="Open navigation" aria-controls="library-navigation" aria-expanded={drawerOpen} onClick={() => setDrawerOpen(true)}><Icon name="menu" size="small" /></button>
             <h1 ref={listHeading} tabIndex={-1} title={title}>{title}</h1>
+            {selectedSource && <SourceActions entry={selectedSource} {...sourceActions} disabled={busy} />}
             {visibleItems && <span className="list-count"><span aria-hidden="true">{inbox ? unreadCount : visibleItems.length}</span><span className="sr-only">{inbox ? unreadCount + ' unread' : visibleItems.length + ' items'}</span></span>}
             <div className="read-filter" role="group" aria-label="Filter by read status">
               <button aria-pressed={readFilter === 'all'} onClick={() => setReadFilter('all')}>All</button>
@@ -626,14 +728,31 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
         {id && <button className="icon-button mobile-only reader-back" aria-label="Back to list" onClick={showList}><Icon name="left" /></button>}
         {detail && 'error' in detail ? <div><ErrorMessage message={detail.error} /><button className="button" onClick={refresh}>Try again</button></div> : id ? <p role="status">Opening item...</p> : <div className="reader-empty"><div className="book-ornament"><Icon name="book" size="hero" /></div><h2>Choose something to read</h2><p>Open an item from your list or add something new.</p><div className="actions"><button className="button" onClick={() => showDialog('save')}>Save a link</button><button className="button" onClick={() => showDialog('book')}>Add a book</button></div></div>}
       </main>}
-      <div className={notice || (error && !dialog) ? 'notice' : 'sr-only'}>
+    </div>
+    {managing && <SourcesPage key={sourcesPageKey} sources={savedSources} loading={sourcesLoading} error={sourceError} reload={reloadSources}
+      renameId={renameId} finishRename={() => setRenameId(undefined)} {...sourceActions} open={(sourceId) => browse({ sourceId })}
+      back={backToReading} add={() => showDialog('add-source')} openNavigation={() => setDrawerOpen(true)} navToggle={sourcesNavToggle} drawerOpen={drawerOpen}
+      alias={alias} aliasError={aliasError} reloadAlias={reloadAlias} regenerate={() => showDialog({ kind: 'regenerate' })}
+      notice={sourceNotice} handleError={handleError} />}
+      <div className={notice || (error && !dialog) ? 'notice' : 'sr-only'} inert={drawerOpen || undefined}>
         <span role="status">{notice}</span>
         {!dialog && <ErrorMessage message={error} />}
-        {(notice || (error && !dialog)) && <button className="icon-button" aria-label="Dismiss message" onClick={() => { setNotice(''); setError(''); }}><Icon name="close" size="small" /></button>}
+        {noticeSourceId && <button className="button" onClick={() => { browse({ sourceId: noticeSourceId }); sourceNotice(''); }}>Open</button>}
+        {(notice || (error && !dialog)) && <button className="icon-button" aria-label="Dismiss message" onClick={() => sourceNotice('')}><Icon name="close" size="small" /></button>}
       </div>
-    </div>
     {dragging && <div className="drop-overlay" aria-hidden="true"><div><Icon name="book" size="hero" /><strong>Drop a PDF or EPUB here</strong></div></div>}
-    {dialog === 'sources' && <SourceDialog sources={sources} alias={data(alias)} busy={busy} error={error || (alias && 'error' in alias ? alias.error : '') || (sourceList && 'error' in sourceList ? sourceList.error : '')} close={closeDialog} run={(task) => void run(task)} removed={(sourceId) => { if (filter.sourceId === sourceId) browse({ location: 'feed' }); }} />}
+    {dialog === 'add-source' && <AddSourceDialog alias={alias} aliasError={aliasError} reloadAlias={reloadAlias} copy={(address) => copyAddress(address, '')} register={registerSource}
+      rename={(id, title) => sourceChanges.change(id, { title })} keepTitle={sourceChanges.clear} added={finishSubscription} close={closeDialog} ended={ended} />}
+    {typeof dialog === 'object' && <SourceConfirmDialog target={dialog} close={closeDialog} ended={ended}
+      removed={(sourceId) => {
+        updateSources((sources) => sources.filter(({ id }) => id !== sourceId));
+        sourceChanges.clear(sourceId);
+        if (filter.sourceId === sourceId) {
+          if (managing) { setFilter({ location: 'feed' }); setReadFilter('all'); setQuery(''); setSearch(''); setId(undefined); setPanel('list'); }
+          else browse({ location: 'feed' });
+        }
+        sourceNotice('Unsubscribed. Saved articles were kept.');
+      }} regenerated={(value) => { updateAlias(() => value, value); sourceNotice('Newsletter address regenerated.'); }} />}
     {dialog === 'book' && <FormDialog title="Add a book" close={closeDialog} busy={busy} submit={submitBook} action={file ? 'Upload book' : 'Import book'}>
       <label className="book-upload"><span>Choose a PDF or EPUB, or drop it here</span><input type="file" name="file" accept=".pdf,.epub,application/pdf,application/epub+zip" disabled={busy} onChange={(event) => { setFile(event.target.files?.[0]); setError(''); }} />{file && <strong>{file.name}</strong>}</label>
       {file && <button className="quiet-button" type="button" disabled={busy} onClick={(event) => { const input = event.currentTarget.form?.elements.namedItem('file'); if (input instanceof HTMLInputElement) input.value = ''; setFile(undefined); setError(''); }}>Clear file</button>}
