@@ -18,12 +18,12 @@ To build from source, run `pnpm install --frozen-lockfile` and `pnpm build:stand
 
 1. Install Docker with Compose.
 2. Copy the blank settings in `.env.example` to `.env`. Set `ADMIN_EMAIL` and `ADMIN_PASSWORD` for the first account.
-3. Run `docker compose up -d --build`. The first start creates the database schema and seeds the admin in single-user mode.
+3. Run `docker compose up -d --pull always`. The first start creates the database schema and seeds the admin in single-user mode.
 4. Open <http://localhost:3000> and sign in. Save a URL to start reading.
 
 Compose starts one Rust app with HTTP article extraction. It binds to loopback. Put an HTTPS reverse proxy in front of it for remote access. The app stores SQLite at `/data/snatch.db` on the `book-data` volume. Use a local filesystem that supports WAL and a single app instance. Back up the whole volume with the app stopped. For online database backups, use SQLite's backup API to include committed WAL changes.
 
-Docker and Compose skip Chromium by default. For JavaScript rendering, [prepare the host](#prepare-the-compose-host) and run `docker compose -f compose.yaml -f compose.chromium.yaml up -d --build` on Ubuntu. Fedora users can use `compose.fedora.yaml` in place of `compose.chromium.yaml`. Keep using the same file arguments for subsequent commands.
+Docker and Compose skip Chromium by default. For JavaScript rendering, [prepare the host](#prepare-the-compose-host) and run `docker compose -f compose.yaml -f compose.chromium.yaml up -d --pull always` on Ubuntu. Fedora users can use `compose.fedora.yaml` in place of `compose.chromium.yaml`. Keep using the same file arguments for subsequent commands.
 
 For an existing SQLite installation, follow [Upgrade from Node to Rust in Compose](#upgrade-from-node-to-rust-in-compose).
 
@@ -179,7 +179,7 @@ The named volume keeps SQLite at `/data/snatch.db`, the same path as the Node im
 Use Docker Engine on Ubuntu 24.04 with AppArmor and seccomp enabled. The host needs nested user namespace support, `curl`, `jq`, `sha256sum`, and `apparmor_parser`. From the repository root, build the Chromium image and load its AppArmor profile.
 
 ```sh
-docker build --target rust-app-chromium -t snatch:latest .
+docker build --target rust-app-chromium -t snatch:chromium .
 seccomp=$(mktemp)
 sh deploy/rust-chromium-seccomp.sh > "$seccomp"
 sudo apparmor_parser -a deploy/rust-chromium.apparmor
@@ -190,7 +190,7 @@ docker run --rm --name snatch-rust-chromium -p 127.0.0.1:3000:3000 \
   --security-opt "seccomp=$seccomp" \
   --security-opt systempaths=unconfined \
   --mount type=volume,source=snatch-rust-chromium-data,target=/data \
-  -e SINGLE_USER_MODE=false -e ALLOW_SIGNUP=true snatch:latest
+  -e SINGLE_USER_MODE=false -e ALLOW_SIGNUP=true snatch:chromium
 rm -f "$seccomp"
 ```
 
@@ -231,10 +231,10 @@ docker compose -f compose.yaml -f compose.fedora.yaml config --quiet
 
 The Fedora override replaces the AppArmor option and starts the Rust app and its children in the `snatch_rust_t` domain. Chromium needs `systempaths=unconfined` to mount its private `/proc`. Keep the SELinux policy, seccomp filter and read-only mounts over `/sys/kernel/security` and `/sys/firmware` together.
 
-For a fresh installation, build and start the app. For an existing installation, follow the [upgrade steps](#upgrade-from-node-to-rust-in-compose) first. Include `-f compose.yaml -f compose.fedora.yaml` on every Rust Compose command, before any [published image override](#use-a-published-rust-chromium-image).
+For a fresh installation, pull and start the app. For an existing installation, follow the [upgrade steps](#upgrade-from-node-to-rust-in-compose) first. Include `-f compose.yaml -f compose.fedora.yaml` on every Rust Compose command, before any [published image override](#use-a-published-rust-chromium-image).
 
 ```sh
-docker compose -f compose.yaml -f compose.fedora.yaml up -d --build app
+docker compose -f compose.yaml -f compose.fedora.yaml up -d --pull always app
 docker compose -f compose.yaml -f compose.fedora.yaml exec -T app cat /proc/1/attr/current
 curl -fsS http://127.0.0.1:3000/api/health
 ```
@@ -245,7 +245,7 @@ Check that PID 1 reports `system_u:system_r:snatch_rust_t:s0` and the health end
 
 Run the commands from the same Compose project directory. If you set the project name with `-p` or `COMPOSE_PROJECT_NAME`, keep it for every command. Preserve your existing environment, including `APP_ENCRYPTION_KEY`, and any custom volume mapping. Both stacks use `book-data` for `/data/snatch.db` and book files. Check that UID 1000 can write to the volume and its contents. Rust reuses an existing admin in single-user mode.
 
-Keep your original Node Compose file as `compose.node.yaml` alongside the new configuration and pin both legacy images by digest or local tag. The new checkout provides the Rust stack. Rehearse with a copy of the volume in a separate Compose project. For Chromium, prepare the profiles. Then build the Rust app with `docker compose build app` or pull a [published image](#use-a-published-rust-chromium-image).
+Keep your original Node Compose file as `compose.node.yaml` alongside the new configuration and pin both legacy images by digest or local tag. The new checkout provides the Rust stack. Rehearse with a copy of the volume in a separate Compose project. For Chromium, prepare the profiles. Then run `docker compose pull app` with the Compose files you plan to use at startup.
 
 Pause incoming traffic, email forwarding, and automated deployments. Stop the Node stack and any other app or worker that uses the volume. Back up the entire stopped volume. If your Node installation uses a custom Compose file or an image override, use those same files for both the stop and rollback commands.
 
@@ -275,19 +275,18 @@ CI restores the offline backup to a fresh volume with the archived ownership and
 
 ### Use a published Rust Chromium image
 
-The Docker workflow publishes `ghcr.io/killtw/snatch:latest` from `main` for `linux/amd64` and `linux/arm64`. Commit tags use `sha-<short-sha>` and release tags use the version without the leading `v`. Switch existing `snatch:rust-latest` and `snatch-rust-chromium:latest` deployments to `ghcr.io/killtw/snatch:latest` to receive updates.
+The Docker workflow publishes `ghcr.io/killtw/snatch:latest` for HTTP extraction and `ghcr.io/killtw/snatch:chromium` for JavaScript rendering on `linux/amd64` and `linux/arm64`. If you used `:latest` for rendering, switch to the Chromium or Fedora override before updating. Commit and release tags use `sha-<short-sha>` and `<version>`. Chromium builds append `-chromium`.
 
 Before the first Rust release on `latest`, pause automatic updates on two-service Node installations. Pin `ghcr.io/killtw/snatch:sha-6805a14` and `ghcr.io/killtw/snatch-browser:sha-6805a14` for rollback. The workflow tags that same Node app manifest as `ghcr.io/killtw/snatch:node-legacy` before updating `latest`. Follow [Upgrade from Node to Rust in Compose](#upgrade-from-node-to-rust-in-compose) for the first cutover.
 
 The Docker workflow ends after publishing the image to GHCR. Configure automatic updates on your deployment host.
 
-Choose an available release tag or manifest digest and use the security profiles from the matching checkout. Create a separate `compose.rust-image.yaml` as the last override. Replace `1.2.3` below with the published version you selected, or use `ghcr.io/killtw/snatch@sha256:<digest>` with the full manifest digest.
+Choose an available release tag or manifest digest and use the security profiles from the matching checkout. Create a separate `compose.rust-image.yaml` as the last override. Replace `1.2.3-chromium` below with the published version you selected, or use `ghcr.io/killtw/snatch@sha256:<digest>` with the full manifest digest.
 
 ```yaml
 services:
   app:
-    image: ghcr.io/killtw/snatch:1.2.3
-    build: !reset null
+    image: ghcr.io/killtw/snatch:1.2.3-chromium
 ```
 
 Prepare the host profiles and pull the Rust image. On an existing installation, follow the rehearsal, stop, and backup steps before running `up`.

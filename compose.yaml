@@ -1,9 +1,6 @@
 services:
   app:
-    image: snatch:light
-    build:
-      context: .
-      target: rust-app
+    image: ghcr.io/killtw/snatch:latest
     user: "1000:1000"
     cap_drop: [ALL]
     security_opt:
