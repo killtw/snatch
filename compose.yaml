@@ -1,6 +1,6 @@
 services:
   app:
-    image: snatch:light
+    image: snatch:latest
     build:
       context: .
       target: rust-app

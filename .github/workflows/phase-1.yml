@@ -347,7 +347,7 @@ jobs:
           trap 'exit 143' TERM
 
           "${node_compose[@]}" build
-          docker tag snatch:ci snatch:latest
+          docker tag snatch:ci snatch:chromium
           sh deploy/rust-chromium-seccomp.sh > "$SNATCH_RUST_SECCOMP_PROFILE"
           sudo apparmor_parser -a deploy/rust-chromium.apparmor
           profile_loaded=true
@@ -409,7 +409,7 @@ jobs:
           "${archive_run[@]}" --mount "type=volume,src=$volume,dst=/snapshot,readonly,volume-nocopy" \
             "$project-app:latest" -ec 'exec tar --create --file=- --numeric-owner -C /snapshot .' > "$state/book-data.tar"
 
-          start snatch:latest "$volume" "${rust_compose[@]}"
+          start snatch:chromium "$volume" "${rust_compose[@]}"
           test "$(docker ps -aq --no-trunc --filter "label=com.docker.compose.project=$project")" = "$container"
           docker exec "$container" sh -ec '
             test "$(id -u)" = 1000

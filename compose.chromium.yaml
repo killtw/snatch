@@ -1,6 +1,6 @@
 services:
   app:
-    image: snatch:latest
+    image: snatch:chromium
     build:
       target: rust-app-chromium
     security_opt:

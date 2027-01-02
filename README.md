@@ -179,7 +179,7 @@ The named volume keeps SQLite at `/data/snatch.db`, the same path as the Node im
 Use Docker Engine on Ubuntu 24.04 with AppArmor and seccomp enabled. The host needs nested user namespace support, `curl`, `jq`, `sha256sum`, and `apparmor_parser`. From the repository root, build the Chromium image and load its AppArmor profile.
 
 ```sh
-docker build --target rust-app-chromium -t snatch:latest .
+docker build --target rust-app-chromium -t snatch:chromium .
 seccomp=$(mktemp)
 sh deploy/rust-chromium-seccomp.sh > "$seccomp"
 sudo apparmor_parser -a deploy/rust-chromium.apparmor
@@ -190,7 +190,7 @@ docker run --rm --name snatch-rust-chromium -p 127.0.0.1:3000:3000 \
   --security-opt "seccomp=$seccomp" \
   --security-opt systempaths=unconfined \
   --mount type=volume,source=snatch-rust-chromium-data,target=/data \
-  -e SINGLE_USER_MODE=false -e ALLOW_SIGNUP=true snatch:latest
+  -e SINGLE_USER_MODE=false -e ALLOW_SIGNUP=true snatch:chromium
 rm -f "$seccomp"
 ```
 
