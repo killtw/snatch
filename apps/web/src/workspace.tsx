@@ -238,7 +238,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
   const selectedSource = sources.find((entry) => entry.id === filter.sourceId);
   const title = query ? 'Search results' : selectedSource?.title || selectedSource?.address || filter.tag || section?.name || 'Library';
   const markAllScope: MarkAllReadScope | undefined = query || search.trim() ? undefined
-    : selectedSource?.kind === 'rss' ? { sourceId: selectedSource.id }
+    : selectedSource ? { sourceId: selectedSource.id }
       : filter.location === 'feed' ? { location: 'feed' } : undefined;
 
   useEffect(() => {
@@ -369,7 +369,7 @@ export function Workspace({ email, ended }: { email: string; ended: () => void }
     if (readOnOpen.current.id !== id) readOnOpen.current = { id, handled: false };
     if (busy || !item || readOnOpen.current.handled) return;
     readOnOpen.current.handled = true;
-    if (item.kind === 'rss' && !item.isRead) {
+    if ((item.kind === 'rss' || item.kind === 'email') && !item.isRead) {
       void run(() => savePatch(item, { isRead: true }, true), false);
     }
   }, [busy, id, item, run, savePatch]);
