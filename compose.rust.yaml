@@ -1,3 +1,0 @@
-# Keep older commands that pass -f compose.yaml -f compose.rust.yaml working.
-# compose.yaml now defines the Rust service directly.
-services: {}

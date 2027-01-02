@@ -23,7 +23,7 @@ To build from source, run `pnpm install --frozen-lockfile` and `pnpm build:stand
 
 Compose starts one Rust app with HTTP article extraction. It binds to loopback. Put an HTTPS reverse proxy in front of it for remote access. The app stores SQLite at `/data/snatch.db` on the `book-data` volume. Use a local filesystem that supports WAL and a single app instance. Back up the whole volume with the app stopped. For online database backups, use SQLite's backup API to include committed WAL changes.
 
-Docker and Compose skip Chromium by default. For JavaScript rendering, [prepare the host](#prepare-the-compose-host) and run `docker compose -f compose.yaml -f compose.chromium.yaml up -d --pull always` on Ubuntu. Fedora users can use `compose.fedora.yaml` in place of `compose.chromium.yaml`. Keep using the same file arguments for subsequent commands.
+Docker and Compose skip Chromium by default. For JavaScript rendering, [prepare the host](#prepare-the-compose-host) and run `docker compose -f compose.yaml -f deploy/compose.chromium.yaml up -d --pull always` on Ubuntu. Fedora users can use `deploy/compose.chromium.fedora.yaml` in place of `deploy/compose.chromium.yaml`. Keep using the same file arguments for subsequent commands.
 
 For an existing SQLite installation, follow [Upgrade from Node to Rust in Compose](#upgrade-from-node-to-rust-in-compose).
 
@@ -226,16 +226,16 @@ Tested on Fedora Asahi Remix 44 with Docker Engine, SELinux in enforcing mode, s
 getenforce  # Expect Enforcing
 sh deploy/rust-chromium-seccomp.sh > deploy/rust-chromium-seccomp.json
 sudo semodule -i deploy/snatch_rust.cil
-docker compose -f compose.yaml -f compose.fedora.yaml config --quiet
+docker compose -f compose.yaml -f deploy/compose.chromium.fedora.yaml config --quiet
 ```
 
 The Fedora override replaces the AppArmor option and starts the Rust app and its children in the `snatch_rust_t` domain. Chromium needs `systempaths=unconfined` to mount its private `/proc`. Keep the SELinux policy, seccomp filter and read-only mounts over `/sys/kernel/security` and `/sys/firmware` together.
 
-For a fresh installation, pull and start the app. For an existing installation, follow the [upgrade steps](#upgrade-from-node-to-rust-in-compose) first. Include `-f compose.yaml -f compose.fedora.yaml` on every Rust Compose command, before any [published image override](#use-a-published-rust-chromium-image).
+For a fresh installation, pull and start the app. For an existing installation, follow the [upgrade steps](#upgrade-from-node-to-rust-in-compose) first. Include `-f compose.yaml -f deploy/compose.chromium.fedora.yaml` on every Rust Compose command, before any [published image override](#use-a-published-rust-chromium-image).
 
 ```sh
-docker compose -f compose.yaml -f compose.fedora.yaml up -d --pull always app
-docker compose -f compose.yaml -f compose.fedora.yaml exec -T app cat /proc/1/attr/current
+docker compose -f compose.yaml -f deploy/compose.chromium.fedora.yaml up -d --pull always app
+docker compose -f compose.yaml -f deploy/compose.chromium.fedora.yaml exec -T app cat /proc/1/attr/current
 curl -fsS http://127.0.0.1:3000/api/health
 ```
 
@@ -256,7 +256,7 @@ docker compose up -d --no-build --pull never --remove-orphans
 curl -fsS http://127.0.0.1:3000/api/health
 ```
 
-The new stack starts one `app` service. `--remove-orphans` removes the old `browser` container and any other containers for services missing from the new project configuration. Include the Compose files for any additional services you intend to keep. Verify login, saved items, and book access before resuming traffic. The older `docker compose -f compose.yaml -f compose.rust.yaml` command prefix still selects the same Rust stack.
+The new stack starts one `app` service. `--remove-orphans` removes the old `browser` container and any other containers for services missing from the new project configuration. Include the Compose files for any additional services you intend to keep. Verify login, saved items, and book access before resuming traffic. Remove `-f compose.rust.yaml` from older commands. The base file defines the Rust service.
 
 #### Roll back to Node
 
@@ -292,9 +292,9 @@ services:
 Prepare the host profiles and pull the Rust image. On an existing installation, follow the rehearsal, stop, and backup steps before running `up`.
 
 ```sh
-docker compose -f compose.yaml -f compose.chromium.yaml -f compose.rust-image.yaml pull app
+docker compose -f compose.yaml -f deploy/compose.chromium.yaml -f compose.rust-image.yaml pull app
 # After stopping Node and backing up book-data:
-docker compose -f compose.yaml -f compose.chromium.yaml -f compose.rust-image.yaml up -d --no-build --pull never --remove-orphans
+docker compose -f compose.yaml -f deploy/compose.chromium.yaml -f compose.rust-image.yaml up -d --no-build --pull never --remove-orphans
 curl -fsS http://127.0.0.1:3000/api/health
 ```
 

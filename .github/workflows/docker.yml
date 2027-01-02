@@ -20,14 +20,11 @@ env:
 
 jobs:
   build:
-    name: Build ${{ matrix.variant.target }} (${{ matrix.platform.arch }})
+    name: Build both images (${{ matrix.platform.arch }})
     runs-on: ${{ matrix.platform.runner }}
     strategy:
       fail-fast: false
       matrix:
-        variant: &variants
-          - { target: rust-app, tag: latest, suffix: '' }
-          - { target: rust-app-chromium, tag: chromium, suffix: '-chromium' }
         platform:
           - { arch: amd64, runner: ubuntu-latest }
           - { arch: arm64, runner: ubuntu-24.04-arm }
@@ -43,30 +40,48 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/build-push-action@v6
-        id: build
+        id: app
         with:
           context: .
-          file: Dockerfile
-          target: ${{ matrix.variant.target }}
+          target: rust-app
           platforms: linux/${{ matrix.platform.arch }}
           provenance: false
           sbom: false
-          outputs: ${{ github.event_name == 'pull_request' && 'type=cacheonly' || format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE) }}
-          cache-from: type=gha,scope=${{ matrix.variant.target }}-${{ matrix.platform.arch }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.variant.target }}-${{ matrix.platform.arch }}
-      - name: Record image digest
+          outputs: &output ${{ github.event_name == 'pull_request' && 'type=cacheonly' || format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE) }}
+          cache-from: &cache type=gha,scope=rust-app-chromium-${{ matrix.platform.arch }}
+      - uses: docker/build-push-action@v6
+        id: chromium
+        with:
+          context: .
+          target: rust-app-chromium
+          platforms: linux/${{ matrix.platform.arch }}
+          provenance: false
+          sbom: false
+          outputs: *output
+          cache-from: *cache
+          cache-to: type=gha,mode=max,scope=rust-app-chromium-${{ matrix.platform.arch }}
+      - name: Verify shared layers and record image digests
         if: github.event_name != 'pull_request'
         env:
-          DIGEST: ${{ steps.build.outputs.digest }}
+          APP: ${{ steps.app.outputs.digest }}
+          CHROMIUM: ${{ steps.chromium.outputs.digest }}
           ARCH: ${{ matrix.platform.arch }}
         run: |
-          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
-          echo "$DIGEST" > "$RUNNER_TEMP/$ARCH.digest"
+          for digest in "$APP" "$CHROMIUM"; do
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            docker buildx imagetools inspect --raw "$IMAGE@$digest" > "$RUNNER_TEMP/$digest.json"
+          done
+          jq -es 'map([.layers[].digest]) | (.[0] | length) as $n |
+            $n > 0 and (.[1] | length) > $n and .[0] == .[1][:$n]' \
+            "$RUNNER_TEMP/$APP.json" "$RUNNER_TEMP/$CHROMIUM.json"
+          mkdir -p "$RUNNER_TEMP/digests"
+          echo "$APP" > "$RUNNER_TEMP/digests/latest-$ARCH.digest"
+          echo "$CHROMIUM" > "$RUNNER_TEMP/digests/chromium-$ARCH.digest"
       - uses: actions/upload-artifact@v4
         if: github.event_name != 'pull_request'
         with:
-          name: digest-${{ matrix.variant.tag }}-${{ matrix.platform.arch }}
-          path: ${{ runner.temp }}/${{ matrix.platform.arch }}.digest
+          name: digests-${{ matrix.platform.arch }}
+          path: ${{ runner.temp }}/digests/*.digest
           if-no-files-found: error
           overwrite: true
 
@@ -74,7 +89,9 @@ jobs:
     name: Publish Snatch ${{ matrix.variant.tag }} manifest
     strategy:
       matrix:
-        variant: *variants
+        variant:
+          - { tag: latest, suffix: '' }
+          - { tag: chromium, suffix: '-chromium' }
     needs: build
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
@@ -84,7 +101,7 @@ jobs:
         with: *login
       - uses: actions/download-artifact@v4
         with:
-          pattern: digest-${{ matrix.variant.tag }}-*
+          pattern: digests-*
           path: digests
           merge-multiple: true
       - name: Pin the last Node release before updating latest
@@ -109,7 +126,7 @@ jobs:
           args=()
           while IFS= read -r tag; do args+=(--tag "$tag"); done <<< "$TAGS"
           for arch in amd64 arm64; do
-            read -r digest < "digests/$arch.digest"
+            read -r digest < "digests/${{ matrix.variant.tag }}-$arch.digest"
             args+=("$IMAGE@$digest")
           done
           docker buildx imagetools create "${args[@]}"

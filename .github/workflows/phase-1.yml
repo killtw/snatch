@@ -250,8 +250,11 @@ jobs:
           load: true
           cache-from: type=gha,scope=rust-app-amd64
           cache-to: type=gha,mode=max,scope=rust-chromium-amd64
-      - name: Record local Rust image sizes
+      - name: Verify shared layers and record local Rust image sizes
         run: |
+          docker image inspect snatch-rust-app:ci snatch:ci | jq -e '
+            map(.RootFS.Layers) | (.[0] | length) as $n |
+            $n > 0 and (.[1] | length) > $n and .[0] == .[1][:$n]'
           docker image inspect --format '{{index .RepoTags 0}} ({{.Os}}/{{.Architecture}}) {{.Size}} bytes' \
             snatch-rust-app:ci snatch:ci >> "$GITHUB_STEP_SUMMARY"
       - name: Smoke test isolated Chromium in the Rust container
@@ -319,7 +322,7 @@ jobs:
           state=$(mktemp -d)
           export ADMIN_PASSWORD APP_ENCRYPTION_KEY SNATCH_RUST_SECCOMP_PROFILE="$state/seccomp.json"
           node_compose=(docker compose --env-file /dev/null -p "$project" -f "$RUNNER_TEMP/node-baseline/compose.node.yaml")
-          rust_compose=(docker compose --env-file /dev/null -p "$project" -f compose.yaml -f compose.chromium.yaml)
+          rust_compose=(docker compose --env-file /dev/null -p "$project" -f compose.yaml -f deploy/compose.chromium.yaml)
           restore_compose=("${node_compose[@]}" -f "$state/restore.yaml")
           archive_container="${project}-archive"
           archive_run=(docker run --rm --name "$archive_container" --pull never --network none
