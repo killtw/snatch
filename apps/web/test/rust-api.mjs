@@ -3,6 +3,7 @@ import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { access, mkdtemp, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -43,6 +44,7 @@ async function startRust(t) {
       SNATCH_RUST_API_DATABASE_WRITE: 'true',
       SINGLE_USER_MODE: 'false',
       ALLOW_SIGNUP: 'true',
+      ALLOW_PRIVATE_FETCH: 'true',
     },
   };
   await promisify(execFile)(binary, ['migrate'], { ...options, timeout: 15_000, signal: t.signal });
@@ -70,7 +72,17 @@ test('Rust serves the reader and persists saved links, RSS subscriptions and rea
   const email = 'reader@example.invalid';
   const password = randomUUID();
   const article = 'https://example.invalid/reading-fixture';
-  const feed = 'https://example.invalid/feed.xml';
+  const feedServer = createServer((request, response) => {
+    if (request.url === '/') {
+      response.writeHead(200, { 'Content-Type': 'text/html' }).end('<link rel="alternate" type="application/rss+xml" href="/feed.xml">');
+    } else if (request.url === '/feed.xml') {
+      response.writeHead(200, { 'Content-Type': 'application/rss+xml' }).end('<rss version="2.0"><channel><title>Discovered Fixture RSS</title><link>https://example.invalid</link><description>Fixture feed</description></channel></rss>');
+    } else response.writeHead(404).end();
+  });
+  feedServer.listen(0, '127.0.0.1');
+  await once(feedServer, 'listening');
+  t.after(() => new Promise((done) => feedServer.close(done)));
+  const website = 'http://127.0.0.1:' + feedServer.address().port;
   const feedTitle = 'Fixture RSS';
   const button = (scope, name) => scope.getByRole('button', { name, exact: true });
 
@@ -105,10 +117,13 @@ test('Rust serves the reader and persists saved links, RSS subscriptions and rea
   await button(reader, 'Mark unread').waitFor();
 
   await button(nav, 'Manage sources').click();
-  await dialog.getByLabel('RSS address').fill(feed);
+  const sources = page.getByRole('main', { name: 'Sources' });
+  await button(sources, 'Add').click();
+  await dialog.getByLabel('Website or RSS URL').fill(website);
   await dialog.getByLabel('Title (optional)').fill(feedTitle);
   await button(dialog, 'Subscribe').click();
-  await dialog.getByText(feed, { exact: true }).waitFor();
+  await dialog.waitFor({ state: 'hidden' });
+  await sources.getByRole('button', { name: /Fixture RSS 127[.]0[.]0[.]1/ }).waitFor();
   await page.close();
 
   const returning = await openReader();
