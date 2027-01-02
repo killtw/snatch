@@ -7,6 +7,8 @@
 5. Set the domain's catch-all rule in Email Routing to send mail to the Worker. Snatch accepts active tenant aliases. If the domain also receives other mail, route each alias to the Worker and update its rule after regeneration, or dedicate a domain to Snatch.
 6. Open the reader's source dialog and copy its inbound address. Send a test message and check Feed for the new item.
 
+If you copied an older `wrangler.toml`, set `compatibility_date` to `2026-12-22` or later before redeploying. This enables `redirect: 'error'` by default.
+
 The Worker forwards the SMTP envelope recipient and parsed body and discards attachments. Snatch preserves external HTTP and HTTPS links and images in sanitized HTML. Both the raw message and the webhook request have a limit of 1,250,000 bytes.
 
 Run `npm test` to verify forwarding and size checks locally.
